@@ -414,7 +414,7 @@ public static class ModLoader
                 StandaloneTemplateId = tid,
                 BaseVisualTemplateId = tid,
                 CardType = string.Empty,
-                Size = string.Empty,
+                Size = !string.IsNullOrWhiteSpace(patch.Size) ? patch.Size.Trim() : string.Empty,
                 TitleZh = patch.TitleZh ?? string.Empty,
                 DescZh = patch.DescZh ?? string.Empty,
                 ActiveTooltipsZh = patch.ActiveTooltipsZh != null ? new List<string>(patch.ActiveTooltipsZh) : new List<string>(),
@@ -439,7 +439,14 @@ public static class ModLoader
                 ArtRect = patch.ArtRect != null
                     ? new CustomCardArtRect { Width = patch.ArtRect.Width, Height = patch.ArtRect.Height, CropMode = patch.ArtRect.CropMode }
                     : null,
-                Tags = new List<string>(patch.AddTags),
+                Tags = patch.AddTags
+                    .Where(CardTagContract.TryAcceptVisibleTag)
+                    .Select(t => t.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList(),
+                VersionBadge = string.IsNullOrWhiteSpace(patch.VersionBadge) ? null : patch.VersionBadge.Trim(),
+                ReplaceTags = patch.ReplaceTags || patch.RemoveTags.Count > 0,
+                ClearQuests = patch.ClearQuests,
                 AccentColor = patch.AccentColor,
                 CounterDisplays = patchDisplays.Count > 0 ? patchDisplays : null
             };

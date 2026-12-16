@@ -1569,22 +1569,17 @@ public sealed class CardPool
     }
 
     /// <summary>
-    /// P1-25：判断探险门票在给定 (day, hour) 下是否已过期（官方门票仅在对应探险日 Hour 1 开放，
-    /// 因此未过期条件严格为 <c>day &lt; scheduledDay || (day == scheduledDay &amp;&amp; hour == 0)</c>）。
+    /// v17.3 门票新规（一票进一次）：全部 3 张官方探险门票（坠毁点 / 神庙 / 微缩世界）携带后进入下一天即可触发对应入口，
+    /// 进房立即核销 1 张门票，再次打到新票次日可再进，因此任意天数/小时下门票均不再过期。
     /// </summary>
     public static bool IsExpeditionTicketExpired(string? ticketTemplateId, int day, int hour)
-    {
-        int scheduledDay = GetScheduledDayForExpeditionTicket(ticketTemplateId);
-        if (scheduledDay <= 0) return false;
-        return !(day < scheduledDay || (day == scheduledDay && hour == 0));
-    }
+        => false;
 
     /// <summary>
-    /// B049：判断给定 (day, hour) 是否仍存在至少一张未过期的官方探险门票（最晚一张为 Day 10 Hour 1 开放的 Tiny World）。
-    /// 一旦进入 Day 10 白昼（hour &gt;= 1）或 Day &gt;= 11（含无尽模式），所有门票均已过期，卖票商人绝不可再刷出空货架。
+    /// v17.3 门票新规：全部探险门票跨全天与无尽模式均保持有效（永不过期），旅行代理商在任意天数均可正常出票。
     /// </summary>
     public static bool HasAnyUnexpiredExpeditionTicket(int day, int hour)
-        => !IsExpeditionTicketExpired(TinyWorldExpeditionTicketId, day, hour);
+        => true;
 
     /// <summary>P0-15：返回当前英雄全部合法的 GuidOnly + IsTakeover 专属传奇单次奇遇。</summary>
     public List<CardTemplate> GetHeroTakeoverEncounters(string hero)

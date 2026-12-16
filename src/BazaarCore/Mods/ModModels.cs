@@ -1558,6 +1558,18 @@ public sealed class CustomCardVisualBinding
     [JsonPropertyName("heroPortraitTargetSkinId")]
     public string? HeroPortraitTargetSkinId { get; set; }
 
+    /// <summary>历史版本或补丁角标文本（如 "v1.0.0"；为空时双端不渲染角标）。</summary>
+    [JsonPropertyName("versionBadge")]
+    public string? VersionBadge { get; set; }
+
+    /// <summary>是否全量替换原版可见标签集（true 时客户端先清空原版标签再写入 Tags，即便 Tags 为空）。</summary>
+    [JsonPropertyName("replaceTags")]
+    public bool ReplaceTags { get; set; }
+
+    /// <summary>是否清除原版卡牌任务（true 时客户端隐藏原版任务进度条与任务条目）。</summary>
+    [JsonPropertyName("clearQuests")]
+    public bool ClearQuests { get; set; }
+
     /// <summary>基于模板级绑定派生绑定到特定卡牌 InstanceId 的独立深拷贝副本（含全部 11 新属性与子对象新字段）。</summary>
     public CustomCardVisualBinding BindToInstance(string instanceId) => new()
     {
@@ -1596,6 +1608,9 @@ public sealed class CustomCardVisualBinding
         HeroPortraitOffsetY = HeroPortraitOffsetY,
         HeroPortraitHideAnimatedSpine = HeroPortraitHideAnimatedSpine,
         HeroPortraitTargetSkinId = HeroPortraitTargetSkinId,
+        VersionBadge = VersionBadge,
+        ReplaceTags = ReplaceTags,
+        ClearQuests = ClearQuests,
         TierAttributes = TierAttributes?.ToDictionary(
             kv => kv.Key,
             kv => new Dictionary<string, double>(kv.Value, StringComparer.OrdinalIgnoreCase),
@@ -1666,11 +1681,19 @@ public sealed class CardPatchDefinition
     [JsonPropertyName("startingTier")]
     public string? StartingTier { get; set; }
 
+    /// <summary>可选覆写原版卡牌占位尺寸（Small / Medium / Large，如 Eagle Sigil 12.0 为 Small）。</summary>
+    [JsonPropertyName("size")]
+    public string? Size { get; set; }
+
     [JsonPropertyName("spawningEligibility")]
     public string? SpawningEligibility { get; set; }
 
     [JsonPropertyName("heroes")]
     public List<string>? Heroes { get; set; }
+
+    /// <summary>是否全量替换原版可见标签集（true 时以 AddTags 全量替代原版 Tags，清空未包含的旧标签）。</summary>
+    [JsonPropertyName("replaceTags")]
+    public bool ReplaceTags { get; set; }
 
     [JsonPropertyName("addTags")]
     public List<string> AddTags { get; set; } = new();
@@ -1684,6 +1707,10 @@ public sealed class CardPatchDefinition
     [JsonPropertyName("removeHiddenTags")]
     public List<string> RemoveHiddenTags { get; set; } = new();
 
+    /// <summary>可选移除目标原版卡顶层与各品阶中的指定属性键（如主动改被动时清除残留 CooldownMax / DamageAmount）。</summary>
+    [JsonPropertyName("removeAttributes")]
+    public List<string>? RemoveAttributes { get; set; }
+
     [JsonPropertyName("attributeOverrides")]
     public Dictionary<string, double>? AttributeOverrides { get; set; }
 
@@ -1693,11 +1720,35 @@ public sealed class CardPatchDefinition
     [JsonPropertyName("enchantmentOverrides")]
     public Dictionary<string, EnchantmentData>? EnchantmentOverrides { get; set; }
 
+    /// <summary>可选移除目标原版卡不支持的附魔键列表。</summary>
+    [JsonPropertyName("removeEnchantments")]
+    public List<string>? RemoveEnchantments { get; set; }
+
     [JsonPropertyName("abilitiesOverride")]
     public Dictionary<string, AbilityDefinition>? AbilitiesOverride { get; set; }
 
     [JsonPropertyName("aurasOverride")]
     public Dictionary<string, AuraDefinition>? AurasOverride { get; set; }
+
+    /// <summary>可选按品阶精细覆写 Tiers[tier].AbilityIds。</summary>
+    [JsonPropertyName("tierAbilityIdsOverride")]
+    public Dictionary<string, List<string>>? TierAbilityIdsOverride { get; set; }
+
+    /// <summary>可选按品阶精细覆写 Tiers[tier].AuraIds。</summary>
+    [JsonPropertyName("tierAuraIdsOverride")]
+    public Dictionary<string, List<string>>? TierAuraIdsOverride { get; set; }
+
+    /// <summary>可选全量替换原版卡牌的 Quests 任务列表（用于历史任务卡回溯）。</summary>
+    [JsonPropertyName("questsOverride")]
+    public List<QuestDefinition>? QuestsOverride { get; set; }
+
+    /// <summary>是否清空原版卡牌的全部 Quests 并同步移除 HiddenTags 中的 "Quest"。</summary>
+    [JsonPropertyName("clearQuests")]
+    public bool ClearQuests { get; set; }
+
+    /// <summary>可选版本角标文本（如 "v1.0.0"），供双端悬停卡面展示。</summary>
+    [JsonPropertyName("versionBadge")]
+    public string? VersionBadge { get; set; }
 
     /// <summary>V14 为被魔改的原版卡牌挂载开放自定义沙盒机制列表。</summary>
     [JsonPropertyName("customMechanicsOverride")]
@@ -1772,6 +1823,14 @@ public sealed class CardPatchDefinition
         cloned.Version = $"patch:{modId}";
         if (!string.IsNullOrWhiteSpace(StartingTier))
             cloned.StartingTier = StartingTier.Trim();
+        if (!string.IsNullOrWhiteSpace(Size))
+        {
+            string cleanSize = Size.Trim();
+            if (Enum.TryParse<CardSize>(cleanSize, ignoreCase: true, out var parsedSize))
+                cloned.Size = parsedSize.ToString();
+            else
+                cloned.Size = cleanSize;
+        }
         if (!string.IsNullOrWhiteSpace(SpawningEligibility))
             cloned.SpawningEligibility = SpawningEligibility.Trim();
         if (!string.IsNullOrWhiteSpace(BoardOverride))
@@ -1781,15 +1840,22 @@ public sealed class CardPatchDefinition
         if (Heroes is { Count: > 0 })
             cloned.Heroes = new List<string>(Heroes);
 
-        if (AddTags.Count > 0 || RemoveTags.Count > 0)
+        // Layer 1 标签/属性双轨防火墙：可见 Tags 严格经 CardTagContract.TryAcceptVisibleTag 校验（严禁混入 "Tiny" 等状态伪标签）
+        if (ReplaceTags || AddTags.Count > 0 || RemoveTags.Count > 0)
         {
-            var tagSet = new List<string>(cloned.Tags);
+            var tagSet = ReplaceTags
+                ? new List<string>()
+                : new List<string>(cloned.Tags.Where(CardTagContract.IsOfficialVisibleCardTag));
             foreach (var r in RemoveTags)
                 tagSet.RemoveAll(t => string.Equals(t, r, StringComparison.OrdinalIgnoreCase));
             foreach (var a in AddTags)
             {
-                if (!string.IsNullOrWhiteSpace(a) && !tagSet.Any(t => string.Equals(t, a, StringComparison.OrdinalIgnoreCase)))
-                    tagSet.Add(a.Trim());
+                if (CardTagContract.TryAcceptVisibleTag(a))
+                {
+                    string canonical = a.Trim();
+                    if (!tagSet.Any(t => string.Equals(t, canonical, StringComparison.OrdinalIgnoreCase)))
+                        tagSet.Add(canonical);
+                }
             }
             cloned.Tags = tagSet;
         }
@@ -1805,6 +1871,52 @@ public sealed class CardPatchDefinition
                     hSet.Add(a.Trim());
             }
             cloned.HiddenTags = hSet;
+        }
+
+        // 任务覆写与清除（同步维护 HiddenTags 中的 "Quest"）
+        if (ClearQuests)
+        {
+            cloned.Quests = null;
+            cloned.HiddenTags.RemoveAll(t => string.Equals(t, "Quest", StringComparison.OrdinalIgnoreCase));
+        }
+        else if (QuestsOverride != null)
+        {
+            if (QuestsOverride.Count == 0)
+            {
+                cloned.Quests = null;
+                cloned.HiddenTags.RemoveAll(t => string.Equals(t, "Quest", StringComparison.OrdinalIgnoreCase));
+            }
+            else
+            {
+                string qJson = JsonSerializer.Serialize(QuestsOverride, CloneOptions);
+                cloned.Quests = JsonSerializer.Deserialize<List<QuestDefinition>>(qJson, CloneOptions);
+                if (!cloned.HiddenTags.Any(t => string.Equals(t, "Quest", StringComparison.OrdinalIgnoreCase)))
+                    cloned.HiddenTags.Add("Quest");
+            }
+        }
+
+        // 显式移除已废弃的基线属性（避免主动改被动或改效果类型后残留旧 CooldownMax / DamageAmount）
+        if (RemoveAttributes is { Count: > 0 })
+        {
+            foreach (var rawAttr in RemoveAttributes)
+            {
+                if (string.IsNullOrWhiteSpace(rawAttr)) continue;
+                string attrKey = rawAttr.Trim();
+                if (cloned.Attributes != null)
+                {
+                    var matchTop = cloned.Attributes.Keys.FirstOrDefault(k => string.Equals(k, attrKey, StringComparison.OrdinalIgnoreCase));
+                    if (matchTop != null) cloned.Attributes.Remove(matchTop);
+                }
+                if (cloned.Tiers != null)
+                {
+                    foreach (var td in cloned.Tiers.Values)
+                    {
+                        if (td?.Attributes == null) continue;
+                        var matchTier = td.Attributes.Keys.FirstOrDefault(k => string.Equals(k, attrKey, StringComparison.OrdinalIgnoreCase));
+                        if (matchTier != null) td.Attributes.Remove(matchTier);
+                    }
+                }
+            }
         }
 
         if (AttributeOverrides is { Count: > 0 })
@@ -1829,7 +1941,25 @@ public sealed class CardPatchDefinition
         if (TierAttributeOverrides is { Count: > 0 })
         {
             cloned.Tiers ??= new Dictionary<string, TierData>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (tierName, attrDelta) in TierAttributeOverrides)
+            // 降阶新建时确定性选用当前最低已有阶作为 donor，杜绝 Dictionary 枚举无序漂移
+            static TierData? PickLowestTierDonor(Dictionary<string, TierData> tiers)
+            {
+                TierData? best = null;
+                int bestOrder = int.MaxValue;
+                foreach (var (k, td) in tiers)
+                {
+                    if (td == null) continue;
+                    int ord = (int)TierHelper.ParseTier(k);
+                    if (ord < bestOrder)
+                    {
+                        bestOrder = ord;
+                        best = td;
+                    }
+                }
+                return best;
+            }
+
+            foreach (var (tierName, attrDelta) in TierAttributeOverrides.OrderBy(kv => (int)TierHelper.ParseTier(kv.Key)))
             {
                 if (attrDelta == null) continue;
                 var existingKey = cloned.Tiers.Keys.FirstOrDefault(k => string.Equals(k, tierName, StringComparison.OrdinalIgnoreCase));
@@ -1839,8 +1969,7 @@ public sealed class CardPatchDefinition
                     {
                         Attributes = new Dictionary<string, double>(attrDelta, StringComparer.OrdinalIgnoreCase)
                     };
-                    // 继承相邻已有品阶的 AbilityIds / AuraIds / TooltipIds，防止新开阶 0 技能
-                    var donor = cloned.Tiers.Values.FirstOrDefault();
+                    var donor = PickLowestTierDonor(cloned.Tiers);
                     if (donor != null)
                     {
                         newTier.AbilityIds.AddRange(donor.AbilityIds);
@@ -1853,8 +1982,72 @@ public sealed class CardPatchDefinition
                 {
                     var td = cloned.Tiers[existingKey];
                     foreach (var (ak, av) in attrDelta)
+                    {
+                        var existingAttrKey = td.Attributes.Keys.FirstOrDefault(k => string.Equals(k, ak, StringComparison.OrdinalIgnoreCase));
+                        if (existingAttrKey != null && !string.Equals(existingAttrKey, ak, StringComparison.Ordinal))
+                            td.Attributes.Remove(existingAttrKey);
                         td.Attributes[ak] = av;
+                    }
                 }
+            }
+        }
+
+        // StartingTier 升阶裁剪与 Legendary ('Diamond','Legendary') 双键不变量守卫
+        if (!string.IsNullOrWhiteSpace(StartingTier) && cloned.Tiers is { Count: > 0 })
+        {
+            CardTier startTier = TierHelper.ParseTier(cloned.StartingTier);
+            if (startTier == CardTier.Legendary)
+            {
+                // Legendary 豁免：强剪 Bronze/Silver/Gold，并强制保/补 ('Diamond', 'Legendary') 双键
+                var toRemove = cloned.Tiers.Keys
+                    .Where(k =>
+                    {
+                        var ct = TierHelper.ParseTier(k);
+                        return ct != CardTier.Diamond && ct != CardTier.Legendary;
+                    })
+                    .ToList();
+                foreach (var rk in toRemove)
+                    cloned.Tiers.Remove(rk);
+
+                var diamondKey = cloned.Tiers.Keys.FirstOrDefault(k => string.Equals(k, "Diamond", StringComparison.OrdinalIgnoreCase));
+                var legendaryKey = cloned.Tiers.Keys.FirstOrDefault(k => string.Equals(k, "Legendary", StringComparison.OrdinalIgnoreCase));
+                if (legendaryKey != null && diamondKey == null)
+                {
+                    cloned.Tiers["Diamond"] = CloneTierData(cloned.Tiers[legendaryKey]);
+                }
+                else if (diamondKey != null && legendaryKey == null)
+                {
+                    cloned.Tiers["Legendary"] = CloneTierData(cloned.Tiers[diamondKey]);
+                }
+            }
+            else
+            {
+                var toRemove = cloned.Tiers.Keys
+                    .Where(k => TierHelper.ParseTier(k) < startTier)
+                    .ToList();
+                foreach (var rk in toRemove)
+                    cloned.Tiers.Remove(rk);
+
+                string canonicalStart = startTier.ToString();
+                if (!cloned.Tiers.Keys.Any(k => string.Equals(k, canonicalStart, StringComparison.OrdinalIgnoreCase))
+                    && cloned.Tiers.Count > 0)
+                {
+                    var lowestRemaining = cloned.Tiers
+                        .OrderBy(kv => (int)TierHelper.ParseTier(kv.Key))
+                        .First().Value;
+                    cloned.Tiers[canonicalStart] = CloneTierData(lowestRemaining);
+                }
+            }
+        }
+
+        if (RemoveEnchantments is { Count: > 0 } && cloned.Enchantments != null)
+        {
+            foreach (var remEnch in RemoveEnchantments)
+            {
+                if (string.IsNullOrWhiteSpace(remEnch)) continue;
+                var match = cloned.Enchantments.Keys.FirstOrDefault(k => string.Equals(k, remEnch.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (match != null)
+                    cloned.Enchantments.Remove(match);
             }
         }
 
@@ -1863,14 +2056,66 @@ public sealed class CardPatchDefinition
             cloned.Enchantments ??= new Dictionary<string, EnchantmentData>(StringComparer.OrdinalIgnoreCase);
             foreach (var (ek, ev) in EnchantmentOverrides)
             {
-                if (ev != null)
-                    cloned.Enchantments[ek] = ev;
+                if (ev == null || string.IsNullOrWhiteSpace(ek)) continue;
+                string evJson = JsonSerializer.Serialize(ev, CloneOptions);
+                var clonedEnch = JsonSerializer.Deserialize<EnchantmentData>(evJson, CloneOptions);
+                if (clonedEnch == null) continue;
+                if (clonedEnch.Tags is { Count: > 0 })
+                {
+                    clonedEnch.Tags = clonedEnch.Tags
+                        .Where(CardTagContract.TryAcceptVisibleTag)
+                        .Select(t => t.Trim())
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                }
+                if (clonedEnch.Abilities is { Count: > 0 })
+                    clonedEnch.HasAbilities = true;
+                if (clonedEnch.Auras is { Count: > 0 })
+                    clonedEnch.HasAuras = true;
+
+                var existingEnchKey = cloned.Enchantments.Keys.FirstOrDefault(k => string.Equals(k, ek.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (existingEnchKey != null && !string.Equals(existingEnchKey, ek.Trim(), StringComparison.Ordinal))
+                    cloned.Enchantments.Remove(existingEnchKey);
+                cloned.Enchantments[ek.Trim()] = clonedEnch;
             }
         }
 
-        if (AbilitiesOverride is { Count: > 0 })
+        // 将 EnchantTooltipsZh 回填至目标 EnchantmentData.Localization，确保服务端 TooltipFormatter 与客户端渲染一致
+        if (EnchantTooltipsZh is { Count: > 0 } && cloned.Enchantments is { Count: > 0 })
         {
-            cloned.Abilities = new Dictionary<string, AbilityDefinition>(AbilitiesOverride);
+            foreach (var (ek, tips) in EnchantTooltipsZh)
+            {
+                if (string.IsNullOrWhiteSpace(ek) || tips is not { Count: > 0 }) continue;
+                var matchKey = cloned.Enchantments.Keys.FirstOrDefault(k => string.Equals(k, ek.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (matchKey == null) continue;
+                var enchData = cloned.Enchantments[matchKey];
+                if (enchData == null) continue;
+                enchData.Localization ??= new LocalizationBlock();
+                var entries = new List<TooltipEntry>(tips.Count);
+                for (int ti = 0; ti < tips.Count; ti++)
+                {
+                    string tipText = tips[ti];
+                    if (string.IsNullOrWhiteSpace(tipText)) continue;
+                    entries.Add(new TooltipEntry
+                    {
+                        TooltipType = "Active",
+                        Content = new LocalizedText
+                        {
+                            Key = OverlayLocalizationStore.ComputeOfficialMd5Hash(tipText),
+                            Text = tipText
+                        }
+                    });
+                }
+                if (entries.Count > 0)
+                    enchData.Localization.Tooltips = entries;
+            }
+        }
+
+        if (AbilitiesOverride != null)
+        {
+            string abJson = JsonSerializer.Serialize(AbilitiesOverride, CloneOptions);
+            cloned.Abilities = JsonSerializer.Deserialize<Dictionary<string, AbilityDefinition>>(abJson, CloneOptions)
+                ?? new Dictionary<string, AbilityDefinition>();
             if (cloned.Tiers != null && cloned.Tiers.Count > 0)
             {
                 var allKeys = cloned.Abilities.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
@@ -1882,9 +2127,28 @@ public sealed class CardPatchDefinition
             }
         }
 
-        if (AurasOverride is { Count: > 0 })
+        if (TierAbilityIdsOverride is { Count: > 0 } && cloned.Tiers != null)
         {
-            cloned.Auras = new Dictionary<string, AuraDefinition>(AurasOverride);
+            foreach (var (tierName, ids) in TierAbilityIdsOverride)
+            {
+                if (ids == null) continue;
+                var matchTier = cloned.Tiers.Keys.FirstOrDefault(k => string.Equals(k, tierName, StringComparison.OrdinalIgnoreCase));
+                if (matchTier == null) continue;
+                var td = cloned.Tiers[matchTier];
+                td.AbilityIds.Clear();
+                foreach (var id in ids)
+                {
+                    if (!string.IsNullOrWhiteSpace(id) && cloned.Abilities.ContainsKey(id))
+                        td.AbilityIds.Add(id);
+                }
+            }
+        }
+
+        if (AurasOverride != null)
+        {
+            string auJson = JsonSerializer.Serialize(AurasOverride, CloneOptions);
+            cloned.Auras = JsonSerializer.Deserialize<Dictionary<string, AuraDefinition>>(auJson, CloneOptions)
+                ?? new Dictionary<string, AuraDefinition>();
             if (cloned.Tiers != null && cloned.Tiers.Count > 0)
             {
                 var allKeys = cloned.Auras.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
@@ -1892,6 +2156,23 @@ public sealed class CardPatchDefinition
                 {
                     td.AuraIds.Clear();
                     td.AuraIds.AddRange(allKeys);
+                }
+            }
+        }
+
+        if (TierAuraIdsOverride is { Count: > 0 } && cloned.Tiers != null)
+        {
+            foreach (var (tierName, ids) in TierAuraIdsOverride)
+            {
+                if (ids == null) continue;
+                var matchTier = cloned.Tiers.Keys.FirstOrDefault(k => string.Equals(k, tierName, StringComparison.OrdinalIgnoreCase));
+                if (matchTier == null) continue;
+                var td = cloned.Tiers[matchTier];
+                td.AuraIds.Clear();
+                foreach (var id in ids)
+                {
+                    if (!string.IsNullOrWhiteSpace(id) && cloned.Auras.ContainsKey(id))
+                        td.AuraIds.Add(id);
                 }
             }
         }
@@ -1961,13 +2242,25 @@ public sealed class CardPatchDefinition
                 if (cloned.Tiers != null)
                 {
                     foreach (var td in cloned.Tiers.Values)
+                    {
                         td.TooltipIds.Clear();
+                        for (int idx = 0; idx < tips.Count; idx++)
+                            td.TooltipIds.Add(idx);
+                    }
                 }
             }
         }
 
         return cloned;
     }
+
+    private static TierData CloneTierData(TierData source) => new()
+    {
+        Attributes = new Dictionary<string, double>(source.Attributes, StringComparer.OrdinalIgnoreCase),
+        AbilityIds = new List<string>(source.AbilityIds),
+        AuraIds = new List<string>(source.AuraIds),
+        TooltipIds = new List<int>(source.TooltipIds)
+    };
 
     public bool HasVisualOrTextOverride =>
         !string.IsNullOrWhiteSpace(TitleZh)
@@ -1983,23 +2276,32 @@ public sealed class CardPatchDefinition
         || (PassiveTooltipsEn is { Count: > 0 })
         || (EnchantTooltipsEn is { Count: > 0 })
         || (CounterDisplaysOverride is { Count: > 0 })
-        || !string.IsNullOrWhiteSpace(AccentColor);
+        || !string.IsNullOrWhiteSpace(AccentColor)
+        || !string.IsNullOrWhiteSpace(VersionBadge);
 
-    /// <summary>P0-25：只要补丁对目标原版卡存在任意字段改动（数值/阶位/标签/附魔/能力/光环/机制/文本/美术/计数器/切板等）均返回 true。</summary>
+    /// <summary>P0-25：只要补丁对目标原版卡存在任意字段改动（数值/阶位/尺寸/标签/任务/附魔/能力/光环/机制/文本/美术/计数器/切板等）均返回 true。</summary>
     public bool HasAnyMutation =>
         HasVisualOrTextOverride
         || !string.IsNullOrWhiteSpace(StartingTier)
+        || !string.IsNullOrWhiteSpace(Size)
         || !string.IsNullOrWhiteSpace(SpawningEligibility)
         || (Heroes is { Count: > 0 })
+        || ReplaceTags
         || AddTags.Count > 0
         || RemoveTags.Count > 0
         || AddHiddenTags.Count > 0
         || RemoveHiddenTags.Count > 0
+        || (RemoveAttributes is { Count: > 0 })
         || (AttributeOverrides is { Count: > 0 })
         || (TierAttributeOverrides is { Count: > 0 })
         || (EnchantmentOverrides is { Count: > 0 })
-        || (AbilitiesOverride is { Count: > 0 })
-        || (AurasOverride is { Count: > 0 })
+        || (RemoveEnchantments is { Count: > 0 })
+        || AbilitiesOverride != null
+        || AurasOverride != null
+        || (TierAbilityIdsOverride is { Count: > 0 })
+        || (TierAuraIdsOverride is { Count: > 0 })
+        || QuestsOverride != null
+        || ClearQuests
         || (CustomMechanicsOverride is { Count: > 0 })
         || ArtRect != null
         || !string.IsNullOrWhiteSpace(BoardOverride)
@@ -2007,23 +2309,31 @@ public sealed class CardPatchDefinition
 
     /// <summary>
     /// 视觉换肤底座判定：仅修改卡面贴图（CustomArtFile / CustomBgArtFile / ArtRect），
-    /// 绝不含任何数值、品阶、标签、技能、光环、机制、文案或切板改动。
+    /// 绝不含任何数值、品阶、尺寸、标签、任务、技能、光环、机制、文案或切板改动。
     /// </summary>
     [JsonIgnore]
     public bool IsVisualArtOnly =>
         (!string.IsNullOrWhiteSpace(CustomArtFile) || !string.IsNullOrWhiteSpace(CustomBgArtFile) || ArtRect != null)
         && string.IsNullOrWhiteSpace(StartingTier)
+        && string.IsNullOrWhiteSpace(Size)
         && string.IsNullOrWhiteSpace(SpawningEligibility)
         && (Heroes == null || Heroes.Count == 0)
+        && !ReplaceTags
         && AddTags.Count == 0
         && RemoveTags.Count == 0
         && AddHiddenTags.Count == 0
         && RemoveHiddenTags.Count == 0
+        && (RemoveAttributes == null || RemoveAttributes.Count == 0)
         && (AttributeOverrides == null || AttributeOverrides.Count == 0)
         && (TierAttributeOverrides == null || TierAttributeOverrides.Count == 0)
         && (EnchantmentOverrides == null || EnchantmentOverrides.Count == 0)
-        && (AbilitiesOverride == null || AbilitiesOverride.Count == 0)
-        && (AurasOverride == null || AurasOverride.Count == 0)
+        && (RemoveEnchantments == null || RemoveEnchantments.Count == 0)
+        && AbilitiesOverride == null
+        && AurasOverride == null
+        && (TierAbilityIdsOverride == null || TierAbilityIdsOverride.Count == 0)
+        && (TierAuraIdsOverride == null || TierAuraIdsOverride.Count == 0)
+        && QuestsOverride == null
+        && !ClearQuests
         && (CustomMechanicsOverride == null || CustomMechanicsOverride.Count == 0)
         && string.IsNullOrWhiteSpace(TitleZh)
         && string.IsNullOrWhiteSpace(TitleEn)
@@ -2037,6 +2347,7 @@ public sealed class CardPatchDefinition
         && (EnchantTooltipsEn == null || EnchantTooltipsEn.Count == 0)
         && (CounterDisplaysOverride == null || CounterDisplaysOverride.Count == 0)
         && string.IsNullOrWhiteSpace(AccentColor)
+        && string.IsNullOrWhiteSpace(VersionBadge)
         && string.IsNullOrWhiteSpace(BoardOverride)
         && string.IsNullOrWhiteSpace(Presentation);
 }

@@ -301,13 +301,23 @@ public static class CustomRuleEndpoints
                 {
                     incoming.AllowMultiplePartnerPortals = current.AllowMultiplePartnerPortals;
                 }
+                if (!Has("historicalCardOverrides") && current.HistoricalCardOverrides is { Count: > 0 })
+                {
+                    incoming.HistoricalCardOverrides = new Dictionary<string, string>(
+                        current.HistoricalCardOverrides,
+                        StringComparer.OrdinalIgnoreCase);
+                }
+                if (!Has("historicalPresetId") && !string.IsNullOrWhiteSpace(current.HistoricalPresetId))
+                {
+                    incoming.HistoricalPresetId = current.HistoricalPresetId;
+                }
 
                 // 老客户端在旧的整数种子框里填了新值 → 清空文本种子，让旧整数种子按旧行为生效
                 if (!Has("customSeedText") && incoming.FixedRunSeed is int legacy && legacy != 0 && legacy != current.FixedRunSeed)
                     incoming.CustomSeedText = null;
 
                 // 若用户修改规则使其偏离原声明预设（如微调基础数值、开局卡牌、遭遇倍率、模式专参或在标准模式附带词条），自动标记为 Custom
-                var extraMutators = ResolveAvailableModMutators(modHost, incoming.SelectedModIds);
+                var extraMutators = ResolveAvailableModMutators(modHost, BazaarCore.Mods.RunContentSelection.FromRules(incoming));
                 incoming.PresetId = incoming.ResolveEffectivePresetId(extraMutators, preserveUnregisteredMutators: modHost == null);
 
                 var updated = store.Set(accountId, incoming);
@@ -359,7 +369,7 @@ public static class CustomRuleEndpoints
             var noticesZh = new List<string>();
             var warningsZh = new List<string>();
             var filteredMutators = new List<FilteredMutatorReason>();
-            var extraMutators = ResolveAvailableModMutators(modHost, current.SelectedModIds);
+            var extraMutators = ResolveAvailableModMutators(modHost, BazaarCore.Mods.RunContentSelection.FromRules(current));
 
             // 若当前处于每日同种子挑战且未显式要求留在每日挑战，切换非经典官方预设时自动切回标准经典，避免破坏每日公平配方
             if (targetMode == ESpecialModeId.DailyChallenge && requestedMode == null && parsedPreset != EGameModePreset.PureOfficial)
@@ -454,7 +464,7 @@ public static class CustomRuleEndpoints
             var noticesZh = new List<string>();
             var warningsZh = new List<string>();
             var filteredMutators = new List<FilteredMutatorReason>();
-            var extraMutators = ResolveAvailableModMutators(modHost, current.SelectedModIds);
+            var extraMutators = ResolveAvailableModMutators(modHost, BazaarCore.Mods.RunContentSelection.FromRules(current));
 
             CustomRunRuleSet next;
             if (parsedMode == ESpecialModeId.DailyChallenge)
@@ -1109,12 +1119,12 @@ public static class CustomRuleEndpoints
 
     private static IReadOnlyDictionary<string, MutatorMetadata>? ResolveAvailableModMutators(
         ServerModHost? modHost,
-        IReadOnlyList<string>? selectedModIds)
+        BazaarCore.Mods.RunContentSelection selection)
     {
         if (modHost == null)
             return null;
 
-        var list = modHost.GetAllAvailableMutators(selectedModIds);
+        var list = modHost.GetAllAvailableMutators(selection);
         if (list == null || list.Count == 0)
             return null;
 
@@ -1246,11 +1256,20 @@ public static class CustomRuleEndpoints
             next.AllowMultiplePartnerPortals = current.AllowMultiplePartnerPortals;
             next.GhostOpponentMode = current.GhostOpponentMode;
             next.SelectedGhostLineupId = current.SelectedGhostLineupId;
+            if (current.HistoricalCardOverrides is { Count: > 0 })
+            {
+                next.HistoricalCardOverrides = new Dictionary<string, string>(
+                    current.HistoricalCardOverrides,
+                    StringComparer.OrdinalIgnoreCase);
+                next.HistoricalPresetId = current.HistoricalPresetId;
+            }
         }
         else
         {
             next.GhostOpponentMode = EGhostOpponentMode.Random;
             next.SelectedGhostLineupId = null;
+            next.HistoricalCardOverrides = null;
+            next.HistoricalPresetId = null;
         }
         // 保留种子与随机英雄排除名单
         next.CustomSeedText = current.CustomSeedText;

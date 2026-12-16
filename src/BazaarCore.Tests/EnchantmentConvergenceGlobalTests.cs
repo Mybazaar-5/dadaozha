@@ -32,7 +32,7 @@ namespace BazaarCore.Tests;
 /// 6. 沙盒 Tiny：对多附魔 Medium 物品挂 Tiny 绝不清空原附魔，对原版 Small 物品挂 Tiny 精准拦截；
 /// 7. CoreCard == null 重建兜底（直调 RestoreCoreEnchantmentsFromEntry + RunEngine 祭坛重建 + ShopEngine 镜像重建均 100% 无损恢复副附魔）；
 /// 8. 纯原版 0-Mod 多附魔新卡登记 + WireProtocolReconciler W8b 多附魔指纹修订号兜底屏障；
-/// 9. 海盗二次元皮肤包（mods/vanessa-anime-skin，enabledByDefault:false）未全局启用时 TryResolveAssetBySha256 命中全部 9 张 PNG 真实字节。
+/// 9. 纯视觉皮肤包（enabledByDefault:false）未全局启用时 TryResolveAssetBySha256 命中全部 PNG 真实字节。
 /// </summary>
 [Collection("ShopEngineStaticState")]
 public sealed class EnchantmentConvergenceGlobalTests
@@ -900,23 +900,22 @@ public sealed class EnchantmentConvergenceGlobalTests
     // =========================================================================
 
     [Fact]
-    public void T9_VanessaAnimeSkin_DisabledByDefault_TryResolveAssetBySha256_ReturnsRealPngBytes()
+    public void T9_VisualSkinPack_DisabledByDefault_TryResolveAssetBySha256_ReturnsRealPngBytes()
     {
-        string sourceSkinDir = Path.Combine(Shared.MainRepoRoot, "mods", "vanessa-anime-skin");
-        Assert.True(Directory.Exists(sourceSkinDir), $"未找到本地皮肤 Mod 目录：{sourceSkinDir}");
-        string sourceAssetsDir = Path.Combine(sourceSkinDir, "assets");
-        var pngFiles = Directory.GetFiles(sourceAssetsDir, "*.png", SearchOption.TopDirectoryOnly)
-            .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        Assert.Equal(9, pngFiles.Length);
+        Assert.False(Directory.Exists(Path.Combine(Shared.MainRepoRoot, "mods", "vanessa-anime-skin")),
+            "v17.3 已彻底下架内置二次元皮肤 mods/vanessa-anime-skin");
 
-        // 仅拷贝 vanessa-anime-skin 到隔离临时目录（避免触发其他默认启用 Mod 的全局 Hook 副作用）
         string tempRoot = Path.Combine(Path.GetTempPath(), $"bazaar_ecgt_skin_{Guid.NewGuid():N}");
         string tempModsDir = Path.Combine(tempRoot, "mods");
-        string tempSkinDir = Path.Combine(tempModsDir, "vanessa-anime-skin");
+        const string skinId = "synthetic-visual-skin";
+        string tempSkinDir = VisualSkinStudioTests.CreateSyntheticVisualSkinPack(Path.Combine(tempModsDir, skinId), skinId);
         string tempStateDir = Path.Combine(tempRoot, "state");
         Directory.CreateDirectory(tempStateDir);
-        CopyDirectoryRecursive(sourceSkinDir, tempSkinDir);
+
+        var pngFiles = Directory.GetFiles(Path.Combine(tempSkinDir, "assets"), "*.png", SearchOption.TopDirectoryOnly)
+            .OrderBy(p => Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        Assert.Equal(3, pngFiles.Length);
 
         try
         {
@@ -927,14 +926,14 @@ public sealed class EnchantmentConvergenceGlobalTests
                 Shared.CreateValidCardIdsCopy(),
                 modsRootOverride: tempModsDir);
 
-            // 确认 vanessa-anime-skin 确实保持 enabledByDefault:false（未全局启用）
+            // 确认纯视觉皮肤包确实保持 enabledByDefault:false（未全局启用）
             var skinStatus = Assert.Single(
                 host.GetAllModStatuses(),
-                m => string.Equals(m.Id, "vanessa-anime-skin", StringComparison.OrdinalIgnoreCase));
-            Assert.False(skinStatus.Enabled, "vanessa-anime-skin 应默认保持未全局启用状态");
+                m => string.Equals(m.Id, skinId, StringComparison.OrdinalIgnoreCase));
+            Assert.False(skinStatus.Enabled, "纯视觉皮肤包应默认保持未全局启用状态");
             Assert.False(skinStatus.Loaded, "未全局启用时不应进入全局已加载列表");
 
-            // 逐一验证全部 9 张 PNG（hero_vanessa.png + 8 张海盗卡图）均可通过 SHA256 解析并返回真实字节
+            // 逐一验证全部 PNG（hero_vanessa.png + 2 张卡图）均可通过 SHA256 解析并返回真实字节
             foreach (string pngPath in pngFiles)
             {
                 byte[] expectedBytes = File.ReadAllBytes(pngPath);

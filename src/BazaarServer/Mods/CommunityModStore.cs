@@ -378,7 +378,7 @@ public sealed class CommunityModStore
         if (presentIds.Count > 0)
         {
             // 统一通过隔离 ModRegistry 递归展开传递依赖闭包并完成两阶段 Patch 合并与中文词条合成
-            var isoReg = _modHost.ResolveEffectiveRegistryForMods(presentIds);
+            var isoReg = _modHost.ResolveEffectiveRegistryForMods(RunContentSelection.FromModIds(presentIds));
 
             foreach (var pkg in isoReg.LoadedPackages)
             {

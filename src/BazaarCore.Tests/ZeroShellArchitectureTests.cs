@@ -20,7 +20,7 @@ namespace BazaarCore.Tests;
 
 /// <summary>
 /// 全仓「零借壳（Zero-Shell Standalone TCard）」架构 6 大核心契约回归测试套件：
-///   1. 全量 93 枚海克斯 + 4 套内置 Mod + 1 套示例 Mod 独立 UUIDv5 100% 唯一、0 撞原版库、0 baseVisualTemplateId，且 8 组纯净 ArtKey 100% 实机命中；
+///   1. 全量 93 枚海克斯 + 3 套内置 Mod + 1 套示例 Mod 独立 UUIDv5 100% 唯一、0 撞原版库、0 baseVisualTemplateId，且 8 组纯净 ArtKey 100% 实机命中；
 ///   2. 真实运行 DynamicGameDataOverlayBuilder 合成动态 GameData.db.zip，解压 SQLite cards &amp; monsters 表逐行严格枚举/结构核验；
 ///   3. 4101c951（Farm Fresh Ingredients）在动态库中保留原 Id 与真实文案/条件，原位修复 ArtKey == Reward_DarkwaterAnglerfish.png；
 ///   4. 带废弃 baseVisualTemplateId（含故意填 Depleted Device 毒壳）的老 Mod 兼容加载，引擎 100% 忽略、ModValidator 仅报 Info（DEPRECATED_BASE_VISUAL_ID）、生成卡 100% 可售零毒标签；
@@ -38,8 +38,7 @@ public sealed class ZeroShellArchitectureTests
     [
         "ai-chan-war",
         "clockwork-forge",
-        "mirror-world",
-        "vanessa-anime-skin"
+        "mirror-world"
     ];
 
     private static readonly string[] RequiredFourTiers = ["Bronze", "Silver", "Gold", "Diamond"];
@@ -142,7 +141,7 @@ public sealed class ZeroShellArchitectureTests
             && string.Equals(c.ArtKey, StandaloneCardIdentity.FarmFreshIngredientsSafeArtKey, StringComparison.Ordinal)),
             "FarmFreshIngredientsSafeArtKey 未命中合法原版卡");
 
-        // 2. 收集全部 93 枚海克斯 + 4 内置 Mod + 1 示例 Mod 的独立 UUIDv5
+        // 2. 收集全部 93 枚海克斯 + 内置 Mod + 1 示例 Mod 的独立 UUIDv5
         var seenCardGuids = new Dictionary<Guid, string>();
         var seenMonsterGuids = new Dictionary<Guid, string>();
 
@@ -157,7 +156,7 @@ public sealed class ZeroShellArchitectureTests
         }
 
         var packages = LoadAllBuiltInAndSampleModPackages();
-        Assert.Equal(5, packages.Count);
+        Assert.Equal(BuiltInModNames.Length + 1, packages.Count);
 
         int customCardEntries = 0;
         int customMonsterEntries = 0;

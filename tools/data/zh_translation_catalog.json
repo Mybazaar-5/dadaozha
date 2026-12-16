@@ -4296,6 +4296,16 @@
       "id": "ptr_destroyed_deal_damage",
       "pattern": "^When this is [Dd]estroyed, [Dd]eal (\\{[^{}]+\\}|\\d+) [Dd]amage\\.?$",
       "replacement": "此物品被摧毁时，造成$1伤害"
+    },
+    {
+      "id": "ui_crit_dmg_inline_suffix",
+      "pattern": "^(.+?)\\s*\\(Crit Dmg\\s+(\\d+%)\\)$",
+      "replacement": "$1（爆伤 $2）"
+    },
+    {
+      "id": "ui_crit_dmg_standalone",
+      "pattern": "^Crit Dmg:\\s*(\\d+%)$",
+      "replacement": "爆伤：$1"
     }
   ],
   "serverMessageOverrides": {

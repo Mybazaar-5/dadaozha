@@ -533,7 +533,7 @@ public static class GameServerEndpoints
             string accountIdKey = account!.AccountId.ToString("N");
             var archetypeIndex = ctx.RequestServices.GetService<CardArchetypeIndex>();
             var (desiredRules, hasAuthoritativeLobby) = ResolveDesiredRulesForAccount(accountIdKey, init, playerRules, lobbies);
-            var runModCtx = modHost?.ResolveRunModContext(desiredRules.SelectedModIds, pool, monsters, archetypeIndex);
+            var runModCtx = modHost?.ResolveRunModContext(BazaarCore.Mods.RunContentSelection.FromRules(desiredRules), pool, monsters, archetypeIndex);
             var activeRepo = runModCtx?.Repository ?? modHost?.ActiveRepository ?? fallbackRepo;
             var runPool = runModCtx?.Pool ?? pool;
             var runMonsters = runModCtx?.Monsters ?? monsters;
@@ -600,7 +600,7 @@ public static class GameServerEndpoints
                                 DebugDump.Write(arena.Sid, arenaRid, arenaPayload, arenaMsg);
                             }
                             arenaVisualRev = arenaRun.VisualBindingsRevision;
-                            arenaModHash = ComputeEffectiveModSetHashLocal(arenaRun.CustomRules?.SelectedModIds, modHost);
+                            arenaModHash = ComputeEffectiveModSetHashLocalForSelection(BazaarCore.Mods.RunContentSelection.FromRules(arenaRun.CustomRules), modHost);
                             arenaRound = arena.RoundIndex + 1;
                             arenaTotalRounds = arena.TotalRounds;
                             arenaHero = arenaRun.Hero.ToString();
@@ -722,7 +722,7 @@ public static class GameServerEndpoints
                         CanResumeHeaderForInit(header, init, desiredRules, hasAuthoritativeLobby))
                     {
                         resumedModCtx = modHost?.ResolveRunModContext(
-                            header.CustomRules?.SelectedModIds, pool, monsters, archetypeIndex);
+                            BazaarCore.Mods.RunContentSelection.FromRules(header.CustomRules), pool, monsters, archetypeIndex);
                         var resumedRepo = resumedModCtx?.Repository ?? modHost?.ActiveRepository ?? fallbackRepo;
 
                         if (RunSnapshotSerializer.TryDeserialize(
@@ -801,7 +801,7 @@ public static class GameServerEndpoints
                     bool starterDone = resumedStarterDone ?? resumedRun.StartSelectionDone;
                     resumedRun.StartSelectionDone = starterDone;
 
-                    resumedModCtx ??= modHost?.ResolveRunModContext(resumedRun.CustomRules?.SelectedModIds, pool, monsters, archetypeIndex);
+                    resumedModCtx ??= modHost?.ResolveRunModContext(BazaarCore.Mods.RunContentSelection.FromRules(resumedRun.CustomRules), pool, monsters, archetypeIndex);
                     var resumedEngine = new RunEngine(
                         resumedRun,
                         resumedModCtx?.Pool ?? runPool,
@@ -1001,7 +1001,7 @@ public static class GameServerEndpoints
                         DebugDump.Write(arena.Sid, arenaRespRid, arenaRespPayload, arenaReply);
                     }
                     arenaVisualRev = arenaRun?.VisualBindingsRevision;
-                    arenaModHash = ComputeEffectiveModSetHashLocal(arenaRun?.CustomRules?.SelectedModIds, modHost);
+                    arenaModHash = ComputeEffectiveModSetHashLocalForSelection(BazaarCore.Mods.RunContentSelection.FromRules(arenaRun?.CustomRules), modHost);
                 }
                 finally
                 {
@@ -1077,7 +1077,7 @@ public static class GameServerEndpoints
                     responseSid = session.Sid;
                     responseRid = cachedRespRid;
                     responseVisualRev = handle.Run.VisualBindingsRevision;
-                    responseModHash = ComputeEffectiveModSetHashLocal(handle.Run.CustomRules?.SelectedModIds, modHost);
+                    responseModHash = ComputeEffectiveModSetHashLocalForSelection(BazaarCore.Mods.RunContentSelection.FromRules(handle.Run.CustomRules), modHost);
                 }
                 else
                 {
@@ -1283,7 +1283,7 @@ public static class GameServerEndpoints
                     responseSid = session.Sid;
                     responseRid = session.RequestId;
                     responseVisualRev = handle.Run.VisualBindingsRevision;
-                    responseModHash = ComputeEffectiveModSetHashLocal(handle.Run.CustomRules?.SelectedModIds, modHost);
+                    responseModHash = ComputeEffectiveModSetHashLocalForSelection(BazaarCore.Mods.RunContentSelection.FromRules(handle.Run.CustomRules), modHost);
 
                     // P0-7：在写网络响应之前先将战后异步持久化入队（并纳入全局排空计数），
                     // 即使客户端随后在写响应瞬间断连抛出 IOException/OperationCanceledException，幽灵/回放/锦标赛落盘也不会丢失
@@ -2193,9 +2193,13 @@ public static class GameServerEndpoints
         return true;
     }
 
-    /// <summary>D3-P1-12（合流胶水 #5）：统一委托 ServerModHost.ComputeEffectiveModSetHash（含递归依赖闭包与 cosmetic 过滤）。</summary>
+    /// <summary>D3-P1-12（合流胶水 #5）：统一委托 ServerModHost.ComputeEffectiveModSetHashForSelection（含递归依赖闭包、历史版本覆写指纹与 cosmetic 过滤）。</summary>
+    public static string ComputeEffectiveModSetHashLocalForSelection(BazaarCore.Mods.RunContentSelection? selection, ServerModHost? modHost)
+        => ServerModHost.ComputeEffectiveModSetHashForSelection(selection, modHost);
+
+    /// <summary>向后兼容重载（纯 Mod ID 列表；不与 RunContentSelection 产生 null 字面量二义性）。</summary>
     public static string ComputeEffectiveModSetHashLocal(IReadOnlyList<string>? selectedModIds, ServerModHost? modHost)
-        => ServerModHost.ComputeEffectiveModSetHash(selectedModIds, modHost);
+        => ServerModHost.ComputeEffectiveModSetHashForSelection(BazaarCore.Mods.RunContentSelection.FromModIds(selectedModIds), modHost);
 
     private static byte[] SerializeAndRecordResponse(
         Session session,
@@ -2226,7 +2230,7 @@ public static class GameServerEndpoints
         ServerModHost? modHost)
     {
         long? visualRev = run != null ? run.VisualBindingsRevision : null;
-        string effectiveModHash = ComputeEffectiveModSetHashLocal(run?.CustomRules?.SelectedModIds, modHost);
+        string effectiveModHash = ComputeEffectiveModSetHashLocalForSelection(BazaarCore.Mods.RunContentSelection.FromRules(run?.CustomRules), modHost);
         return WriteSerializedPayload(ctx, payload, sid, responseRid, visualRev, effectiveModHash, run?.RunId, run?.StateVersion);
     }
 

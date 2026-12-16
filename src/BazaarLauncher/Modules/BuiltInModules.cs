@@ -193,10 +193,12 @@ internal sealed class WorkshopUiModule : BuiltInModuleBase
     protected override void OnEnableWithPatcher(SafeHarmonyPatcher patcher)
     {
         CustomGameplayUI.EnsureInstalled(patcher);
+        BazaarLauncher.Modules.Historical.HistoricalCompendiumModule.EnsureInstalled(patcher);
     }
 
     protected override void OnDisableCore()
     {
+        BazaarLauncher.Modules.Historical.HistoricalCompendiumModule.Shutdown();
         CustomGameplayUI.Shutdown();
     }
 }

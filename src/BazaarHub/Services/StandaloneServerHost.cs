@@ -1801,12 +1801,14 @@ public sealed class StandaloneServerHost : IDisposable
 
     /// <summary>
     /// 启动《The Bazaar》游戏进程；若当前托管着单机服务端，自动在游戏退出后优雅停服。
+    /// 支持可选 <paramref name="beforeStopServerOnGameExitAsync"/> 回调（在游戏退出后、单机服停服前触发，例如自动上传跨端云存档）。
     /// </summary>
     public Process LaunchGameAndWatch(
         string gameDir,
         PerformanceTuningOptions perfOptions,
         bool stopServerOnGameExit,
-        Action<string>? log = null)
+        Action<string>? log = null,
+        Func<int, Task>? beforeStopServerOnGameExitAsync = null)
     {
         string gameExe = Path.Combine(gameDir, "TheBazaar.exe");
         if (!File.Exists(gameExe))
@@ -1849,9 +1851,23 @@ public sealed class StandaloneServerHost : IDisposable
             try
             {
                 await gameProc.WaitForExitAsync();
-                string exitNotice = $"游戏进程（PID={gameProc.Id}）已退出（退出码 {gameProc.ExitCode}）。";
+                int exitCode = 0;
+                try { exitCode = gameProc.ExitCode; } catch { }
+                string exitNotice = $"游戏进程（PID={gameProc.Id}）已退出（退出码 {exitCode}）。";
                 log?.Invoke($"[启动] {exitNotice}");
                 LifecycleMessage?.Invoke(exitNotice);
+
+                if (beforeStopServerOnGameExitAsync != null)
+                {
+                    try
+                    {
+                        await beforeStopServerOnGameExitAsync(exitCode);
+                    }
+                    catch (Exception ex)
+                    {
+                        log?.Invoke($"[警告] 游戏退出后回调执行异常：{ex.Message}");
+                    }
+                }
 
                 if (stopServerOnGameExit && IsManagedServerRunning)
                 {

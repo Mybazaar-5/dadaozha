@@ -39,11 +39,11 @@ public sealed class UpdateSyncPage : UserControl
 
     public UpdateSyncPage()
     {
-        AutoScaleMode = AutoScaleMode.Dpi;
+        SuspendLayout();
         BackColor = HubTheme.BgWindow;
         Dock = DockStyle.Fill;
         DoubleBuffered = true;
-        Padding = new Padding(24, 18, 24, 18);
+        Padding = new Padding(22, 16, 22, 16);
 
         var root = new TableLayoutPanel
         {
@@ -55,10 +55,10 @@ public sealed class UpdateSyncPage : UserControl
         };
         HubTheme.EnableDoubleBuffer(root);
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));   // 统一顶部标题条
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));   // 三张版本对比卡
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));   // 全闪卡快捷开关与联动条
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));   // 操作栏与进度条
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 统一顶部标题条
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 三张版本对比卡
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 全闪卡快捷开关与联动条
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 操作栏与进度条
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 42));    // 同步文件明细
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 58));    // 服务器与本地 Mod 列表（纯视觉换肤高亮）
 
@@ -68,8 +68,10 @@ public sealed class UpdateSyncPage : UserControl
             Text = "更新说明",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Warning,
-            Size = new Size(110, 34),
-            Margin = new Padding(0, 0, 8, 0)
+            AutoSize = true,
+            LogicalMinWidth = 104,
+            LogicalMinHeight = 34,
+            Margin = new Padding(0, 0, 8, 2)
         };
         btnUpdateGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
 
@@ -78,8 +80,10 @@ public sealed class UpdateSyncPage : UserControl
             Text = "清理更新残留",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Refresh,
-            Size = new Size(128, 34),
-            Margin = new Padding(0, 0, 8, 0)
+            AutoSize = true,
+            LogicalMinWidth = 120,
+            LogicalMinHeight = 34,
+            Margin = new Padding(0, 0, 8, 2)
         };
         btnClean.Click += (_, _) => CleanResidualsRequested?.Invoke();
 
@@ -88,8 +92,10 @@ public sealed class UpdateSyncPage : UserControl
             Text = "创意工坊编辑器 (Web)",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Workshop,
-            Size = new Size(182, 34),
-            Margin = new Padding(0)
+            AutoSize = true,
+            LogicalMinWidth = 168,
+            LogicalMinHeight = 34,
+            Margin = new Padding(0, 0, 0, 2)
         };
         btnWorkshop.Click += (_, _) => OpenWorkshopRequested?.Invoke();
 
@@ -102,7 +108,8 @@ public sealed class UpdateSyncPage : UserControl
         // ── 2. 三张版本对比统计卡 ────────────────────────────────────────
         var statsGrid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 96,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -132,14 +139,18 @@ public sealed class UpdateSyncPage : UserControl
         // ── 2.5 全闪卡快捷联动条（1,241 张 · 默认关，与局内 ESC → 设置 → 大盗扎同源） ──
         var foilCard = new GoldCardPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             AccentBarColor = HubTheme.Gold,
-            Padding = new Padding(16, 7, 14, 7),
+            Padding = new Padding(16, 8, 14, 8),
             Margin = new Padding(0, 0, 0, 8)
         };
         var foilFlow = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -154,14 +165,14 @@ public sealed class UpdateSyncPage : UserControl
             Text = "解锁全部闪卡",
             Checked = false,
             AutoSize = true,
-            Margin = new Padding(0, 4, 14, 0)
+            Margin = new Padding(0, 2, 12, 2)
         };
         _chkAutoEquipFoil = new GoldToggleChip
         {
             Text = "自动装备已解锁闪卡",
             Checked = false,
             AutoSize = true,
-            Margin = new Padding(0, 4, 14, 0)
+            Margin = new Padding(0, 2, 12, 2)
         };
         _chkUnlockAllFoil.CheckedChanged += (_, _) =>
         {
@@ -204,21 +215,25 @@ public sealed class UpdateSyncPage : UserControl
         // ── 3. 同步操作与进度面板卡 ──────────────────────────────────────
         var toolbarCard = new GoldCardPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(14, 10, 14, 10),
             Margin = new Padding(0, 0, 0, 10)
         };
         var barLayout = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 5,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
-        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 156));
-        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 128));
-        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 144));
+        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
 
@@ -227,7 +242,9 @@ public sealed class UpdateSyncPage : UserControl
             Text = "同步插件与 Mod",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Sync,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            LogicalMinWidth = 140,
+            LogicalMinHeight = 36,
             Margin = new Padding(0, 1, 8, 1)
         };
         _btnSyncNow.Click += (_, _) => SyncRequested?.Invoke(true);
@@ -237,7 +254,9 @@ public sealed class UpdateSyncPage : UserControl
             Text = "仅检查差异",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Search,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            LogicalMinWidth = 114,
+            LogicalMinHeight = 36,
             Margin = new Padding(0, 1, 8, 1)
         };
         _btnCheckOnly.Click += (_, _) => SyncRequested?.Invoke(false);
@@ -247,7 +266,9 @@ public sealed class UpdateSyncPage : UserControl
             Text = "打开 Mod 缓存",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Folder,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            LogicalMinWidth = 128,
+            LogicalMinHeight = 36,
             Margin = new Padding(0, 1, 12, 1)
         };
         btnOpenCache.Click += (_, _) => OpenModCacheRequested?.Invoke();
@@ -357,7 +378,8 @@ public sealed class UpdateSyncPage : UserControl
         var modsTopBar = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 34,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -371,15 +393,16 @@ public sealed class UpdateSyncPage : UserControl
             Text = "Mod 与纯视觉换肤列表",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft
+            AutoSize = true,
+            Anchor = AnchorStyles.Left
         }, 0, 0);
 
         var modsBtnFlow = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
-            WrapContents = false,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = true,
             FlowDirection = FlowDirection.LeftToRight,
             BackColor = Color.Transparent,
             Margin = new Padding(8, 1, 0, 1)
@@ -390,8 +413,10 @@ public sealed class UpdateSyncPage : UserControl
             Text = "刷新列表",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Refresh,
-            Size = new Size(112, 30),
-            Margin = new Padding(0, 0, 6, 0)
+            AutoSize = true,
+            LogicalMinWidth = 100,
+            LogicalMinHeight = 32,
+            Margin = new Padding(0, 0, 6, 2)
         };
         btnRefreshCommunity.Click += (_, _) => RefreshCommunityModsRequested?.Invoke();
 
@@ -400,8 +425,10 @@ public sealed class UpdateSyncPage : UserControl
             Text = "下载选中 Mod",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Download,
-            Size = new Size(138, 30),
-            Margin = new Padding(0, 0, 6, 0)
+            AutoSize = true,
+            LogicalMinWidth = 124,
+            LogicalMinHeight = 32,
+            Margin = new Padding(0, 0, 6, 2)
         };
         btnDownloadMod.Click += (_, _) =>
         {
@@ -421,8 +448,10 @@ public sealed class UpdateSyncPage : UserControl
             Text = "上传本地 Mod",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Upload,
-            Size = new Size(126, 30),
-            Margin = new Padding(0, 0, 6, 0)
+            AutoSize = true,
+            LogicalMinWidth = 118,
+            LogicalMinHeight = 32,
+            Margin = new Padding(0, 0, 6, 2)
         };
         btnUploadMod.Click += (_, _) => UploadLocalModRequested?.Invoke();
 
@@ -430,8 +459,10 @@ public sealed class UpdateSyncPage : UserControl
         {
             Text = "删除卸载 Mod",
             Variant = GoldButtonVariant.DangerRed,
-            Size = new Size(118, 30),
-            Margin = new Padding(0)
+            AutoSize = true,
+            LogicalMinWidth = 110,
+            LogicalMinHeight = 32,
+            Margin = new Padding(0, 0, 0, 2)
         };
         btnDeleteMod.Click += (_, _) =>
         {
@@ -503,6 +534,11 @@ public sealed class UpdateSyncPage : UserControl
         root.Controls.Add(modsCard, 0, 5);
 
         Controls.Add(root);
+
+        AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ResumeLayout(false);
+        PerformLayout();
     }
 
     public void UpdateFoilSkinsState(HubFoilSkinsState? state, string? statusText = null)

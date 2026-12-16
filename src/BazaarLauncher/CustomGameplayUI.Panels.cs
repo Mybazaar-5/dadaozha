@@ -219,16 +219,20 @@ internal sealed partial class CustomGameplayUI
         public string BuiltSelectedItemsFingerprint = "";
         public string BuiltSelectedSkillsFingerprint = "";
 
-        // D6-P1-01/02/03：Wave 2/3 全部扩展字段与动态词条控件
+        // D6-P1-01/02/03 & Wave173：三区块平铺模式选择器（核心玩法 / 独立叠加开关 / 自由爽玩调节）与高级折叠控件
         public Action OnEdited;
         public TextMeshProUGUI ActiveModePresetLabel;
+        public TextMeshProUGUI CoreModeBadgeLabel;
+        public TextMeshProUGUI FlavorSectionBadgeLabel;
+        public GameObject FlavorLockedBannerGo;
+        public TextMeshProUGUI FlavorLockedBannerText;
+        public TextMeshProUGUI PresetCustomHintLabel;
         public Toggle TogEndlessMode;
         public TextMeshProUGUI EndlessModeHintLabel;
-        public readonly List<(string PresetId, string ModeId, string LabelZh, NativeUguiFactory.ButtonHandle Btn)> QuickModeButtons = new();
-        public readonly List<(string PresetId, string LabelZh, NativeUguiFactory.ButtonHandle Btn)> PresetButtons = new();
-        public GameObject MoreModesContainer;
-        public NativeUguiFactory.ButtonHandle MoreModesToggleBtn;
-        public bool MoreModesExpanded;
+        public GameObject EndlessMaxDayInlineWrap;
+        public NativeUguiFactory.ToggleHandle PromptTendencyLayer2Toggle;
+        public readonly List<(string ModeId, string LabelZh, string ShortDescZh, NativeUguiFactory.ButtonHandle Btn)> QuickModeButtons = new();
+        public readonly List<(string PresetId, string LabelZh, string ShortDescZh, NativeUguiFactory.ButtonHandle Btn)> PresetButtons = new();
         public GameObject AdvancedRulesContainer;
         public NativeUguiFactory.ButtonHandle AdvancedRulesToggleBtn;
         public bool AdvancedRulesExpanded;
@@ -1163,6 +1167,9 @@ internal sealed partial class CustomGameplayUI
         wsrt.offsetMin = new Vector2(28f, 4f);
         wsrt.offsetMax = new Vector2(-10f, 0f);
         _tourneyWaitBannerGo.SetActive(false);
+
+        // 4. 局内底部技能栏旁「+N · 全部技能」快捷入口按钮（Wave173 海量技能栏溢出样式优化）
+        BuildSkillOverflowHudEntryButton();
     }
 
     private void EnsureModalBuilt()
@@ -1997,23 +2004,22 @@ internal sealed partial class CustomGameplayUI
             GetRules = getRules,
             GetBuf = getBuf,
             OnEdited = onEdited,
-            MoreModesExpanded = false,
             AdvancedRulesExpanded = isTournament,
         };
 
-        // 0. 首屏置顶：核心 5 模式 + 独立无尽 + 3 套预设 + 折叠「更多娱乐模式（含每日种子等）」
+        // 首屏三区块直观平铺：区块 1 核心玩法(10选1) + 区块 2 独立叠加开关(无尽/野怪自选/流派弹窗) + 区块 3 自由爽玩调节(快捷资源档+玩法词条)
         BuildModeSelectionTopCard(parent, w, getRules, getBuf, onEdited);
 
-        // 折叠开关：进阶规则 / 词条 / 流派 / 初始活动 / 种子编排（个人模式默认折叠零拥挤，一键展开）
+        // 折叠开关：更多高级自定义（仅收纳低频精细调参，首屏已完整暴露全部核心玩法、叠加开关与爽玩词条）
         var advToggleBar = _ui.CreateCard("AdvancedRulesFoldHeader", parent, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 6, spacing: 4f);
         var advToggleRow = _ui.CreateHorizontalRow("Row", advToggleBar.transform, spacing: 8f);
         w.AdvancedRulesToggleBtn = _ui.CreateButton(
             "BtnToggleAdvancedRules",
             advToggleRow.transform,
             w.AdvancedRulesExpanded
-                ? "▾ 收起进阶规则 / 词条 / 流派 / 初始活动 / 种子编排"
-                : "▸ 展开进阶规则 / 词条 / 流派 / 初始活动 / 种子编排",
-            13.5f,
+                ? "▾ 收起更多高级自定义（种子 / 流派倾向 / 精细数值 / 开局发牌 / 初始活动 / 事件倍率）"
+                : "▸ 更多高级自定义（种子 / 流派倾向 / 精细数值 / 开局发牌 / 初始活动 / 事件倍率）",
+            13.2f,
             NativeUguiFactory.ColBtnNormal,
             NativeUguiFactory.ColBtnHover,
             NativeUguiFactory.ColGold,
@@ -2036,30 +2042,11 @@ internal sealed partial class CustomGameplayUI
 
         if (!isTournament)
         {
-            // v4：种子与每日对手（折叠在进阶区内，首屏更清爽）
             BuildSeedPlannerCard(advParent);
             _normalArchetypeGrid = BuildArchetypeTendencyCard(advParent, () => _normalRules, isPreRunPrompt: false);
         }
 
-        // 1. 野怪战利品全池自选开关（默认开启）
-        var lootCard = _ui.CreateCard("MonsterLootCard", advParent, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 10, spacing: 4f);
-        w.MonsterLootToggle = _ui.CreateToggle(
-            "MonsterLootToggle",
-            lootCard.transform,
-            "击败野怪后从全部战利品中自选 1 件",
-            true,
-            v =>
-            {
-                var r = getRules();
-                if (r != null) r.MonsterLootChooseOne = v;
-                onEdited?.Invoke();
-            },
-            fontSize: 15f);
-        _ui.CreateText("LootHint", lootCard.transform,
-            "关闭后改为从野怪掉落中随机获得 1 件。",
-            13f, NativeUguiFactory.ColMuted);
-
-        // 2. 开局数值预设
+        // 2. 开局精细数值微调
         var statsCard = _ui.CreateCard("StartingStatsCard", advParent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 10, spacing: 6f);
         var sHeader = _ui.CreateHorizontalRow("Header", statsCard.transform, spacing: 8f);
         var sTitle = _ui.CreateText("Title", sHeader.transform, "开局数值预设", 15.5f, NativeUguiFactory.ColGold, FontStyles.Bold);
@@ -2297,6 +2284,9 @@ internal sealed partial class CustomGameplayUI
         return w;
     }
 
+    internal string GetCurrentNormalCombinedModeSummaryZh()
+        => FormatCombinedModeSummaryZh(_normalRules);
+
     private void BuildModeSelectionTopCard(
         Transform parent,
         RuleEditorWidgets w,
@@ -2304,24 +2294,40 @@ internal sealed partial class CustomGameplayUI
         Func<RuleEditorBuffer> getBuf,
         Action onEdited)
     {
-        var card = _ui.CreateCard("ModeSelectionTopCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGold, padH: 12, padV: 10, spacing: 7f);
-        var hdr = _ui.CreateHorizontalRow("Header", card.transform, spacing: 8f);
-        var title = _ui.CreateText("Title", hdr.transform, "选择玩法模式", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
-        NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 24f);
-        w.ActiveModePresetLabel = _ui.CreateText("ActiveMode", hdr.transform, "标准经典", 13f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
-        NativeUguiFactory.SetLayout(w.ActiveModePresetLabel.gameObject, minW: 160f, prefW: 220f, minH: 24f);
-
         w.QuickModeButtons.Clear();
         w.PresetButtons.Clear();
 
-        void AddModeChip(Transform rowParent, string label, string modeId, int idxTag)
+        // ── 顶部实时组合总览条（一眼确认最终生效组合，零误解）──
+        var summaryBar = _ui.CreateCard("ModeCombinationSummaryBar", parent, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 12, padV: 8, spacing: 4f);
+        var sumRow = _ui.CreateHorizontalRow("SumRow", summaryBar.transform, spacing: 8f);
+        var sumTag = _ui.CreateText("SumTag", sumRow.transform, w.IsTournament ? "当前房规组合：" : "下局生效组合：", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(sumTag.gameObject, minW: 104f, prefW: 108f, minH: 24f);
+        w.ActiveModePresetLabel = _ui.CreateText("ActiveMode", sumRow.transform, "标准经典 · 原版平衡", 14f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineLeft, wrap: true);
+        NativeUguiFactory.SetLayout(w.ActiveModePresetLabel.gameObject, flexW: 1f, minH: 24f);
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 区块 1：核心玩法（单选 · 10 选 1 平铺 2×5，绝不折叠藏匿）
+        // ═══════════════════════════════════════════════════════════════════════
+        var coreCard = _ui.CreateCard("Section1CoreModeCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGold, padH: 12, padV: 10, spacing: 7f);
+        var coreHdr = _ui.CreateHorizontalRow("Header", coreCard.transform, spacing: 8f);
+        var coreTitle = _ui.CreateText("Title", coreHdr.transform, "1. 核心玩法（单选）", 15.2f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(coreTitle.gameObject, flexW: 1f, minH: 24f);
+        w.CoreModeBadgeLabel = _ui.CreateText("CoreBadge", coreHdr.transform, "当前：标准经典", 12.8f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
+        NativeUguiFactory.SetLayout(w.CoreModeBadgeLabel.gameObject, minW: 140f, prefW: 210f, minH: 24f);
+
+        _ui.CreateText("CoreSubtitle", coreCard.transform,
+            "决定本局主规则，每次只选一个；切换核心玩法时，下方已开启的叠加开关与爽玩调节会自动保留。",
+            12.2f, NativeUguiFactory.ColMuted, wrap: true);
+
+        void AddCoreModeCardButton(Transform rowParent, string modeId, string titleZh, string shortDescZh, int idxTag)
         {
-            var btn = _ui.CreateButton("ModeBtn_" + idxTag, rowParent, label, 12.5f,
-                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+            string initialLabel = $"<b>{titleZh}</b>\n<size=11><color=#C8C0B4>{shortDescZh}</color></size>";
+            var btn = _ui.CreateButton("ModeBtn_" + idxTag + "_" + modeId, rowParent, initialLabel, 13f,
+                NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
                 {
                     if (w.IsTournament && IsTournamentIncompatibleMode(modeId))
                     {
-                        string blockMsg = $"锦标赛不支持「{label}」（与多人同步赛制冲突，仅支持经典/无尽/跨职业大乱斗/肉鸽词条/海克斯强化）。";
+                        string blockMsg = $"锦标赛不支持「{titleZh}」（仅支持标准经典 / 海克斯强化 / 跨职业大乱斗 / 全员迷你 / 多重附魔 / 随机标签 / 随机尺寸）。";
                         SetStatus(blockMsg, isError: true);
                         ShowToastBanner(blockMsg, isError: true);
                         return;
@@ -2330,162 +2336,55 @@ internal sealed partial class CustomGameplayUI
                     if (r == null) return;
                     r.EnsureCollections();
                     int prevMutCount = r.MutatorIds.Count;
-                    string presetToKeep = string.Equals(modeId, "Standard", StringComparison.OrdinalIgnoreCase)
-                        ? (string.IsNullOrWhiteSpace(r.PresetId) ? "PureOfficial" : r.PresetId)
-                        : "PureOfficial";
-                    r.ApplyLocalPresetDefaults(presetToKeep, modeId);
+                    r.ApplyCoreModeSelection(modeId);
                     int afterMutCount = r.MutatorIds.Count;
+                    string combined = FormatCombinedModeSummaryZh(r);
                     if (!w.IsTournament)
                     {
                         Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(r.SpecialModeId, r.PresetId);
                         if (prevMutCount > 0 && afterMutCount == 0)
-                            SetStatus($"已切换下局模式为「{label}」（已清空不兼容词条；保存或关窗后下局生效）", isError: false);
-                        else if (afterMutCount > 0)
-                            SetStatus($"已切换下局模式为「{label}」（已保留当前 {afterMutCount} 条词条；保存或关窗后下局生效）", isError: false);
+                            SetStatus($"已选核心玩法「{titleZh}」（每日同种子使用官方固定配方，已清空自选词条；保存或关窗后生效）", isError: false);
                         else
-                            SetStatus($"已切换下局模式为「{label}」（保存或关窗后下局生效）", isError: false);
+                            SetStatus($"已选核心玩法「{titleZh}」 · 当前组合：{combined}（保存或关窗后下局生效）", isError: false);
                     }
                     else
                     {
-                        SetStatus($"已更新锦标赛房规草稿为「{label}」（点击「保存并广播」同步全房）", isError: false);
+                        SetStatus($"已更新锦标赛房规为「{combined}」（点击「保存并广播」同步全房）", isError: false);
                     }
                     SyncEditorWidgets(w, r, getBuf());
                     onEdited?.Invoke();
-                }, borderColor: NativeUguiFactory.ColGoldDim, fontStyle: FontStyles.Bold, padH: 6, padV: 4);
+                    if (_mainScroll?.Content != null) LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+                }, borderColor: NativeUguiFactory.ColGoldDim, align: TextAlignmentOptions.Center, padH: 6, padV: 6);
             if (btn.Label != null)
             {
                 btn.Label.enableAutoSizing = true;
-                btn.Label.fontSizeMin = 10f;
-                btn.Label.fontSizeMax = 13f;
+                btn.Label.fontSizeMin = 10.5f;
+                btn.Label.fontSizeMax = 13.5f;
+                btn.Label.textWrappingMode = TextWrappingModes.Normal;
             }
-            NativeUguiFactory.SetLayout(btn.Root, minW: 96f, flexW: 1f, minH: 34f);
-            w.QuickModeButtons.Add(("PureOfficial", modeId, label, btn));
+            NativeUguiFactory.SetLayout(btn.Root, minW: 112f, flexW: 1f, minH: 52f, prefH: 54f);
+            w.QuickModeButtons.Add((modeId, titleZh, shortDescZh, btn));
         }
 
-        // 首屏高亮 5 个核心主模式（单行对称排布）
-        var coreRow = _ui.CreateHorizontalRow("CoreFiveModesRow", card.transform, spacing: 6f);
-        (string Label, string ModeId)[] coreFive =
+        var coreRow1 = _ui.CreateHorizontalRow("CoreModesRow1", coreCard.transform, spacing: 6f);
+        var coreRow2 = _ui.CreateHorizontalRow("CoreModesRow2", coreCard.transform, spacing: 6f);
+        for (int i = 0; i < SelectableTenCoreModes.Length; i++)
         {
-            ("标准经典", "Standard"),
-            ("海克斯强化", "HextechAugments"),
-            ("跨职业大乱斗", "CrossHeroMayhem"),
-            ("Boss车轮战", "BossRush"),
-            ("沙盒实验室", "SandboxLab"),
-        };
-        for (int i = 0; i < coreFive.Length; i++)
-        {
-            AddModeChip(coreRow.transform, coreFive[i].Label, coreFive[i].ModeId, i);
+            var m = SelectableTenCoreModes[i];
+            Transform targetRow = i < 5 ? coreRow1.transform : coreRow2.transform;
+            AddCoreModeCardButton(targetRow, m.ModeId, m.TitleZh, m.ShortDescZh, i);
         }
 
-        // 第 2 层：独立无尽开关
-        var endlessRow = _ui.CreateHorizontalRow("Layer2EndlessRow", card.transform, spacing: 8f);
-        var endlessToggle = _ui.CreateToggle("TogEndlessMode", endlessRow.transform,
-            "开启无尽模式（10 胜后继续挑战最高 99 层）", false, v =>
-            {
-                var r = getRules();
-                if (r == null) return;
-                if (!CustomRunRuleSet.ModeAllowsEndless(r.SpecialModeId))
-                {
-                    if (w.TogEndlessMode != null) w.TogEndlessMode.SetIsOnWithoutNotify(false);
-                    return;
-                }
-                r.IsEndless = v;
-                if (!v && string.Equals(r.SpecialModeId, "EndlessTower", StringComparison.OrdinalIgnoreCase))
-                    r.SpecialModeId = "Standard";
-                SyncEditorWidgets(w, r, getBuf());
-                onEdited?.Invoke();
-            });
-        w.TogEndlessMode = endlessToggle.Toggle;
-        NativeUguiFactory.SetLayout(endlessToggle.Root, flexW: 1f, minH: 24f);
-        w.EndlessModeHintLabel = _ui.CreateText("EndlessHint", endlessRow.transform, "", 11.5f, NativeUguiFactory.ColMuted, wrap: false);
-        NativeUguiFactory.SetLayout(w.EndlessModeHintLabel.gameObject, minW: 120f, prefW: 150f, minH: 24f);
-
-        // 3 套预设行（与 5 核心主模式清晰分离）
-        var presetRow = _ui.CreateHorizontalRow("ThreePresetsRow", card.transform, spacing: 6f);
-        var presetLbl = _ui.CreateText("PresetLbl", presetRow.transform, "节奏预设：", 12.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
-        NativeUguiFactory.SetLayout(presetLbl.gameObject, minW: 72f, prefW: 76f, minH: 26f);
-        (string Label, string PresetId)[] threePresets =
-        {
-            ("原版平衡", "PureOfficial"),
-            ("爽玩增强", "EnhancedFun"),
-            ("极限肉鸽", "ExtremeRoguelike"),
-        };
-        for (int pi = 0; pi < threePresets.Length; pi++)
-        {
-            var pr = threePresets[pi];
-            var pBtn = _ui.CreateButton("PresetBtn_" + pr.PresetId, presetRow.transform, pr.Label, 12f,
-                NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
-                {
-                    var r = getRules();
-                    if (r == null) return;
-                    r.EnsureCollections();
-                    r.ApplyLocalPresetDefaults(pr.PresetId, "Standard");
-                    if (!w.IsTournament)
-                    {
-                        Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(r.SpecialModeId, r.PresetId);
-                        SetStatus($"已切换下局预设为「{pr.Label}」（保存或关窗后下局生效）", isError: false);
-                    }
-                    else
-                    {
-                        SetStatus($"已更新锦标赛预设为「{pr.Label}」（点击「保存并广播」同步全房）", isError: false);
-                    }
-                    SyncEditorWidgets(w, r, getBuf());
-                    onEdited?.Invoke();
-                }, borderColor: NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
-            NativeUguiFactory.SetLayout(pBtn.Root, minW: 90f, flexW: 1f, minH: 26f);
-            w.PresetButtons.Add((pr.PresetId, pr.Label, pBtn));
-        }
-
-        // 海克斯强化模式说明卡（仅在选中 HextechAugments 时展开）
-        w.HextechOverviewCardGo = _ui.CreateCard("HextechOverviewCard", card.transform, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 10, padV: 7, spacing: 3f);
+        // 按需 0 占位专属参数区（仅选中对应核心玩法时紧贴卡片底部展开）
+        w.HextechOverviewCardGo = _ui.CreateCard("HextechOverviewCard", coreCard.transform, NativeUguiFactory.ColAmberBg, NativeUguiFactory.ColGold, padH: 10, padV: 7, spacing: 3f);
         w.HextechOverviewText = _ui.CreateText("HextechDesc", w.HextechOverviewCardGo.transform,
-            "关键天数触发白银 / 黄金 / 棱彩三选一强化，可搭配词条与初始活动。",
+            "第 1 / 4 / 7 天触发白银 / 黄金 / 棱彩三选一海克斯强化，可与无尽模式、爽玩调节与词条自由叠加。",
             12.2f, NativeUguiFactory.ColCream, wrap: true);
         w.HextechOverviewCardGo.SetActive(false);
 
-        // 折叠「更多模式」
-        w.MoreModesToggleBtn = _ui.CreateButton(
-            "BtnToggleMoreModes",
-            card.transform,
-            "▸ 更多模式（每日挑战 / 肉鸽词条 / 随机标签 / 全员迷你等）",
-            12.5f,
-            NativeUguiFactory.ColSubCardBg,
-            NativeUguiFactory.ColBtnHover,
-            NativeUguiFactory.ColGold,
-            () =>
-            {
-                w.MoreModesExpanded = !w.MoreModesExpanded;
-                if (w.MoreModesContainer != null) w.MoreModesContainer.SetActive(w.MoreModesExpanded);
-                UpdateFoldButtonLabels(w, getRules());
-                if (_mainScroll?.Content != null) LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
-            },
-            borderColor: NativeUguiFactory.ColGoldDim,
-            fontStyle: FontStyles.Bold,
-            align: TextAlignmentOptions.MidlineLeft,
-            padH: 8,
-            padV: 3);
-        NativeUguiFactory.SetLayout(w.MoreModesToggleBtn.Root, flexW: 1f, minH: 28f);
-
-        w.MoreModesContainer = _ui.CreateVerticalGroup("MoreModesContainer", card.transform, spacing: 6f);
-        var extraRow = _ui.CreateHorizontalRow("MoreFunModesRow", w.MoreModesContainer.transform, spacing: 5f);
-        (string Label, string ModeId)[] extraModes =
-        {
-            ("每日挑战", "DailyChallenge"),
-            ("肉鸽词条", "MutatorChallenge"),
-            ("随机标签", "RandomTags"),
-            ("随机尺寸", "RandomSize"),
-            ("全员迷你", "AllMini"),
-            ("多重附魔", "MultiEnchant"),
-        };
-        for (int ei = 0; ei < extraModes.Length; ei++)
-        {
-            AddModeChip(extraRow.transform, extraModes[ei].Label, extraModes[ei].ModeId, 10 + ei);
-        }
-
-        // 随机标签模式权重快捷预设卡（仅在选中 RandomTags 时展开）
-        w.RandomTagsConfigCardGo = _ui.CreateCard("RandomTagsConfigCard", w.MoreModesContainer.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
+        w.RandomTagsConfigCardGo = _ui.CreateCard("RandomTagsConfigCard", coreCard.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
         w.RandomTagsSummaryText = _ui.CreateText("RandomTagsSummary", w.RandomTagsConfigCardGo.transform,
-            "保留原标签，每局为物品额外随机增加 1~3 个标签。",
+            "保留物品原标签，每局额外随机增加 1~3 个玩法标签。",
             12f, NativeUguiFactory.ColCream, wrap: true);
         var rtPresetRow = _ui.CreateHorizontalRow("RandomTagPresetRow", w.RandomTagsConfigCardGo.transform, spacing: 4f);
         var rtPresets = new (string Label, int W1, int W2, int W3)[]
@@ -2499,7 +2398,7 @@ internal sealed partial class CustomGameplayUI
         for (int pi = 0; pi < rtPresets.Length; pi++)
         {
             var preset = rtPresets[pi];
-            var pBtn = _ui.CreateButton("RtPreset_" + pi, rtPresetRow.transform, preset.Label, 11f,
+            var pBtn = _ui.CreateButton("RtPreset_" + pi, rtPresetRow.transform, preset.Label, 11.5f,
                 NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
                 {
                     var r = getRules();
@@ -2512,17 +2411,16 @@ internal sealed partial class CustomGameplayUI
                     SyncEditorWidgets(w, r, getBuf());
                     onEdited?.Invoke();
                 }, borderColor: NativeUguiFactory.ColGoldDim, padH: 4, padV: 2);
-            NativeUguiFactory.SetLayout(pBtn.Root, minW: 68f, flexW: 1f, minH: 24f);
+            NativeUguiFactory.SetLayout(pBtn.Root, minW: 68f, flexW: 1f, minH: 25f);
         }
         w.RandomTagsConfigCardGo.SetActive(false);
 
-        // 全员迷你模式口径切换卡（仅在选中 AllMini 时展开）
-        w.AllMiniConfigCardGo = _ui.CreateCard("AllMiniConfigCard", w.MoreModesContainer.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
+        w.AllMiniConfigCardGo = _ui.CreateCard("AllMiniConfigCard", coreCard.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 7, spacing: 4f);
         w.AllMiniSummaryText = _ui.CreateText("AllMiniSummary", w.AllMiniConfigCardGo.transform,
             "缩小物品占地格数（价格不变）：可选缩小 1 阶，或全部缩为 1 格。",
             12f, NativeUguiFactory.ColCream, wrap: true);
         var miniBtnRow = _ui.CreateHorizontalRow("AllMiniPolicyRow", w.AllMiniConfigCardGo.transform, spacing: 6f);
-        w.AllMiniStepDownBtn = _ui.CreateButton("BtnAllMiniStepDown", miniBtnRow.transform, "缩小 1 阶（大→中、中→小）", 11.5f,
+        w.AllMiniStepDownBtn = _ui.CreateButton("BtnAllMiniStepDown", miniBtnRow.transform, "缩小 1 阶（大→中、中→小）", 12f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
             {
                 var r = getRules();
@@ -2531,8 +2429,8 @@ internal sealed partial class CustomGameplayUI
                 SyncEditorWidgets(w, r, getBuf());
                 onEdited?.Invoke();
             }, borderColor: NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
-        NativeUguiFactory.SetLayout(w.AllMiniStepDownBtn.Root, flexW: 1f, minH: 26f);
-        w.AllMiniForceSmallBtn = _ui.CreateButton("BtnAllMiniForceSmall", miniBtnRow.transform, "全部缩为 1 格", 11.5f,
+        NativeUguiFactory.SetLayout(w.AllMiniStepDownBtn.Root, flexW: 1f, minH: 28f);
+        w.AllMiniForceSmallBtn = _ui.CreateButton("BtnAllMiniForceSmall", miniBtnRow.transform, "全部缩为 1 格", 12f,
             NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
             {
                 var r = getRules();
@@ -2541,68 +2439,275 @@ internal sealed partial class CustomGameplayUI
                 SyncEditorWidgets(w, r, getBuf());
                 onEdited?.Invoke();
             }, borderColor: NativeUguiFactory.ColGoldDim, padH: 6, padV: 2);
-        NativeUguiFactory.SetLayout(w.AllMiniForceSmallBtn.Root, flexW: 1f, minH: 26f);
+        NativeUguiFactory.SetLayout(w.AllMiniForceSmallBtn.Root, flexW: 1f, minH: 28f);
         w.AllMiniConfigCardGo.SetActive(false);
 
         if (w.IsTournament)
         {
-            _ui.CreateText("TourneyModeNotice", w.MoreModesContainer.transform,
-                "锦标赛模式限制：沙盒实验室、Boss 车轮战与每日同种子挑战与多人同步赛制冲突，已在锦标赛页签禁用。",
+            _ui.CreateText("TourneyModeNotice", coreCard.transform,
+                "锦标赛提示：沙盒实验室、Boss 车轮战与每日同种子不适用多人同步赛制，已自动禁用。",
                 12f, new Color(0.96f, 0.72f, 0.42f, 1f), wrap: true);
         }
         else
         {
-            // 每日同种子挑战今日配方展示卡（仅选中 DailyChallenge 时按需展开）
-            w.DailyRecipeCardGo = _ui.CreateCard("DailyChallengeRecipeCard", w.MoreModesContainer.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 8, spacing: 4f);
+            w.DailyRecipeCardGo = _ui.CreateCard("DailyChallengeRecipeCard", coreCard.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 8, spacing: 4f);
             w.DailyRecipeCardBg = w.DailyRecipeCardGo.GetComponent<Image>();
             w.DailyRecipeCardBorder = w.DailyRecipeCardGo.transform.Find("Outline")?.GetComponent<Image>();
 
             var dHdr = _ui.CreateHorizontalRow("Header", w.DailyRecipeCardGo.transform, spacing: 8f);
-            w.DailyRecipeHeaderText = _ui.CreateText("Title", dHdr.transform, "每日同种子挑战 · 今日配方", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+            w.DailyRecipeHeaderText = _ui.CreateText("Title", dHdr.transform, "每日同种子 · 今日配方", 13.5f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
             NativeUguiFactory.SetLayout(w.DailyRecipeHeaderText.gameObject, flexW: 1f, minH: 24f);
             w.DailyRecipeCountdownText = _ui.CreateText("Countdown", dHdr.transform, "", 12.5f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
             NativeUguiFactory.SetLayout(w.DailyRecipeCountdownText.gameObject, minW: 136f, prefW: 156f, minH: 24f);
-            w.DailyRecipeSwitchBtn = _ui.CreateButton("BtnSwitchDaily", dHdr.transform, "切至每日挑战", 12f,
+            w.DailyRecipeSwitchBtn = _ui.CreateButton("BtnSwitchDaily", dHdr.transform, "切至每日同种子", 12f,
                 NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover, Color.white, () =>
                 {
                     var r = getRules();
                     if (r == null) return;
-                    r.EnsureCollections();
-                    r.ApplyLocalPresetDefaults("PureOfficial", "DailyChallenge");
+                    r.ApplyCoreModeSelection("DailyChallenge");
                     Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(r.SpecialModeId, r.PresetId);
-                    SetStatus("已切换下局模式为「每日同种子挑战」（保存或关窗后下局生效）", isError: false);
+                    SetStatus("已切换下局玩法为「每日同种子」（保存或关窗后下局生效）", isError: false);
                     SyncEditorWidgets(w, r, getBuf());
                     onEdited?.Invoke();
                 }, borderColor: NativeUguiFactory.ColGold, fontStyle: FontStyles.Bold, padH: 8, padV: 2);
-            NativeUguiFactory.SetLayout(w.DailyRecipeSwitchBtn.Root, minW: 104f, prefW: 112f, minH: 24f);
+            NativeUguiFactory.SetLayout(w.DailyRecipeSwitchBtn.Root, minW: 104f, prefW: 118f, minH: 24f);
 
             w.DailyRecipeMetaText = _ui.CreateText("Meta", w.DailyRecipeCardGo.transform, "", 12.5f, NativeUguiFactory.ColCream, wrap: true);
             w.DailyRecipeMutatorsText = _ui.CreateText("Mutators", w.DailyRecipeCardGo.transform, "", 12f, NativeUguiFactory.ColMuted, wrap: true);
             w.DailyRecipeCardGo.SetActive(false);
         }
 
-        w.MoreModesContainer.SetActive(w.MoreModesExpanded);
+        // ═══════════════════════════════════════════════════════════════════════
+        // 区块 2：独立叠加开关（可与任意核心玩法自由叠加，无镜像开关）
+        // ═══════════════════════════════════════════════════════════════════════
+        var overlayCard = _ui.CreateCard("Section2OverlaySwitchesCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 10, spacing: 7f);
+        var ovHdr = _ui.CreateHorizontalRow("Header", overlayCard.transform, spacing: 8f);
+        var ovTitle = _ui.CreateText("Title", ovHdr.transform, "2. 独立叠加开关", 15.2f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(ovTitle.gameObject, flexW: 1f, minH: 24f);
+        var ovTag = _ui.CreateText("Tag", ovHdr.transform, "可与任意核心玩法自由叠加", 12.2f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
+        NativeUguiFactory.SetLayout(ovTag.gameObject, minW: 170f, prefW: 210f, minH: 24f);
+
+        // 叠加项 1：无尽模式 + 同行直出最大天数调节
+        var endlessRow = _ui.CreateHorizontalRow("Layer2EndlessRow", overlayCard.transform, spacing: 8f);
+        var endlessToggle = _ui.CreateToggle("TogEndlessMode", endlessRow.transform,
+            "开启无尽模式（10 胜后继续挑战）", false, v =>
+            {
+                var r = getRules();
+                if (r == null) return;
+                if (!CustomRunRuleSet.ModeAllowsEndless(r.SpecialModeId))
+                {
+                    if (w.TogEndlessMode != null) w.TogEndlessMode.SetIsOnWithoutNotify(false);
+                    ShowToastBanner("每日同种子与沙盒实验室不支持叠加无尽模式。", isError: true);
+                    return;
+                }
+                r.IsEndless = v;
+                if (!v && string.Equals(r.SpecialModeId, "EndlessTower", StringComparison.OrdinalIgnoreCase))
+                    r.SpecialModeId = "Standard";
+                if (!w.IsTournament)
+                    Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(r.SpecialModeId, r.PresetId);
+                SyncEditorWidgets(w, r, getBuf());
+                onEdited?.Invoke();
+                if (_mainScroll?.Content != null) LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+            }, fontSize: 13.5f);
+        w.TogEndlessMode = endlessToggle.Toggle;
+        NativeUguiFactory.SetLayout(endlessToggle.Root, flexW: 1f, minH: 28f);
+
+        // 同行无尽最大天数紧凑控制（11~99）
+        w.EndlessMaxDayInlineWrap = _ui.CreateHorizontalRow("EndlessMaxDayInline", endlessRow.transform, spacing: 4f);
+        NativeUguiFactory.SetLayout(w.EndlessMaxDayInlineWrap, minW: 215f, prefW: 225f, minH: 28f);
+        var eMaxLbl = _ui.CreateText("Lbl", w.EndlessMaxDayInlineWrap.transform, "最多天数：", 12f, NativeUguiFactory.ColGold, wrap: false);
+        NativeUguiFactory.SetLayout(eMaxLbl.gameObject, minW: 66f, prefW: 68f, minH: 26f);
+        TMP_InputField inlineEndlessInput = null;
+        var btnEndMinus = _ui.CreateButton("EndMinus", w.EndlessMaxDayInlineWrap.transform, "-", 13.5f, NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+        {
+            var r = getRules();
+            if (r == null) return;
+            int next = Math.Clamp(r.EndlessMaxDay - 5, 11, 99);
+            r.EndlessMaxDay = next;
+            inlineEndlessInput?.SetTextWithoutNotify(next.ToString());
+            SyncEditorWidgets(w, r, getBuf());
+            onEdited?.Invoke();
+        }, fontStyle: FontStyles.Bold, padH: 4, padV: 2);
+        NativeUguiFactory.SetLayout(btnEndMinus.Root, minW: 26f, prefW: 26f, minH: 26f);
+        inlineEndlessInput = _ui.CreateInputField("EndlessMaxDayVal", w.EndlessMaxDayInlineWrap.transform, "99", "99", 12.5f, 3, TMP_InputField.ContentType.IntegerNumber);
+        NativeUguiFactory.SetLayout(inlineEndlessInput.gameObject, minW: 48f, prefW: 54f, minH: 26f);
+        inlineEndlessInput.onEndEdit.AddListener(txt =>
+        {
+            var r = getRules();
+            if (r == null) return;
+            if (int.TryParse(txt?.Trim(), out int parsed))
+            {
+                r.EndlessMaxDay = Math.Clamp(parsed, 11, 99);
+            }
+            inlineEndlessInput.SetTextWithoutNotify(r.EndlessMaxDay.ToString());
+            SyncEditorWidgets(w, r, getBuf());
+            onEdited?.Invoke();
+        });
+        var btnEndPlus = _ui.CreateButton("EndPlus", w.EndlessMaxDayInlineWrap.transform, "+", 13.5f, NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+        {
+            var r = getRules();
+            if (r == null) return;
+            int next = Math.Clamp(r.EndlessMaxDay + 5, 11, 99);
+            r.EndlessMaxDay = next;
+            inlineEndlessInput?.SetTextWithoutNotify(next.ToString());
+            SyncEditorWidgets(w, r, getBuf());
+            onEdited?.Invoke();
+        }, fontStyle: FontStyles.Bold, padH: 4, padV: 2);
+        NativeUguiFactory.SetLayout(btnEndPlus.Root, minW: 26f, prefW: 26f, minH: 26f);
+        w.EndlessMaxDayInput = inlineEndlessInput;
+        w.EndlessMaxDayCellGo = w.EndlessMaxDayInlineWrap;
+        w.EndlessMaxDayCellLabel = eMaxLbl;
+
+        w.EndlessModeHintLabel = _ui.CreateText("EndlessHint", endlessRow.transform, "", 12f, NativeUguiFactory.ColMuted, align: TextAlignmentOptions.MidlineRight, wrap: false);
+        NativeUguiFactory.SetLayout(w.EndlessModeHintLabel.gameObject, minW: 132f, prefW: 164f, minH: 26f);
+
+        // 叠加项 2 & 3：野怪战利品全池自选 + 开局自动弹窗选流派倾向（一眼可见，无需翻折叠）
+        var quickOverlayRow = _ui.CreateHorizontalRow("Layer2QuickSwitchesRow", overlayCard.transform, spacing: 14f);
+        w.MonsterLootToggle = _ui.CreateToggle(
+            "MonsterLootToggle",
+            quickOverlayRow.transform,
+            "击败野怪后从全部掉落中自选 1 件（关闭则随机掉落）",
+            true,
+            v =>
+            {
+                var r = getRules();
+                if (r != null) r.MonsterLootChooseOne = v;
+                onEdited?.Invoke();
+            },
+            fontSize: 13f);
+        NativeUguiFactory.SetLayout(w.MonsterLootToggle.Root, flexW: 1f, minH: 26f);
+
+        if (!w.IsTournament)
+        {
+            w.PromptTendencyLayer2Toggle = _ui.CreateToggle(
+                "PromptTendencyLayer2",
+                quickOverlayRow.transform,
+                "开局自动弹窗选流派倾向",
+                true,
+                v =>
+                {
+                    var r = getRules();
+                    if (r != null) r.PromptTendencyBeforeRun = v;
+                    if (_normalRules != null)
+                    {
+                        _normalRules.PromptTendencyBeforeRun = v;
+                        _normalBuf?.SyncFromRules(_normalRules);
+                        PersistMigratedDefaultRulesAsync(_normalRules.Clone());
+                    }
+                    SyncPromptBeforeRunToggles(v);
+                },
+                fontSize: 13f);
+            NativeUguiFactory.SetLayout(w.PromptTendencyLayer2Toggle.Root, minW: 215f, prefW: 230f, minH: 26f);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 区块 3：自由爽玩调节（可叠加，绝不把上方核心玩法切回标准经典！）
+        // ═══════════════════════════════════════════════════════════════════════
+        var flavorCard = _ui.CreateCard("Section3FlavorAdjustCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 10, spacing: 8f);
+        var flHdr = _ui.CreateHorizontalRow("Header", flavorCard.transform, spacing: 8f);
+        var flTitle = _ui.CreateText("Title", flHdr.transform, "3. 自由爽玩调节（可叠加）", 15.2f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(flTitle.gameObject, flexW: 1f, minH: 24f);
+        w.FlavorSectionBadgeLabel = _ui.CreateText("FlavorBadge", flHdr.transform, "原版平衡", 12.6f, NativeUguiFactory.ColEmeraldText, FontStyles.Bold, TextAlignmentOptions.MidlineRight, wrap: false);
+        NativeUguiFactory.SetLayout(w.FlavorSectionBadgeLabel.gameObject, minW: 150f, prefW: 240f, minH: 24f);
+
+        _ui.CreateText("FlavorSubtitle", flavorCard.transform,
+            "下方开局节奏档位与玩法词条都会直接叠加在你选好的核心玩法上，不会改回标准经典。",
+            12.2f, NativeUguiFactory.ColMuted, wrap: true);
+
+        // 每日同种子 / 沙盒状态提示条（按需显示）
+        w.FlavorLockedBannerGo = _ui.CreateCard("FlavorLockedBanner", flavorCard.transform, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColGoldDim, padH: 10, padV: 6, spacing: 2f);
+        w.FlavorLockedBannerText = _ui.CreateText("BannerText", w.FlavorLockedBannerGo.transform, "", 12.2f, new Color(0.98f, 0.80f, 0.45f, 1f), wrap: true);
+        w.FlavorLockedBannerGo.SetActive(false);
+
+        // 3A：快捷资源节奏档位（单选档位，严格保留核心玩法、无尽与已选词条！）
+        var presetHdrRow = _ui.CreateHorizontalRow("PresetHdrRow", flavorCard.transform, spacing: 8f);
+        var presetSubTitle = _ui.CreateText("PresetSubTitle", presetHdrRow.transform, "开局资源与掉率档位（只改数值，保留上方核心玩法）：", 12.8f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(presetSubTitle.gameObject, flexW: 1f, minH: 22f);
+        w.PresetCustomHintLabel = _ui.CreateText("PresetCustomHint", presetHdrRow.transform, "", 11.8f, new Color(0.98f, 0.84f, 0.46f, 1f), align: TextAlignmentOptions.MidlineRight, wrap: false);
+        NativeUguiFactory.SetLayout(w.PresetCustomHintLabel.gameObject, minW: 180f, prefW: 260f, minH: 22f);
+
+        var presetRow = _ui.CreateHorizontalRow("ThreePresetsRow", flavorCard.transform, spacing: 8f);
+        for (int pi = 0; pi < ResourceFlavorPresets.Length; pi++)
+        {
+            var pr = ResourceFlavorPresets[pi];
+            string initBtnLabel = $"<b>{pr.TitleZh}</b>\n<size=11><color=#C8C0B4>{pr.ShortDescZh}</color></size>";
+            var pBtn = _ui.CreateButton("PresetBtn_" + pr.PresetId, presetRow.transform, initBtnLabel, 12.8f,
+                NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColBtnHover, NativeUguiFactory.ColCream, () =>
+                {
+                    var r = getRules();
+                    if (r == null) return;
+                    if (!r.ApplyFlavorPresetKeepingCoreMode(pr.PresetId))
+                    {
+                        string curModeZh = GetModeDisplayZh(r.SpecialModeId, r.PresetId);
+                        string tip = string.Equals(r.SpecialModeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)
+                            ? "每日同种子固定使用今日官方配方，暂不支持叠加开局资源档位。"
+                            : $"「{curModeZh}」已自带专属开局资源，无需套用常规资源档位（可直接勾选下方词条或在高级区自由微调）。";
+                        SetStatus(tip, isError: false);
+                        ShowToastBanner(tip, isError: false);
+                        return;
+                    }
+                    string combined = FormatCombinedModeSummaryZh(r);
+                    if (!w.IsTournament)
+                    {
+                        Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(r.SpecialModeId, r.PresetId);
+                        SetStatus($"已叠加「{pr.TitleZh}」 · 当前组合：{combined}（保存或关窗后下局生效）", isError: false);
+                    }
+                    else
+                    {
+                        SetStatus($"已叠加锦标赛节奏档「{pr.TitleZh}」 · 当前组合：{combined}（点击「保存并广播」同步全房）", isError: false);
+                    }
+                    SyncEditorWidgets(w, r, getBuf());
+                    onEdited?.Invoke();
+                }, borderColor: NativeUguiFactory.ColGoldDim, align: TextAlignmentOptions.Center, padH: 8, padV: 6);
+            if (pBtn.Label != null)
+            {
+                pBtn.Label.enableAutoSizing = true;
+                pBtn.Label.fontSizeMin = 10.5f;
+                pBtn.Label.fontSizeMax = 13f;
+                pBtn.Label.textWrappingMode = TextWrappingModes.Normal;
+            }
+            NativeUguiFactory.SetLayout(pBtn.Root, minW: 150f, flexW: 1f, minH: 52f, prefH: 56f);
+            w.PresetButtons.Add((pr.PresetId, pr.TitleZh, pr.ShortDescZh, pBtn));
+        }
+
+        // 3B：玩法词条（多选叠加，直接平铺展开，附一键清空）
+        var mutHdrRow = _ui.CreateHorizontalRow("MutatorsHdrRow", flavorCard.transform, spacing: 8f);
+        w.MutatorsHeaderLabel = _ui.CreateText("MutTitle", mutHdrRow.transform, "玩法词条（多选叠加，同组自动替换）", 13f, NativeUguiFactory.ColGold, FontStyles.Bold, wrap: false);
+        NativeUguiFactory.SetLayout(w.MutatorsHeaderLabel.gameObject, flexW: 1f, minH: 24f);
+        var btnClearMut = _ui.CreateButton("BtnClearMutators", mutHdrRow.transform, "清空已选词条", 11.8f,
+            NativeUguiFactory.ColDangerBg, new Color(0.56f, 0.16f, 0.18f, 1f), NativeUguiFactory.ColCream, () =>
+            {
+                var r = w.GetRules();
+                if (r == null) return;
+                r.EnsureCollections();
+                if (r.MutatorIds.Count == 0) return;
+                r.MutatorIds.Clear();
+                r.RefreshPowerFlag();
+                if (!w.IsTournament)
+                    Modules.NativeMenuEmbedModule.Instance?.SyncSelectedQuickModeFromRules(r.SpecialModeId, r.PresetId);
+                SyncEditorWidgets(w, r, getBuf());
+                onEdited?.Invoke();
+                if (_mainScroll?.Content != null) LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+            }, borderColor: NativeUguiFactory.ColDangerBorder, padH: 8, padV: 2);
+        NativeUguiFactory.SetLayout(btnClearMut.Root, minW: 96f, prefW: 104f, minH: 24f);
+
+        var mutBox = _ui.CreateVerticalGroup("MutatorsBox", flavorCard.transform, spacing: 5f);
+        w.MutatorsContainer = mutBox.transform;
     }
 
     private void UpdateFoldButtonLabels(RuleEditorWidgets w, CustomRunRuleSet rules)
     {
         if (w == null) return;
-        string curMode = rules?.SpecialModeId ?? "Standard";
-        bool inExtraMode = !CoreFiveModeIds.Any(id => string.Equals(id, curMode, StringComparison.OrdinalIgnoreCase))
-            && !string.Equals(curMode, "EndlessTower", StringComparison.OrdinalIgnoreCase);
-        if (w.MoreModesToggleBtn?.Label != null)
-        {
-            string arrow = w.MoreModesExpanded ? "▾" : "▸";
-            string suffix = inExtraMode ? $" · 当前：{GetModeDisplayZh(curMode, rules?.PresetId)}" : "";
-            w.MoreModesToggleBtn.Label.text = $"{arrow} 更多模式（每日挑战 / 肉鸽词条 / 随机标签 / 全员迷你等）{suffix}";
-        }
         if (w.AdvancedRulesToggleBtn?.Label != null)
         {
             string arrow = w.AdvancedRulesExpanded ? "▾ 收起" : "▸ 展开";
-            int mutCount = rules?.MutatorIds?.Count ?? 0;
             int evCount = rules?.StartingOfficialEventIds?.Count ?? 0;
-            string badge = (mutCount + evCount) > 0 ? $" · 已配 {mutCount} 词条 / {evCount} 活动" : "";
-            w.AdvancedRulesToggleBtn.Label.text = $"{arrow}进阶规则 / 词条 / 流派 / 初始活动 / 种子编排{badge}";
+            int cardCount = (rules?.StartingItems?.Count ?? 0) + (rules?.StartingSkills?.Count ?? 0);
+            var badges = new List<string>(2);
+            if (cardCount > 0) badges.Add($"{cardCount} 张开局卡");
+            if (evCount > 0) badges.Add($"{evCount} 项初始活动");
+            string badge = badges.Count > 0 ? $" · 已配 {string.Join(" / ", badges)}" : "";
+            w.AdvancedRulesToggleBtn.Label.text = $"{arrow}更多高级自定义（种子 / 流派倾向 / 精细数值 / 开局发牌 / 初始活动 / 事件倍率）{badge}";
         }
     }
 
@@ -2615,7 +2720,7 @@ internal sealed partial class CustomGameplayUI
     {
         var card = _ui.CreateCard("Wave23AdvancedCard", parent, NativeUguiFactory.ColCardBg, NativeUguiFactory.ColGoldDim, padH: 12, padV: 10, spacing: 6f);
         var hdr = _ui.CreateHorizontalRow("Header", card.transform, spacing: 8f);
-        var title = _ui.CreateText("Title", hdr.transform, "肉鸽词条 / 官方活动初始 / 经济与掉率进阶调参", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
+        var title = _ui.CreateText("Title", hdr.transform, "经济掉率微调 / 模式专属参数 / 官方活动初始", 15f, NativeUguiFactory.ColGold, FontStyles.Bold);
         NativeUguiFactory.SetLayout(title.gameObject, flexW: 1f, minH: 24f);
 
         // 第一行数值：经济与掉率（商店高阶概率 / 商店价格倍率 / 野怪额外选 / 野怪品阶加成 / 敌人数值倍率）
@@ -2626,11 +2731,8 @@ internal sealed partial class CustomGameplayUI
         w.LootTierBonusInput = BuildStatCell(econRow.transform, "战利品升阶", 0, 3, 1, () => getRules().MonsterLootTierBonus, v => getRules().MonsterLootTierBonus = v, onEdited);
         w.EnemyStatMultInput = BuildDoubleStatCell(econRow.transform, "敌人强度倍率", 0.25, 10.0, 0.1, "0.##", () => getRules().EnemyStatMultiplier, v => getRules().EnemyStatMultiplier = v, onEdited);
 
-        // 第二行数值：模式专参 & 流派权重（带模式归属标签，非对应模式自动置灰）
+        // 第二行数值：模式专参 & 流派权重（无尽最大天数已上提至区块 2 无尽开关同行）
         var modeNumRow = _ui.CreateHorizontalRow("ModeNumRow", card.transform, spacing: 6f);
-        w.EndlessMaxDayInput = BuildStatCell(modeNumRow.transform, "[仅无尽] 无尽最大天", 11, 99, 5, () => getRules().EndlessMaxDay, v => getRules().EndlessMaxDay = v, onEdited);
-        CaptureStatCellWidgets(w.EndlessMaxDayInput, out w.EndlessMaxDayCellGo, out w.EndlessMaxDayCellLabel);
-
         w.CrossHeroBiasInput = BuildDoubleStatCell(modeNumRow.transform, "[仅跨职业] 本职业权重", 0.0, 1.0, 0.05, "0.##", () => getRules().CrossHeroOwnHeroBias, v => getRules().CrossHeroOwnHeroBias = v, onEdited);
         CaptureStatCellWidgets(w.CrossHeroBiasInput, out w.CrossHeroBiasCellGo, out w.CrossHeroBiasCellLabel);
 
@@ -2718,11 +2820,6 @@ internal sealed partial class CustomGameplayUI
 
         var evBox = _ui.CreateVerticalGroup("OfficialEventsBox", evCard.transform, spacing: 5f);
         w.OfficialEventsContainer = evBox.transform;
-
-        // 第四行：来自 /custom-rules/catalog 的动态肉鸽突变词条勾选区（双列卡片展示完整中文描述、积分倍率、正负与冲突组）
-        w.MutatorsHeaderLabel = _ui.CreateText("MutTitle", card.transform, "肉鸽词条（可多选，冲突词条会自动替换）", 13f, NativeUguiFactory.ColGold, FontStyles.Bold);
-        var mutBox = _ui.CreateVerticalGroup("MutatorsBox", card.transform, spacing: 5f);
-        w.MutatorsContainer = mutBox.transform;
     }
 
     private static void CaptureStatCellWidgets(TMP_InputField input, out GameObject cellGo, out TextMeshProUGUI labelTxt)
@@ -2963,6 +3060,10 @@ internal sealed partial class CustomGameplayUI
 
     private void SyncPromptBeforeRunToggles(bool enabled)
     {
+        if (_normalWidgets?.PromptTendencyLayer2Toggle?.Toggle != null)
+        {
+            _normalWidgets.PromptTendencyLayer2Toggle.Toggle.SetIsOnWithoutNotify(enabled);
+        }
         if (_normalArchetypeGrid?.PromptBeforeRunToggle?.Toggle != null)
         {
             _normalArchetypeGrid.PromptBeforeRunToggle.Toggle.SetIsOnWithoutNotify(enabled);
@@ -3506,17 +3607,21 @@ internal sealed partial class CustomGameplayUI
             }
         }
 
+        // 4b. 局内底部技能栏旁「+N · 全部技能」快捷入口按钮（Wave173 海量技能栏溢出样式优化）
+        RefreshSkillOverflowHudEntry(inRun, inCombat, safeW, safeH);
+        bool showSkillOverflow = _skillOverflowEntryBtn?.Root != null && _skillOverflowEntryBtn.Root.activeSelf;
+
         // 5. 隐藏画布与射线检测彻底休眠（消除空转 Overdraw 与 EventSystem 射线扫描损耗）
         if (_hudCanvas != null)
         {
-            // P1-49：将活跃 Toast 纳入 anyHud，避免弹窗打开或主菜单关闭胶囊时被定时 RefreshHudOverlays 误熄灭
+            // P1-49：将活跃 Toast 与技能总览入口纳入 anyHud，避免弹窗打开或主菜单关闭胶囊时被定时 RefreshHudOverlays 误熄灭
             bool showToast = _toastGo != null && _toastGo.activeSelf;
-            bool anyHud = showPill || showInRunBadge || showSpeedChip || showTourneyWait || showToast;
+            bool anyHud = showPill || showInRunBadge || showSpeedChip || showTourneyWait || showToast || showSkillOverflow;
             if (_hudCanvas.enabled != anyHud) _hudCanvas.enabled = anyHud;
             if (_hudRaycaster != null)
             {
-                // 侧边耳标收起/展开/上下拖动在战斗期间同样可用（战斗时点击主体仍保持屏蔽 F8，不影响战斗操作）
-                bool needHudRay = showPill || showInRunBadge || showSpeedChip;
+                // 侧边耳标收起/展开/上下拖动与底部全部技能入口按钮在局内始终保持可点击
+                bool needHudRay = showPill || showInRunBadge || showSpeedChip || showSkillOverflow;
                 if (_hudRaycaster.enabled != needHudRay) _hudRaycaster.enabled = needHudRay;
             }
         }
@@ -3908,7 +4013,7 @@ internal sealed partial class CustomGameplayUI
             _diagResultTitleText.color = NativeUguiFactory.ColGold;
             _diagResultCodeCard.SetActive(false);
             _diagResultBodyText.text = hasPath || hasLog
-                ? "暂时无法连接反馈服务器，问题日志已自动保存到本地并复制，可直接粘贴反馈。"
+                ? "暂时无法连接反馈服务器，问题日志已自动保存到本地并复制，直接发送反馈即可。"
                 : (string.IsNullOrWhiteSpace(result.DisplayMessage) ? "暂时无法连接反馈服务器，请稍后重试。" : result.DisplayMessage);
             _diagResultPathText.gameObject.SetActive(hasPath);
             if (hasPath)
@@ -5223,6 +5328,7 @@ internal sealed partial class CustomGameplayUI
         rules.EnsureCollections();
 
         w.MonsterLootToggle.Toggle.SetIsOnWithoutNotify(rules.MonsterLootChooseOne);
+        w.PromptTendencyLayer2Toggle?.Toggle?.SetIsOnWithoutNotify(rules.PromptTendencyBeforeRun);
         SyncStatsInputs(w, rules, buf);
 
         w.ItemHeroOnlyToggle.Toggle.SetIsOnWithoutNotify(buf.ItemHeroFilterOnly);
@@ -5379,34 +5485,65 @@ internal sealed partial class CustomGameplayUI
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         bool layoutChanged = false;
 
+        string curMode = string.IsNullOrWhiteSpace(rules.SpecialModeId) ? "Standard" : rules.SpecialModeId.Trim();
+        string curPreset = string.IsNullOrWhiteSpace(rules.PresetId) ? "PureOfficial" : rules.PresetId.Trim();
+        string normalizedCurMode = CustomRunRuleSet.NormalizeUiPrimaryModeId(curMode);
+        bool allowsEndless = CustomRunRuleSet.ModeAllowsEndless(normalizedCurMode);
+        bool allowsResourcePresets = CustomRunRuleSet.ModeAllowsResourcePresets(normalizedCurMode);
+        bool allowsFlavorAdjust = CustomRunRuleSet.ModeAllowsFlavorAdjustments(normalizedCurMode);
+
         if (w.ActiveModePresetLabel != null)
         {
-            string modeZh = GetModeDisplayZh(rules.SpecialModeId, rules.PresetId);
-            if (rules.IsEndlessEnabled && !modeZh.Contains("无尽"))
-                modeZh += " · 无尽";
-            string presetZh = GetPresetDisplayZh(rules.PresetId);
-            string suffix = w.IsTournament ? "" : "（下局生效）";
-            w.ActiveModePresetLabel.text = string.Equals(modeZh, presetZh, StringComparison.Ordinal)
-                ? $"{modeZh}{suffix}"
-                : $"{modeZh} · {presetZh}{suffix}";
+            string combined = FormatCombinedModeSummaryZh(rules);
+            string suffix = w.IsTournament ? "" : "（保存或关窗后下局生效）";
+            w.ActiveModePresetLabel.text = $"{combined}{suffix}";
+        }
+        if (w.CoreModeBadgeLabel != null)
+        {
+            w.CoreModeBadgeLabel.text = $"当前：{GetModeDisplayZh(normalizedCurMode, curPreset)}";
+        }
+        if (w.FlavorSectionBadgeLabel != null)
+        {
+            if (!allowsFlavorAdjust)
+            {
+                w.FlavorSectionBadgeLabel.text = "每日同种子锁定公式";
+            }
+            else if (!allowsResourcePresets)
+            {
+                w.FlavorSectionBadgeLabel.text = rules.MutatorIds.Count > 0
+                    ? $"沙盒资源 · {rules.MutatorIds.Count} 条词条"
+                    : "沙盒自带 999 金";
+            }
+            else
+            {
+                string presetZh = GetPresetDisplayZh(curPreset);
+                w.FlavorSectionBadgeLabel.text = rules.MutatorIds.Count > 0
+                    ? $"{presetZh} · {rules.MutatorIds.Count} 条词条"
+                    : presetZh;
+            }
         }
         if (w.TogEndlessMode != null)
         {
-            bool allowsEndless = CustomRunRuleSet.ModeAllowsEndless(rules.SpecialModeId);
             w.TogEndlessMode.interactable = allowsEndless;
             w.TogEndlessMode.SetIsOnWithoutNotify(allowsEndless && rules.IsEndlessEnabled);
             if (w.EndlessModeHintLabel != null)
             {
                 w.EndlessModeHintLabel.text = !allowsEndless
-                    ? "当前主模式不支持无尽"
+                    ? "当前玩法不支持无尽"
                     : (rules.IsEndlessEnabled ? "已开启 · 独立无尽榜" : "未开启 · 常规 10 胜");
             }
         }
+        if (w.EndlessMaxDayInlineWrap != null)
+        {
+            bool showInlineMaxDay = allowsEndless && rules.IsEndlessEnabled;
+            if (w.EndlessMaxDayInlineWrap.activeSelf != showInlineMaxDay)
+            {
+                w.EndlessMaxDayInlineWrap.SetActive(showInlineMaxDay);
+                layoutChanged = true;
+            }
+        }
 
-        // 1. 同步核心 5 主模式 + 折叠娱乐模式按钮选中高亮与锦标赛冲突模式禁用态
-        string curMode = string.IsNullOrWhiteSpace(rules.SpecialModeId) ? "Standard" : rules.SpecialModeId.Trim();
-        string curPreset = string.IsNullOrWhiteSpace(rules.PresetId) ? "PureOfficial" : rules.PresetId.Trim();
-        string normalizedCurMode = string.Equals(curMode, "EndlessTower", StringComparison.OrdinalIgnoreCase) ? "Standard" : curMode;
+        // 1. 同步区块 1 全部 10 个核心玩法平铺卡片（清晰选中金底白字 + [已选]，锦标赛冲突模式自动禁用）
         for (int i = 0; i < w.QuickModeButtons.Count; i++)
         {
             var qb = w.QuickModeButtons[i];
@@ -5418,36 +5555,77 @@ internal sealed partial class CustomGameplayUI
             if (tourneyBlocked)
             {
                 NativeUguiFactory.ApplyButtonColors(qb.Btn.Button, NativeUguiFactory.ColBtnDisabled, NativeUguiFactory.ColBtnDisabled);
-                qb.Btn.Label.color = new Color(0.50f, 0.50f, 0.54f, 1f);
-                qb.Btn.Label.fontStyle = FontStyles.Normal;
-                qb.Btn.Label.text = qb.LabelZh + "(赛禁)";
+                qb.Btn.Label.color = new Color(0.55f, 0.55f, 0.58f, 1f);
+                qb.Btn.Label.text = $"<b>{qb.LabelZh}</b> <size=10.5>(赛禁)</size>\n<size=10.5><color=#7A7880>{qb.ShortDescZh}</color></size>";
                 if (qb.Btn.Border != null) qb.Btn.Border.color = new Color(0.28f, 0.28f, 0.32f, 0.65f);
             }
             else if (selected)
             {
                 NativeUguiFactory.ApplyButtonColors(qb.Btn.Button, NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover);
                 qb.Btn.Label.color = Color.white;
-                qb.Btn.Label.fontStyle = FontStyles.Bold;
-                qb.Btn.Label.text = qb.LabelZh;
+                qb.Btn.Label.text = $"<b>[已选] {qb.LabelZh}</b>\n<size=10.8><color=#FFF4D2>{qb.ShortDescZh}</color></size>";
                 if (qb.Btn.Border != null) qb.Btn.Border.color = NativeUguiFactory.ColGold;
             }
             else
             {
-                NativeUguiFactory.ApplyButtonColors(qb.Btn.Button, NativeUguiFactory.ColBtnNormal, NativeUguiFactory.ColBtnHover);
+                NativeUguiFactory.ApplyButtonColors(qb.Btn.Button, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColBtnHover);
                 qb.Btn.Label.color = NativeUguiFactory.ColCream;
-                qb.Btn.Label.fontStyle = FontStyles.Normal;
-                qb.Btn.Label.text = qb.LabelZh;
+                qb.Btn.Label.text = $"<b>{qb.LabelZh}</b>\n<size=10.8><color=#BFB8AB>{qb.ShortDescZh}</color></size>";
                 if (qb.Btn.Border != null) qb.Btn.Border.color = NativeUguiFactory.ColGoldDim;
             }
         }
 
-        // 同步 3 套预设按钮高亮
+        // 同步区块 3 提示条与 3 档快捷资源节奏卡（高亮不再绑定 Standard，适用于全部 8 个常规/特色核心玩法！）
+        if (w.FlavorLockedBannerGo != null && w.FlavorLockedBannerText != null)
+        {
+            bool showBanner = !allowsResourcePresets;
+            if (w.FlavorLockedBannerGo.activeSelf != showBanner)
+            {
+                w.FlavorLockedBannerGo.SetActive(showBanner);
+                layoutChanged = true;
+            }
+            if (showBanner)
+            {
+                w.FlavorLockedBannerText.text = !allowsFlavorAdjust
+                    ? "当前选择了「每日同种子」，固定使用今日官方统一配方，暂不叠加下方节奏档位与自选词条。"
+                    : "当前选择了「沙盒实验室」，自带 999 金与无限刷新；下方玩法词条仍可自由多选叠加。";
+            }
+        }
+        if (w.PresetCustomHintLabel != null)
+        {
+            w.PresetCustomHintLabel.text = allowsResourcePresets && string.Equals(curPreset, "Custom", StringComparison.OrdinalIgnoreCase)
+                ? "当前为自定义微调数值（点下方档位可一键套用）"
+                : string.Empty;
+        }
         for (int pi = 0; pi < w.PresetButtons.Count; pi++)
         {
             var pb = w.PresetButtons[pi];
-            bool activePreset = string.Equals(normalizedCurMode, "Standard", StringComparison.OrdinalIgnoreCase)
+            if (pb.Btn?.Button == null) continue;
+            bool activePreset = allowsResourcePresets
                 && string.Equals(curPreset, pb.PresetId, StringComparison.OrdinalIgnoreCase);
-            StyleSelectableChip(pb.Btn, activePreset);
+
+            pb.Btn.Button.interactable = allowsResourcePresets;
+            if (!allowsResourcePresets)
+            {
+                NativeUguiFactory.ApplyButtonColors(pb.Btn.Button, NativeUguiFactory.ColBtnDisabled, NativeUguiFactory.ColBtnDisabled);
+                pb.Btn.Label.color = new Color(0.55f, 0.55f, 0.58f, 1f);
+                pb.Btn.Label.text = $"<b>{pb.LabelZh}</b>\n<size=10.8><color=#7A7880>{pb.ShortDescZh}</color></size>";
+                if (pb.Btn.Border != null) pb.Btn.Border.color = new Color(0.28f, 0.28f, 0.32f, 0.65f);
+            }
+            else if (activePreset)
+            {
+                NativeUguiFactory.ApplyButtonColors(pb.Btn.Button, NativeUguiFactory.ColGoldBtn, NativeUguiFactory.ColGoldBtnHover);
+                pb.Btn.Label.color = Color.white;
+                pb.Btn.Label.text = $"<b>[已选] {pb.LabelZh}</b>\n<size=10.8><color=#FFF4D2>{pb.ShortDescZh}</color></size>";
+                if (pb.Btn.Border != null) pb.Btn.Border.color = NativeUguiFactory.ColGold;
+            }
+            else
+            {
+                NativeUguiFactory.ApplyButtonColors(pb.Btn.Button, NativeUguiFactory.ColSubCardBg, NativeUguiFactory.ColBtnHover);
+                pb.Btn.Label.color = NativeUguiFactory.ColCream;
+                pb.Btn.Label.text = $"<b>{pb.LabelZh}</b>\n<size=10.8><color=#BFB8AB>{pb.ShortDescZh}</color></size>";
+                if (pb.Btn.Border != null) pb.Btn.Border.color = NativeUguiFactory.ColGoldDim;
+            }
         }
         UpdateFoldButtonLabels(w, rules);
 
@@ -5550,8 +5728,8 @@ internal sealed partial class CustomGameplayUI
                 if (w.AllMiniSummaryText != null)
                 {
                     w.AllMiniSummaryText.text = isForceSmall
-                        ? "全员迷你 · 当前口径：全员 1 格 Small（all_mini_1slot 独立分区；原模板价格保留，野怪/PvP 同步强化）。"
-                        : "全员迷你 · 当前口径：降 1 阶 Tiny（all_mini 主分区；大→中、中→小、原模板价格保留）。";
+                        ? "全员迷你：当前为「全部缩为 1 格」（原价不变，对手同步强化）。"
+                        : "全员迷你：当前为「缩小 1 阶」（大→中、中→小，原价不变）。";
                 }
                 if (w.AllMiniStepDownBtn?.Button != null)
                     NativeUguiFactory.ApplyButtonColors(w.AllMiniStepDownBtn.Button,
@@ -5564,7 +5742,6 @@ internal sealed partial class CustomGameplayUI
             }
         }
 
-        ApplyModeScopedControlState(w.EndlessMaxDayCellGo, isEndlessMode, w.EndlessMaxDayCellLabel, "[仅无尽] 无尽最大天", "[仅无尽·未激活] 无尽最大天");
         ApplyModeScopedControlState(w.CrossHeroBiasCellGo, isCrossHeroMode, w.CrossHeroBiasCellLabel, "[仅跨职业] 本职业权重", "[仅跨职业·未激活] 本职业权重");
         ApplyModeScopedControlState(w.BossRushWavesCellGo, isBossRushMode, w.BossRushWavesCellLabel, "[仅Boss车轮] 总波次", "[仅Boss车轮·未激活] 总波次");
         ApplyModeScopedControlState(w.BossRushPvpToggle?.Root, isBossRushMode, w.BossRushPvpToggle?.Label, "[仅Boss车轮] 含里程碑PvP", "[仅Boss车轮·未激活] 含里程碑PvP");
@@ -5693,19 +5870,17 @@ internal sealed partial class CustomGameplayUI
             var meta = FindMutatorMetadata(rules.MutatorIds[k], _catalog);
             if (meta != null) totalDelta += meta.ScoreMultiplierDelta;
         }
-        bool modeIgnoresSelfMutators =
-            string.Equals(curMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(curMode, "SandboxLab", StringComparison.OrdinalIgnoreCase);
+        bool modeBlocksSelfMutators = !CustomRunRuleSet.ModeAllowsFlavorAdjustments(normalizedCurMode);
         if (w.MutatorsHeaderLabel != null)
         {
             string capTip = rules.MutatorIds.Count >= maxMutators
                 ? " · 已达上限，请先取消一项再改选"
-                : " · 同冲突组自动替换";
-            string ignoreTip = modeIgnoresSelfMutators
-                ? "（提示：当前所选模式不使用自选词条）"
+                : " · 同组自动替换";
+            string ignoreTip = modeBlocksSelfMutators
+                ? "（每日同种子使用固定官方配方，暂不叠加自选词条）"
                 : string.Empty;
             w.MutatorsHeaderLabel.text =
-                $"肉鸽突变词条（已选 {rules.MutatorIds.Count}/{maxMutators} · 词条倍率合计 {FormatMutatorScoreDelta(totalDelta)}{capTip}）{ignoreTip}";
+                $"玩法词条（多选叠加 · 已选 {rules.MutatorIds.Count}/{maxMutators} · 倍率 {FormatMutatorScoreDelta(totalDelta)}{capTip}）{ignoreTip}";
         }
 
         if (w.MutatorsContainer == null) return layoutChanged;
@@ -5743,7 +5918,7 @@ internal sealed partial class CustomGameplayUI
                     var other = FindMutatorMetadata(id, _catalog);
                     return other != null && string.Equals(other.ConflictGroup, m.ConflictGroup, StringComparison.OrdinalIgnoreCase);
                 });
-            bool blockedByCap = !selected && reachedCap && !sharesConflictWithSelected;
+            bool blockedByCap = modeBlocksSelfMutators || (!selected && reachedCap && !sharesConflictWithSelected);
 
             bool isPos = m.IsPositive ?? (m.ScoreMultiplierDelta <= 0.0);
             string nameZh = string.IsNullOrWhiteSpace(m.NameZh) ? m.Id : m.NameZh;
@@ -5778,6 +5953,13 @@ internal sealed partial class CustomGameplayUI
                 {
                     var r = w.GetRules();
                     if (r == null) return;
+                    if (!CustomRunRuleSet.ModeAllowsFlavorAdjustments(r.SpecialModeId))
+                    {
+                        string lockMsg = "每日同种子固定使用今日官方配方，无法叠加自选词条。";
+                        SetStatus(lockMsg, isError: false);
+                        ShowToastBanner(lockMsg, isError: false);
+                        return;
+                    }
                     r.EnsureCollections();
                     int idx = r.MutatorIds.FindIndex(id => string.Equals(id, capturedMut.Id, StringComparison.OrdinalIgnoreCase));
                     if (idx >= 0)

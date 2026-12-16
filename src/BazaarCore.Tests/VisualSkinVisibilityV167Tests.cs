@@ -19,11 +19,11 @@ using Xunit;
 namespace BazaarCore.Tests;
 
 /// <summary>
-/// v16.7 视觉换肤皮肤包（vanessa-anime-skin）全链路可见性回归与源码契约测试：
+/// v16.7 视觉换肤皮肤包全链路可见性回归与源码契约测试：
 /// 1. ServerModHost.ResolveModsDirectory 跳过空 data/mods 与空 server/mods，命中外层真实内置样例目录，同时保留显式空覆盖隔离性；
-/// 2. 真实 Kestrel 端点 /api/mods/manifest、/api/workshop/mods、/api/workshop/visual-skins 均暴露 vanessa-anime-skin 且携带 isVisualOnly 与 heroPortraitCount；
+/// 2. 真实 Kestrel 端点 /api/mods/manifest、/api/workshop/mods、/api/workshop/visual-skins 均暴露隔离纯视觉皮肤包且携带 isVisualOnly 与 heroPortraitCount；
 /// 3. 视觉换肤前端（visual-skin-studio.js / app.js / index.html / styles.css）零裸 /api/、兼容 sessionStorage Token、窄屏不裁切；
-/// 4. deploy_remote.py 与 StandaloneServerHost.cs 具备内置样例增量同步（不删用户 Mod）与 BAZAAR_MODS 显式注入。
+/// 4. deploy_remote.py 与 StandaloneServerHost.cs 具备内置样例增量同步（不删用户 Mod、且已下架旧版 vanessa-anime-skin）与 BAZAAR_MODS 显式注入。
 /// </summary>
 [Collection("GlobalStaticState")]
 public sealed class VisualSkinVisibilityV167Tests
@@ -40,12 +40,12 @@ public sealed class VisualSkinVisibilityV167Tests
             string serverDir = Path.Combine(pkgRoot, "server");
             string emptyServerMods = Path.Combine(serverDir, "mods");
             string realOuterMods = Path.Combine(pkgRoot, "mods");
-            string sampleModDir = Path.Combine(realOuterMods, "vanessa-anime-skin");
+            string sampleModDir = Path.Combine(realOuterMods, "sample-visual-skin");
 
             Directory.CreateDirectory(Path.Combine(emptyDataMods, "_disabled"));
             Directory.CreateDirectory(emptyServerMods);
             Directory.CreateDirectory(sampleModDir);
-            File.WriteAllText(Path.Combine(sampleModDir, "mod.json"), "{\"id\":\"vanessa-anime-skin\",\"isVisualOnly\":true}");
+            File.WriteAllText(Path.Combine(sampleModDir, "mod.json"), "{\"id\":\"sample-visual-skin\",\"isVisualOnly\":true}");
 
             // 1. 前置 data/mods 与 server/mods 虽已存在但为空（含下划线辅助目录），必须跳过并命中外层真实 mods/
             string resolved = ServerModHost.ResolveModsDirectory(
@@ -89,20 +89,24 @@ public sealed class VisualSkinVisibilityV167Tests
     }
 
     [Fact]
-    public async Task RealRepoVanessaAnimeSkin_IsVisibleInManifestWorkshopAndVisualSkinsEndpoints()
+    public async Task IsolatedVisualSkinPack_IsVisibleInManifestWorkshopAndVisualSkinsEndpoints()
     {
         var fx = SharedGameDataFixture.Shared;
-        string tempState = Path.Combine(Path.GetTempPath(), $"bazaar_vskin_api_{Guid.NewGuid():N}");
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"bazaar_vskin_api_{Guid.NewGuid():N}");
+        string tempState = Path.Combine(tempRoot, "state");
+        string tempModsDir = Path.Combine(tempRoot, "mods");
         Directory.CreateDirectory(tempState);
+        const string skinId = "synthetic-visual-skin";
+        VisualSkinStudioTests.CreateSyntheticVisualSkinPack(Path.Combine(tempModsDir, skinId), skinId);
 
         WebApplication? app = null;
         HttpClient? http = null;
         Persistence? db = null;
         try
         {
-            // 传入真实仓库 mods 根目录，并同步校验默认自动解析（不传 override）同样命中真实仓库 mods/
+            // 校验真实仓库已彻底下架 vanessa-anime-skin，同时自动解析仍命中真实仓库 mods/（mirror-world / clockwork-forge 等）
             string realRepoModsDir = Path.Combine(fx.RepoRoot, "mods");
-            Assert.True(Directory.Exists(Path.Combine(realRepoModsDir, "vanessa-anime-skin")));
+            Assert.False(Directory.Exists(Path.Combine(realRepoModsDir, "vanessa-anime-skin")));
             string autoResolvedRepoMods = ServerModHost.ResolveModsDirectory(
                 dataRoot: fx.DataDir,
                 explicitOverride: null,
@@ -118,7 +122,7 @@ public sealed class VisualSkinVisibilityV167Tests
                 fx.DataDir,
                 tempState,
                 fx.CreateValidCardIdsCopy(),
-                modsRootOverride: realRepoModsDir);
+                modsRootOverride: tempModsDir);
             var validator = new WorkshopValidatorService(modHost);
             var guard = new AdminAccessGuard(_ => null);
 
@@ -147,13 +151,13 @@ public sealed class VisualSkinVisibilityV167Tests
                 Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
                 using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
                 var mods = doc.RootElement.GetProperty("mods").EnumerateArray().ToList();
-                var vanessa = mods.FirstOrDefault(m =>
-                    string.Equals(m.GetProperty("id").GetString(), "vanessa-anime-skin", StringComparison.OrdinalIgnoreCase));
-                Assert.Equal(JsonValueKind.Object, vanessa.ValueKind);
-                Assert.True(vanessa.GetProperty("isVisualOnly").GetBoolean());
-                Assert.True(vanessa.GetProperty("heroPortraitCount").GetInt32() >= 1);
-                Assert.True(vanessa.GetProperty("cardPatchCount").GetInt32() >= 8);
-                Assert.False(vanessa.GetProperty("affectsGhostPool").GetBoolean());
+                var skin = mods.FirstOrDefault(m =>
+                    string.Equals(m.GetProperty("id").GetString(), skinId, StringComparison.OrdinalIgnoreCase));
+                Assert.Equal(JsonValueKind.Object, skin.ValueKind);
+                Assert.True(skin.GetProperty("isVisualOnly").GetBoolean());
+                Assert.True(skin.GetProperty("heroPortraitCount").GetInt32() >= 1);
+                Assert.True(skin.GetProperty("cardPatchCount").GetInt32() >= 2);
+                Assert.False(skin.GetProperty("affectsGhostPool").GetBoolean());
             }
 
             // 2. /api/workshop/mods（Web 创意工坊「我的扩展包」列表）
@@ -163,14 +167,14 @@ public sealed class VisualSkinVisibilityV167Tests
                 using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
                 Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
                 var mods = doc.RootElement.GetProperty("mods").EnumerateArray().ToList();
-                var vanessa = mods.FirstOrDefault(m =>
-                    string.Equals(m.GetProperty("id").GetString(), "vanessa-anime-skin", StringComparison.OrdinalIgnoreCase));
-                Assert.Equal(JsonValueKind.Object, vanessa.ValueKind);
-                Assert.True(vanessa.GetProperty("isVisualOnly").GetBoolean());
-                Assert.True(vanessa.GetProperty("heroPortraitCount").GetInt32() >= 1);
-                Assert.True(vanessa.GetProperty("patchCount").GetInt32() >= 8);
-                Assert.True(vanessa.GetProperty("cardPatchCount").GetInt32() >= 8);
-                Assert.False(vanessa.GetProperty("affectsGhostPool").GetBoolean());
+                var skin = mods.FirstOrDefault(m =>
+                    string.Equals(m.GetProperty("id").GetString(), skinId, StringComparison.OrdinalIgnoreCase));
+                Assert.Equal(JsonValueKind.Object, skin.ValueKind);
+                Assert.True(skin.GetProperty("isVisualOnly").GetBoolean());
+                Assert.True(skin.GetProperty("heroPortraitCount").GetInt32() >= 1);
+                Assert.True(skin.GetProperty("patchCount").GetInt32() >= 2);
+                Assert.True(skin.GetProperty("cardPatchCount").GetInt32() >= 2);
+                Assert.False(skin.GetProperty("affectsGhostPool").GetBoolean());
             }
 
             // 3. /api/workshop/visual-skins（Web 视觉换肤工坊专用接口）
@@ -180,14 +184,14 @@ public sealed class VisualSkinVisibilityV167Tests
                 using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
                 Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
                 var packs = doc.RootElement.GetProperty("packs").EnumerateArray().ToList();
-                var vanessa = packs.FirstOrDefault(p =>
-                    string.Equals(p.GetProperty("id").GetString(), "vanessa-anime-skin", StringComparison.OrdinalIgnoreCase));
-                Assert.Equal(JsonValueKind.Object, vanessa.ValueKind);
-                Assert.True(vanessa.GetProperty("isVisualOnly").GetBoolean());
-                Assert.True(vanessa.GetProperty("heroPortraitCount").GetInt32() >= 1);
-                Assert.True(vanessa.GetProperty("cardPatchCount").GetInt32() >= 8);
+                var skin = packs.FirstOrDefault(p =>
+                    string.Equals(p.GetProperty("id").GetString(), skinId, StringComparison.OrdinalIgnoreCase));
+                Assert.Equal(JsonValueKind.Object, skin.ValueKind);
+                Assert.True(skin.GetProperty("isVisualOnly").GetBoolean());
+                Assert.True(skin.GetProperty("heroPortraitCount").GetInt32() >= 1);
+                Assert.True(skin.GetProperty("cardPatchCount").GetInt32() >= 2);
 
-                var heroPortraits = vanessa.GetProperty("heroPortraits").EnumerateArray().ToList();
+                var heroPortraits = skin.GetProperty("heroPortraits").EnumerateArray().ToList();
                 Assert.Contains(heroPortraits, hp =>
                     string.Equals(hp.GetProperty("hero").GetString(), "Vanessa", StringComparison.OrdinalIgnoreCase)
                     && !string.IsNullOrWhiteSpace(hp.GetProperty("previewUrl").GetString()));
@@ -204,7 +208,7 @@ public sealed class VisualSkinVisibilityV167Tests
             try { db?.Dispose(); } catch { }
             SqliteConnection.ClearAllPools();
             ModRuntimeHooks.ClearAll();
-            try { if (Directory.Exists(tempState)) Directory.Delete(tempState, recursive: true); } catch { }
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
 
@@ -255,9 +259,9 @@ public sealed class VisualSkinVisibilityV167Tests
         string hubHostCs = File.ReadAllText(Path.Combine(
             repoRoot, "src", "BazaarHub", "Services", "StandaloneServerHost.cs"));
 
-        // 1. deploy_remote.py 同步与安卓对齐的内置样例 Mod 白名单，且严禁清空整个远端 mods 根目录
+        // 1. deploy_remote.py 同步与安卓对齐的内置样例 Mod 白名单（已下架 vanessa-anime-skin），且严禁清空整个远端 mods 根目录
         Assert.Contains("BUILTIN_SAMPLE_MODS", deployPy);
-        Assert.Contains("\"vanessa-anime-skin\"", deployPy);
+        Assert.DoesNotContain("\"vanessa-anime-skin\"", deployPy);
         Assert.Contains("\"mirror-world\"", deployPy);
         Assert.Contains("\"clockwork-forge\"", deployPy);
         Assert.Contains(".builtin_sync_sha256", deployPy);

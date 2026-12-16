@@ -44,9 +44,7 @@ internal static partial class CompatAuditPatch
     private const float UafInvariantAnomalyThresholdSec = 1.8f;
     private const float UafRespawnCooldownSec = 2.0f;
     private const int UafMaxRespawnRetriesPerKey = 3;
-    private const float UafZombieDictCtrlGraceSec = 1.5f;
     private const float UafOrphanSubtreeGraceSec = 1.2f;
-    private const float UafRewardCleanupZombieTimeoutSec = 1.0f;
     private const float UafPendingRemovalRetrySec = 2.0f;
     private const float UafPendingRemovalHardDrainSec = 3.5f;
     private const float UafBusyLockHardTimeoutSec = 8.0f;
@@ -181,21 +179,12 @@ internal static partial class CompatAuditPatch
         public int GetHashCode(T obj) => RuntimeHelpers.GetHashCode(obj);
     }
 
-    private struct TrackedRewardCleanup
-    {
-        public WeakReference<RewardController> Ref;
-        public float ObservedSince;
-        public bool WasPurchased;
-    }
-
     private static readonly HashSet<Card> _uafLiveEntityRefsScratch = new(ReferenceEqualityComparer<Card>.Instance);
     private static readonly HashSet<CardController> _uafDictCtrlRefsScratch = new(ReferenceEqualityComparer<CardController>.Instance);
     private static readonly List<KeyValuePair<Card, CardController>> _uafDictSnapshotScratch = new(32);
     private static readonly HashSet<int> _uafSeenZombieIdsScratch = new();
     private static readonly List<int> _uafStaleKeyPruneScratch = new(16);
-    private static readonly Dictionary<int, float> _uafStaleDictCtrlObservedSince = new();
     private static readonly Dictionary<int, float> _uafOrphanSubtreeObservedSince = new();
-    private static readonly Dictionary<int, TrackedRewardCleanup> _uafTrackedRewardCleanups = new();
 
     private static MethodInfo _uafBmRemoveCardFromAnimQueuesMethod;
     private static FieldInfo _uafBmOppPortraitAnchorField;
@@ -270,9 +259,7 @@ internal static partial class CompatAuditPatch
     private static int _uafInvariantRespawnCount;
     private static int _uafInvariantHealCount;
     private static int _uafSelectionUnlockCount;
-    private static int _uafZombieDictEvictedCount;
     private static int _uafOrphanSubtreeEvictedCount;
-    private static int _uafRewardCleanupEvictedCount;
     private static int _uafLockedTooltipPreUnlockCount;
     private static int _uafPendingRemovalDrainedCount;
     private static int _uafStaleRemoveExistingEvictedCount;
@@ -343,9 +330,7 @@ internal static partial class CompatAuditPatch
         _uafLastBrokenVisHealUnscaled = -999f;
         _uafRespawnAttemptsByKey.Clear();
         _uafStateDesyncAttempts.Clear();
-        _uafStaleDictCtrlObservedSince.Clear();
         _uafOrphanSubtreeObservedSince.Clear();
-        _uafTrackedRewardCleanups.Clear();
         _uafPoseDriftObservedSince.Clear();
         _uafCardTriggerTweenActiveUntil.Clear();
         _uafLockedCardRef = null;
@@ -656,28 +641,8 @@ internal static partial class CompatAuditPatch
                     label: "Compat.UpperAreaRootFix.BoardManager.Update");
             }
 
-            // R3：RewardController.OnCardPurchased / Cleanup 脱管超时追踪（消灭 _wasPurchased 跳过 PoolObject 与 10s 死等）
-            var rcOnPurchased = AccessTools.Method(rcType, nameof(RewardController.OnCardPurchased), Type.EmptyTypes);
-            if (rcOnPurchased != null)
-            {
-                patcher.TryPatchMethod(
-                    rcOnPurchased,
-                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaRewardOnCardPurchasedPostfix)),
-                    optional: true,
-                    label: "Compat.UpperAreaRootFix.RewardController.OnCardPurchased");
-            }
-
-            var rcCleanup = AccessTools.Method(rcType, nameof(RewardController.Cleanup), Type.EmptyTypes);
-            if (rcCleanup != null)
-            {
-                patcher.TryPatchMethod(
-                    rcCleanup,
-                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaRewardCleanupPostfix)),
-                    optional: true,
-                    label: "Compat.UpperAreaRootFix.RewardController.Cleanup");
-            }
-
             // R4：BoardManager.OnCardDisposed(List<Card>) 销毁前预解锁被锁定的检视卡，杜绝 2.1x 放大卡焊死左侧
+            // （M18b R3 RewardController.OnCardPurchased / Cleanup 陈旧 0 触发清扫钩子已于 Wave173 安全移除，同时减少 RewardController.Cleanup 重复挂点）
             var bmOnCardDisposed = AccessTools.Method(bmType, "OnCardDisposed", new[] { typeof(List<Card>) });
             if (bmOnCardDisposed != null)
             {
@@ -1588,7 +1553,7 @@ internal static partial class CompatAuditPatch
                 oocScale: 2.0);
             if (hideDecision.ShouldCompleteImmediately)
             {
-                ForceCompleteSingleEncounterPicker(__instance, "EndLoopImmediate");
+                ForceCompleteSingleEncounterPicker(__instance, "EndLoopImmediate", isProactiveFastExit: true);
                 _uafPickerExitingObservedSince = -1f;
                 int fastCnt = Interlocked.Increment(ref _uafPickerEndLoopFastCompletedCount);
                 if (fastCnt <= 5 || fastCnt % 25 == 0)
@@ -1727,7 +1692,7 @@ internal static partial class CompatAuditPatch
 
             if (decision.ShouldCompleteImmediately)
             {
-                ForceCompleteSingleEncounterPicker(__instance, "HideVfxImmediate");
+                ForceCompleteSingleEncounterPicker(__instance, "HideVfxImmediate", isProactiveFastExit: true);
                 _uafPickerExitingObservedSince = -1f;
                 int fastCnt = Interlocked.Increment(ref _uafPickerEndLoopFastCompletedCount);
                 if (fastCnt <= 5 || fastCnt % 25 == 0)
@@ -1794,7 +1759,11 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static bool ForceCompleteSingleEncounterPicker(Component pickerComp, string reason, bool resetStaticFlags = true)
+    private static bool ForceCompleteSingleEncounterPicker(
+        Component pickerComp,
+        string reason,
+        bool resetStaticFlags = true,
+        bool isProactiveFastExit = false)
     {
         if (!IsUnityObjectAlive(pickerComp)) return false;
         bool didWork = false;
@@ -1836,11 +1805,19 @@ internal static partial class CompatAuditPatch
 
         if (didWork)
         {
-            int cnt = Interlocked.Increment(ref _uafPickerDeadlockBrokenCount);
-            if (cnt == 1 || cnt == 5 || cnt % 20 == 0)
+            if (isProactiveFastExit)
             {
-                BazaarLauncherPlugin.Log?.LogWarning(
-                    $"[UpperAreaRootFix][Layer2] 强行收尾卡滞 EncounterPickerMapController ({reason}, count={cnt})");
+                ClientLifecycleTruth.RecordFlightEvent("L1_PICKER_FAST_EXIT", $"reason={reason}");
+            }
+            else
+            {
+                int cnt = Interlocked.Increment(ref _uafPickerDeadlockBrokenCount);
+                ClientLifecycleTruth.RecordFlightEvent("PICKER_DEADLOCK_BROKEN", $"reason={reason} count={cnt}");
+                if (cnt == 1 || cnt == 5 || cnt % 20 == 0)
+                {
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[UpperAreaRootFix][Layer2] 强行收尾卡滞 EncounterPickerMapController ({reason}, count={cnt})");
+                }
             }
         }
         return didWork;
@@ -2009,6 +1986,7 @@ internal static partial class CompatAuditPatch
             if (any)
             {
                 int cnt = Interlocked.Increment(ref _uafPickerDeadlockBrokenCount);
+                ClientLifecycleTruth.RecordFlightEvent("PICKER_DEADLOCK_BROKEN", $"all reason={reason} purge={purgeSequenceNodes} count={cnt}");
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"[UpperAreaRootFix][Layer2] 已全面破除 EncounterPicker 卡死 ({reason}, purgeNodes={purgeSequenceNodes}, total={cnt})");
             }
@@ -2702,6 +2680,9 @@ internal static partial class CompatAuditPatch
                             ForceCompleteAllEncounterPickersOnMain("CombatEntryGateDeadlock", purgeSequenceNodes: true);
                         }
                         int cnt = Interlocked.Increment(ref _uafCombatEntryGateHealedCount);
+                        ClientLifecycleTruth.RecordFlightEvent(
+                            "COMBAT_ENTRY_GATE_HEAL",
+                            $"app={curAppNameForFh3l} tout={cToutStuck} gate={cGateBlocked} count={cnt}");
                         BazaarLauncherPlugin.Log?.LogWarning(
                             $"[UpperAreaRootFix][BUG-FH3L][CombatEntryGate] 战斗入场 TransitionOut/Gate 阻塞 >=2.2s，已强制放行以解封 PlayRevealAnimations/CombatRevealCompleted (app={curAppNameForFh3l}, tout={cToutStuck}, gateBlocked={cGateBlocked}, count={cnt})");
                     }
@@ -2798,9 +2779,6 @@ internal static partial class CompatAuditPatch
 
             // R7：非战斗交互态 CardsPendingRemoval 卡死看门狗（2.0s 重试，3.5s 强制驱逐节点并同步排空过期卡，打破永久锁死 Layer 4 / PlayRevealAnimations）
             MonitorAndHealStuckPendingRemovalOnMain(__instance, now);
-
-            // R3：独立于 1.8s 正向异常聚合，凡已触发 OnCardPurchased/Cleanup 且持续活跃 >= 1.0s 的 RewardController 立即强制归池（消灭 10s 死等与光柱残留）
-            SweepTimedOutRewardCleanups(__instance, now);
 
             bool isChoiceState = dataStateName == ERunState.Choice || dataStateName == ERunState.TournamentPvpChoice;
 
@@ -3642,6 +3620,9 @@ internal static partial class CompatAuditPatch
             }
 
             int cnt = Interlocked.Increment(ref _uafEncounterButtonsRecoveredCount);
+            ClientLifecycleTruth.RecordFlightEvent(
+                "ENCOUNTER_BUTTONS_HEAL",
+                $"r10b stalePres={stalePres} buttonsMissing={buttonsMissing} enc={Data.CurrentEncounterId} count={cnt}");
             BazaarLauncherPlugin.Log?.LogWarning(
                 $"[UpperAreaRootFix][R10b] Layer 4 稳态自愈：Encounter 态缺失刷新/继续按钮已持续 {UafMissingEncounterButtonsGraceSec:0.0}s，已自动恢复 " +
                 $"(stalePres={stalePres}, buttonsMissing={buttonsMissing}, enc={Data.CurrentEncounterId}, total={cnt})");
@@ -3684,6 +3665,7 @@ internal static partial class CompatAuditPatch
             if (!rerollComp.gameObject.activeSelf) rerollComp.gameObject.SetActive(true);
             rerollObj.GetType().GetMethod("Show", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null)?.Invoke(rerollObj, null);
             int cnt = Interlocked.Increment(ref _uafEncounterButtonsRecoveredCount);
+            ClientLifecycleTruth.RecordFlightEvent("ENCOUNTER_BUTTONS_HEAL", $"rerollOnly reason={reason} count={cnt}");
             BazaarLauncherPlugin.Log?.LogWarning(
                 $"[UpperAreaRootFix][B031-A] Encounter 态存在可用刷新次数 (left={curState.RerollsRemaining}, cost={curState.RerollCost}) 但 RerollButton 隐藏，已精准恢复刷新按钮 (reason={reason}, total={cnt})");
         }
@@ -3744,6 +3726,7 @@ internal static partial class CompatAuditPatch
             {
                 _uafBmSetBoardStatePresLoadingMethod.Invoke(bm, new object[] { false });
                 int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+                ClientLifecycleTruth.RecordFlightEvent("OUTER_ENTRY_LOCK_HEAL", $"presLoading reason={reason} count={cnt}");
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"[UpperAreaRootFix][R9a] 已兜底复位 IsBoardStatePresentationLoading=false (reason={reason}, total={cnt})");
             }
@@ -3927,10 +3910,12 @@ internal static partial class CompatAuditPatch
                         out int curR,
                         out int desL,
                         out int desR);
+                    // 遵守“尽量少碰原版”铁律：非同态分支等待至 1.50s 之后再介入，让原版展地毯动画在自然尾帧自行回调 CarpetUnrolledAnimEvent()，
+                    // 仅在真正同态或原版动画事件确实丢失/超时卡死时触发 R9b 兜底自愈。
                     bool shouldFastComplete =
                         (wasAlreadySameState && elapsed >= 0.12f)
-                        || (nowSameState && elapsed >= 0.35f && !IsCarpetAnimatorTransitioning(carpet))
-                        || elapsed >= 2.0f;
+                        || (nowSameState && elapsed >= 1.50f && !IsCarpetAnimatorTransitioning(carpet))
+                        || elapsed >= 2.50f;
                     if (shouldFastComplete)
                     {
                         try { carpet.CarpetUnrolledAnimEvent(); } catch { }
@@ -4124,6 +4109,7 @@ internal static partial class CompatAuditPatch
                     _uafBmIsUnrollingField?.SetValue(bm, false);
                 }
                 int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+                ClientLifecycleTruth.RecordFlightEvent("OUTER_ENTRY_LOCK_HEAL", $"carpetUnrolling reason={reason} count={cnt}");
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"[UpperAreaRootFix][R9b] 已兜底复位 IsCarpetUnrolling=false (reason={reason}, total={cnt})");
             }
@@ -4157,6 +4143,7 @@ internal static partial class CompatAuditPatch
             _uafActiveStateTask = null;
             _uafPumpLastProgressUnscaled = -1f;
             int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+            ClientLifecycleTruth.RecordFlightEvent("OUTER_ENTRY_LOCK_HEAL", $"pumpStuck queueLen={_uafMsgQueue.Count} count={cnt}");
             BazaarLauncherPlugin.Log?.LogWarning(
                 $"[UpperAreaRootFix][R9c] Layer 1 串行消息泵超过 {UafOuterLockHardTimeoutSec:0.0}s 无推进，已强制解封 (queueLen={_uafMsgQueue.Count}, total={cnt})");
             if (_uafMsgQueue.Count > 0 && Data.Run != null)
@@ -4178,6 +4165,7 @@ internal static partial class CompatAuditPatch
                 _uafRaisedWaitingForServer = false;
                 _uafWaitingServerOrphanObservedSince = -1f;
                 int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+                ClientLifecycleTruth.RecordFlightEvent("OUTER_ENTRY_LOCK_HEAL", $"waitingForServerOrphan timeout={UafWaitingServerOrphanTimeoutSec:0.0}s count={cnt}");
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"[UpperAreaRootFix][R9c] 检测到孤儿 IsWaitingForServerResponse=true（无在途 Cmd）超过 {UafWaitingServerOrphanTimeoutSec:0.0}s，已安全复位 (total={cnt})");
             }
@@ -4228,6 +4216,7 @@ internal static partial class CompatAuditPatch
                 {
                     _uafRespawnAttemptsByKey.Clear();
                     int cnt = Interlocked.Increment(ref _uafOuterLockRecoveredCount);
+                    ClientLifecycleTruth.RecordFlightEvent("OUTER_ENTRY_LOCK_HEAL", $"simHandlersProcessing timeout={UafOuterLockHardTimeoutSec:0.0}s count={cnt}");
                     BazaarLauncherPlugin.Log?.LogWarning(
                         $"[UpperAreaRootFix][R9c] 检测到 SimHandlersProcessing 持续超过 {UafOuterLockHardTimeoutSec:0.0}s 未释放，已安全解封恢复交互与自愈 (total={cnt})");
                 }
@@ -4553,7 +4542,10 @@ internal static partial class CompatAuditPatch
                 _uafStateDesyncAttempts[dataStateName] = attempts + 1;
                 _uafLastStateDesyncFixUnscaled = now;
                 _ = AppState.SetState(dataStateName);
-                Interlocked.Increment(ref _uafInvariantHealCount);
+                int healCnt = Interlocked.Increment(ref _uafInvariantHealCount);
+                ClientLifecycleTruth.RecordFlightEvent(
+                    "UPPER_AREA_INVARIANT_HEAL",
+                    $"stateDesync app={AppState.CurrentState?.GetType().Name} data={dataStateName} attempt={attempts + 1} count={healCnt}");
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"[UpperAreaRootFix][Layer4] 检测到状态脱节 (app={AppState.CurrentState?.GetType().Name}, data={dataStateName}, attempt={attempts + 1})，已主动对齐 AppState.SetState");
                 return;
@@ -4687,6 +4679,9 @@ internal static partial class CompatAuditPatch
         if (actions.Length > 0 && (hadNonVisActions || brokenVisAllowLog))
         {
             int cnt = Interlocked.Increment(ref _uafInvariantHealCount);
+            ClientLifecycleTruth.RecordFlightEvent(
+                "UPPER_AREA_INVARIANT_HEAL",
+                $"state={dataStateName} actions={actions} count={cnt}");
             BazaarLauncherPlugin.Log?.LogWarning(
                 $"[UpperAreaRootFix][Layer4] 终态不变量自愈触发 (state={dataStateName}, actions={actions}, totalHeals={cnt})");
         }
@@ -4747,6 +4742,9 @@ internal static partial class CompatAuditPatch
                 return;
 
             int cnt = Interlocked.Increment(ref _uafInvariantRespawnCount);
+            ClientLifecycleTruth.RecordFlightEvent(
+                "UPPER_AREA_INVARIANT_RESPAWN",
+                $"state={expectedState} count={filtered.Count} attempt={attempt} total={cnt}");
             BazaarLauncherPlugin.Log?.LogWarning(
                 $"[UpperAreaRootFix][Layer4] 权威 Data.Entities 缺失 {filtered.Count} 张上半区 CardController，正在调 SpawnCards 重建 " +
                 $"(key={signatureKey}, attempt={attempt}/{UafMaxRespawnRetriesPerKey}, totalRespawns={cnt})");
@@ -4785,18 +4783,6 @@ internal static partial class CompatAuditPatch
     {
         if (pausedDelta <= 0f) return;
 
-        if (_uafStaleDictCtrlObservedSince.Count > 0)
-        {
-            _uafStaleKeyPruneScratch.Clear();
-            foreach (var kv in _uafStaleDictCtrlObservedSince)
-                _uafStaleKeyPruneScratch.Add(kv.Key);
-            for (int i = 0; i < _uafStaleKeyPruneScratch.Count; i++)
-            {
-                int k = _uafStaleKeyPruneScratch[i];
-                _uafStaleDictCtrlObservedSince[k] += pausedDelta;
-            }
-        }
-
         if (_uafOrphanSubtreeObservedSince.Count > 0)
         {
             _uafStaleKeyPruneScratch.Clear();
@@ -4806,20 +4792,6 @@ internal static partial class CompatAuditPatch
             {
                 int k = _uafStaleKeyPruneScratch[i];
                 _uafOrphanSubtreeObservedSince[k] += pausedDelta;
-            }
-        }
-
-        if (_uafTrackedRewardCleanups.Count > 0)
-        {
-            _uafStaleKeyPruneScratch.Clear();
-            foreach (var kv in _uafTrackedRewardCleanups)
-                _uafStaleKeyPruneScratch.Add(kv.Key);
-            for (int i = 0; i < _uafStaleKeyPruneScratch.Count; i++)
-            {
-                int k = _uafStaleKeyPruneScratch[i];
-                var entry = _uafTrackedRewardCleanups[k];
-                entry.ObservedSince += pausedDelta;
-                _uafTrackedRewardCleanups[k] = entry;
             }
         }
 
@@ -4834,49 +4806,6 @@ internal static partial class CompatAuditPatch
                 _uafPoseDriftObservedSince[k] += pausedDelta;
             }
         }
-    }
-
-    private static void UpperAreaRewardOnCardPurchasedPostfix(RewardController __instance)
-    {
-        TrackRewardControllerCleanup(__instance, wasPurchased: true);
-    }
-
-    private static void UpperAreaRewardCleanupPostfix(RewardController __instance)
-    {
-        bool wasPurchased = false;
-        try
-        {
-            if (__instance != null && _w5RewardWasPurchasedField?.GetValue(__instance) is bool pur)
-                wasPurchased = pur;
-        }
-        catch { }
-        TrackRewardControllerCleanup(__instance, wasPurchased);
-    }
-
-    private static void TrackRewardControllerCleanup(RewardController rc, bool wasPurchased)
-    {
-        if (!IsUnityObjectAlive(rc)) return;
-        try
-        {
-            int id = rc.GetInstanceID();
-            float now = Time.unscaledTime;
-            if (_uafTrackedRewardCleanups.TryGetValue(id, out var existing))
-            {
-                existing.Ref = new WeakReference<RewardController>(rc);
-                existing.WasPurchased |= wasPurchased;
-                _uafTrackedRewardCleanups[id] = existing;
-            }
-            else
-            {
-                _uafTrackedRewardCleanups[id] = new TrackedRewardCleanup
-                {
-                    Ref = new WeakReference<RewardController>(rc),
-                    ObservedSince = now,
-                    WasPurchased = wasPurchased,
-                };
-            }
-        }
-        catch { }
     }
 
     private static void UpperAreaBoardOnCardDisposedPrefix(List<Card> cards)
@@ -5023,75 +4952,6 @@ internal static partial class CompatAuditPatch
         try { ctrl.HideCardHints(); } catch { }
     }
 
-    private static void SweepTimedOutRewardCleanups(BoardManager bm, float now)
-    {
-        if (_uafTrackedRewardCleanups.Count == 0) return;
-
-        var entities = Data.Entities;
-        _uafStaleKeyPruneScratch.Clear();
-
-        foreach (var kv in _uafTrackedRewardCleanups)
-        {
-            int id = kv.Key;
-            var entry = kv.Value;
-            if (entry.Ref == null || !entry.Ref.TryGetTarget(out var rc) || !IsUnityObjectAlive(rc))
-            {
-                _uafStaleKeyPruneScratch.Add(id);
-                continue;
-            }
-
-            if (rc.gameObject == null || !rc.gameObject.activeInHierarchy)
-            {
-                // 已顺利入池失活，直接摘除追踪
-                _uafStaleKeyPruneScratch.Add(id);
-                continue;
-            }
-
-            // 必须读取 RewardController 实时 _wasPurchased，严禁用上一轮旧卡的 entry.WasPurchased 遮蔽池复用判定：
-            // 原版 OnCardPurchased() 会同步经 Cleanup() 置 CardData = null；只要此刻 CardData 非空、实时 !_wasPurchased
-            // 且严格引用匹配 Data.Entities 中的活卡，即 100% 证明已从对象池复用给新奖励卡，必须立刻移出追踪放行！
-            bool liveWasPurchased = false;
-            try
-            {
-                if (_w5RewardWasPurchasedField?.GetValue(rc) is bool pur && pur)
-                    liveWasPurchased = true;
-            }
-            catch { }
-
-            Card cardData = rc.CardData;
-            if (cardData != null && !liveWasPurchased && entities != null &&
-                entities.TryGetValue(cardData.InstanceId, out var liveEntity) && ReferenceEquals(liveEntity, cardData))
-            {
-                _uafStaleKeyPruneScratch.Add(id);
-                continue;
-            }
-
-            bool isPurchasedZombie = entry.WasPurchased || liveWasPurchased;
-            if (!isPurchasedZombie && cardData != null)
-            {
-                continue;
-            }
-
-            if (now - entry.ObservedSince < UafRewardCleanupZombieTimeoutSec)
-            {
-                continue;
-            }
-
-            _uafStaleKeyPruneScratch.Add(id);
-            if (ForceEvictZombieCardController(bm, cardData, rc, "R3.RewardCleanupTimeout"))
-            {
-                int cnt = Interlocked.Increment(ref _uafRewardCleanupEvictedCount);
-                BazaarLauncherPlugin.Log?.LogWarning(
-                    $"[UpperAreaRootFix][R3] 已强制回收脱管 RewardController (livePurchased={liveWasPurchased}, cachedPurchased={entry.WasPurchased}, elapsed={(now - entry.ObservedSince):F2}s, totalEvicted={cnt})");
-            }
-        }
-
-        for (int i = 0; i < _uafStaleKeyPruneScratch.Count; i++)
-        {
-            _uafTrackedRewardCleanups.Remove(_uafStaleKeyPruneScratch[i]);
-        }
-    }
-
     private static bool IsPortraitAnchoredController(BoardManager bm, CardController ctrl)
     {
         if (!IsUnityObjectAlive(ctrl)) return false;
@@ -5159,7 +5019,7 @@ internal static partial class CompatAuditPatch
                 _uafLiveEntityRefsScratch.Add(kv.Value);
         }
 
-        // 2. R2a：反向扫描 CardControllerDictionary 快照，清扫已脱离 Data.Entities 引用的过期控制器
+        // 2. 构建权威字典快照供 R12b 同卡双影与脱管子树比对（M18b R2a 陈旧延迟字典扫描已由 R5/R7/R12a 源头覆盖且实验 0 触发，已移除）
         _uafDictSnapshotScratch.Clear();
         _uafDictCtrlRefsScratch.Clear();
         foreach (var kv in ctrlDict)
@@ -5167,73 +5027,6 @@ internal static partial class CompatAuditPatch
             _uafDictSnapshotScratch.Add(kv);
             if (IsUnityObjectAlive(kv.Value))
                 _uafDictCtrlRefsScratch.Add(kv.Value);
-        }
-
-        _uafSeenZombieIdsScratch.Clear();
-        int dictEvicted = 0;
-
-        for (int i = 0; i < _uafDictSnapshotScratch.Count; i++)
-        {
-            var kv = _uafDictSnapshotScratch[i];
-            Card dictKeyCard = kv.Key;
-            CardController ctrl = kv.Value;
-
-            if (!IsUnityObjectAlive(ctrl))
-                continue;
-            if (ctrl is SocketEffectController)
-                continue;
-            if (ctrl is not (SkillController or RewardController or ItemController or EncounterController))
-                continue;
-            if (IsPortraitAnchoredController(bm, ctrl))
-                continue;
-
-            Card ctrlCard = ctrl.CardData;
-            bool keyAlive = dictKeyCard != null && _uafLiveEntityRefsScratch.Contains(dictKeyCard);
-            bool dataAlive = ctrlCard != null && _uafLiveEntityRefsScratch.Contains(ctrlCard);
-            if (keyAlive || dataAlive)
-                continue;
-
-            Card targetCard = dictKeyCard ?? ctrlCard;
-            if (IsCardInCardsForFuse(bm, targetCard) || IsCardCurrentlyDragging(targetCard, ctrl))
-                continue;
-
-            int id = ctrl.GetInstanceID();
-            _uafSeenZombieIdsScratch.Add(id);
-
-            if (!_uafStaleDictCtrlObservedSince.TryGetValue(id, out float since))
-            {
-                _uafStaleDictCtrlObservedSince[id] = now;
-                continue;
-            }
-            if (now - since < UafZombieDictCtrlGraceSec)
-                continue;
-
-            _uafStaleDictCtrlObservedSince.Remove(id);
-            if (ForceEvictZombieCardController(bm, targetCard, ctrl, "R2a.StaleDictRef"))
-            {
-                dictEvicted++;
-                _uafDictCtrlRefsScratch.Remove(ctrl);
-            }
-        }
-
-        // 裁剪本轮已消失的 R2a 观测键
-        if (_uafStaleDictCtrlObservedSince.Count > 0)
-        {
-            _uafStaleKeyPruneScratch.Clear();
-            foreach (var kv in _uafStaleDictCtrlObservedSince)
-            {
-                if (!_uafSeenZombieIdsScratch.Contains(kv.Key))
-                    _uafStaleKeyPruneScratch.Add(kv.Key);
-            }
-            for (int i = 0; i < _uafStaleKeyPruneScratch.Count; i++)
-                _uafStaleDictCtrlObservedSince.Remove(_uafStaleKeyPruneScratch[i]);
-        }
-
-        if (dictEvicted > 0)
-        {
-            int total = Interlocked.Add(ref _uafZombieDictEvictedCount, dictEvicted);
-            BazaarLauncherPlugin.Log?.LogWarning(
-                $"[UpperAreaRootFix][R2a] Layer 4 反向引用 diff 已回收 {dictEvicted} 个脱离 Data.Entities 的僵尸控制器 (totalEvicted={total})");
         }
 
         // 3. R2b + R12b：扫描 opponentBoardAnchor 子树（及非开包态下 BoardManager.transform 直接挂接的游离 EncounterController）
@@ -5321,9 +5114,9 @@ internal static partial class CompatAuditPatch
             try { _uafBmCleanUpOppSocketsMethod?.Invoke(bm, null); } catch { }
         }
 
-        // B025 残余漏口修复：在 Choice / TournamentPvpChoice 态下，一旦 R2a/R2b 驱逐了僵尸遭遇卡，
+        // B025 残余漏口修复：在 Choice / TournamentPvpChoice 态下，一旦 R12b 驱逐了僵尸遭遇卡，
         // 立即用确定性本地坐标重排剩余存活选卡，防止剩余 3 卡滞留在原 4 卡非对称弧形坐标上。
-        if ((dictEvicted > 0 || orphanEvicted > 0)
+        if (orphanEvicted > 0
             && curRunStateForOrphan is ERunState.Choice or ERunState.TournamentPvpChoice)
         {
             NormalizeChoiceSocketsDeterministic(bm, cardsOrNull: null, reason: "R2.PostZombieEvict");
@@ -5721,7 +5514,19 @@ internal static partial class CompatAuditPatch
             try { _uafEcRestoreBannerInspMethod?.Invoke(ec, null); } catch { }
         }
 
+        // ItemController.OnDisable 属于正常退池/切态隐藏前的主动位姿归位（L1 池卫生），非运行期卡滞自愈
+        if (string.Equals(reason, "ItemOnDisable", StringComparison.Ordinal))
+        {
+            ClientLifecycleTruth.RecordFlightEvent(
+                "L1_ITEM_DISABLE_POSE_RESET",
+                $"type={cc.GetType().Name}");
+            return;
+        }
+
         int cnt = Interlocked.Increment(ref _uafCardPoseHealedCount);
+        ClientLifecycleTruth.RecordFlightEvent(
+            "CARD_POSE_ZOOM_HEAL",
+            $"reason={reason} type={cc.GetType().Name} count={cnt}");
         if (cnt <= 10 || cnt % 20 == 0)
         {
             BazaarLauncherPlugin.Log?.LogInfo(

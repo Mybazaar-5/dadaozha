@@ -94,7 +94,7 @@ public sealed class PlayerRuleStore
         if (_modHost == null)
             return source.CloneNormalized();
 
-        var extra = _modHost.GetAllAvailableMutators(source.SelectedModIds)
+        var extra = _modHost.GetAllAvailableMutators(BazaarCore.Mods.RunContentSelection.FromRules(source))
             .ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
         return source.CloneNormalized(extra, preserveUnregisteredMutators: false);
     }
@@ -206,7 +206,8 @@ public sealed class PlayerRuleStore
 
         bool noLootOrBanMods =
             (rules.BannedEncounterIds == null || rules.BannedEncounterIds.Count == 0) &&
-            (rules.SelectedModIds == null || rules.SelectedModIds.Count == 0);
+            (rules.SelectedModIds == null || rules.SelectedModIds.Count == 0) &&
+            (rules.HistoricalCardOverrides == null || rules.HistoricalCardOverrides.Count == 0);
 
         bool multipliersInStandardRange =
             rules.EncounterCategoryMultipliers == null ||

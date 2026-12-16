@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -262,8 +263,11 @@ public sealed class AdvisorService
     private readonly BoundedLruCache<string, List<MonsterMatchupResult>> _monsterBatchCache;
     private readonly BoundedLruCache<string, AdvisorPreviewResponse> _previewCache;
 
-    // 账号维度野怪三选一与战后冻结记忆
+    // 账号维度野怪三选一与战后冻结记忆、最近一次成功盘面分析（供超深无尽局软超时优雅降级复用，防军师摆烂）
     private readonly ConcurrentDictionary<string, AccountMonsterMemory> _monsterMemoryByAccount = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, BoardAnalysisResult> _lastBoardByAccount = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TimeSpan _softComputeTimeout;
+    private readonly TimeSpan _gateAcquireTimeout;
     private long _monsterVersionSeq;
 
     // SSE 账号实时更新订阅者
@@ -272,6 +276,7 @@ public sealed class AdvisorService
     public int MaxAnalysisConcurrency => _maxAnalysisConcurrency;
     public int CachedBoardCount => _boardCache.Count;
     public int CachedPreviewCount => _previewCache.Count;
+    public TimeSpan EffectiveSoftComputeTimeout => _softComputeTimeout;
 
     public AdvisorService(
         SessionStore sessions,
@@ -280,7 +285,9 @@ public sealed class AdvisorService
         MonsterPoolStore? monsterPoolStore = null,
         ServerRuntimeSnapshotProvider? runtimeSnapshots = null,
         int lruCapacity = DefaultLruCapacity,
-        TimeSpan? cacheTtl = null)
+        TimeSpan? cacheTtl = null,
+        TimeSpan? softComputeTimeout = null,
+        TimeSpan? gateAcquireTimeout = null)
     {
         _sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
         _modHost = modHost;
@@ -290,6 +297,8 @@ public sealed class AdvisorService
 
         _maxAnalysisConcurrency = Math.Max(2, Environment.ProcessorCount / 2);
         _computeGate = new SemaphoreSlim(_maxAnalysisConcurrency, _maxAnalysisConcurrency);
+        _softComputeTimeout = softComputeTimeout is { Ticks: > 0 } st ? st : SoftComputeTimeout;
+        _gateAcquireTimeout = gateAcquireTimeout is { Ticks: > 0 } gt ? gt : DefaultGateAcquireTimeout;
 
         int cap = Math.Clamp(lruCapacity, 16, 2048);
         var ttl = cacheTtl is { Ticks: > 0 } t ? t : DefaultCacheTtl;
@@ -460,6 +469,7 @@ public sealed class AdvisorService
             try { cts.Cancel(); } catch { }
         }
         _monsterMemoryByAccount.TryRemove(norm, out _);
+        _lastBoardByAccount.TryRemove(norm, out _);
         NotifyAccountUpdated(norm);
     }
 
@@ -643,10 +653,11 @@ public sealed class AdvisorService
         int deltaSamples = requestedTarget - currentSamples;
         var simBoard = targetEntry.SnapshotBoard ?? snap.PlayerBoard;
         PlayerState? monsterState = targetEntry.SnapshotOpponentBoard?.CloneForCombat();
+        var encTpl = snap.Repo.GetCard(targetEntry.TemplateId);
+        bool isMirrorBoss = PlayerStateFactory.IsDayStartPlayerMirrorEncounter(encTpl);
         if (monsterState == null)
         {
-            var encTpl = snap.Repo.GetCard(targetEntry.TemplateId);
-            if (PlayerStateFactory.IsDayStartPlayerMirrorEncounter(encTpl))
+            if (isMirrorBoss)
             {
                 monsterState = PlayerStateFactory.BuildDayStartMirrorBossPlayer(
                     encTpl!, snap.DayStartMirrorSnapshotClone, simBoard, snap.Repo);
@@ -666,39 +677,45 @@ public sealed class AdvisorService
                 monsterState = BuildCleanMonsterPlayerState(snap.Repo, coreMonster);
             }
         }
+        int totalSkills = CountBoardSkills(simBoard) + CountBoardSkills(monsterState);
+        // Bug-13：超深长局（120+/160+ 双边技能）单次追加采样软封顶并按时间预算分块合并，防点 + 拖垮服务端
+        if (totalSkills >= 160)
+            deltaSamples = Math.Min(deltaSamples, 4);
+        else if (totalSkills >= 120)
+            deltaSamples = Math.Min(deltaSamples, 8);
+
+        var oppModifiers = isMirrorBoss
+            ? BuildMirrorBossModifiersForSnapshot(snap, monsterState)
+            : null;
         var input = MonsterChoiceInput.FromPlayerState(
             targetEntry.MonsterId,
             targetEntry.Name,
             monsterState,
-            modifiersOverride: null);
+            modifiersOverride: oppModifiers);
 
-        var merged = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
+        MonsterMatchupResult merged;
+        try
         {
-            int skillCount = CountBoardSkills(simBoard) + CountBoardSkills(monsterState);
-            var opts = new MonsterAnalysisOptions
+            merged = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
             {
-                SampleCount = deltaSamples,
-                SeedOffset = currentSamples,
-                BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
-                SandstormEnabled = snap.PveModifiers.SandstormEnabled,
-                Modifiers = snap.PveModifiers,
-                MaxDegreeOfParallelism = ResolveAdaptiveParallelism(skillCount),
-                MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
-                PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
-            };
-
-            var appended = CombatAnalyticsEngine.AnalyzeMonsterChoices(
-                snap.Repo,
-                simBoard,
-                new[] { input },
-                opts,
-                linkedCt);
-
-            var addedRes = appended.Choices.Count > 0 ? appended.Choices[0] : null;
-            return addedRes != null
-                ? CombatAnalyticsEngine.MergeMonsterSamples(targetEntry.Result, addedRes)
-                : targetEntry.Result;
-        }, linkedCt), ct);
+                var addedRes = AnalyzeSingleMonsterWithTimeBudget(
+                    snap,
+                    simBoard,
+                    input,
+                    deltaSamples,
+                    seedOffset: currentSamples,
+                    skillCount: totalSkills,
+                    effectiveModifiers: oppModifiers ?? snap.PveModifiers,
+                    linkedCt);
+                return addedRes != null
+                    ? CombatAnalyticsEngine.MergeMonsterSamples(targetEntry.Result, addedRes)
+                    : targetEntry.Result;
+            }, linkedCt), ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            merged = targetEntry.Result;
+        }
 
         AdvisorMonsterDto updatedDto;
         lock (mem.Sync)
@@ -803,8 +820,11 @@ public sealed class AdvisorService
         // 先确保有基准盘面分析（优先直接命中缓存零模拟）
         var baseline = await GetOrComputeBoardAnalysisAsync(normAcc, snap, ct);
 
-        var response = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
+        AdvisorPreviewResponse response;
+        try
         {
+            response = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
+            {
             // 背包物品强制走 StashItem（绝不误走 UpgradeFuse，且先从克隆盘面 Stash 移除以防光环双算）
             string effectiveType;
             if (isResolvedStashItem)
@@ -921,6 +941,21 @@ public sealed class AdvisorService
                 ActionNote = actionNote,
             };
         }, linkedCt), ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            const string timeoutNote = "当前盘面技能较多，已自动降载以优先保障对局流畅";
+            return (200, BuildNoOpPreviewResponse(
+                candId,
+                resolved.Name,
+                resolved.CandidateType,
+                snap.BoardFingerprint,
+                horizonSec,
+                baseline,
+                summary: timeoutNote,
+                actionKind: "DegradedTimeout",
+                actionNote: timeoutNote));
+        }
 
         _previewCache.Set(cacheKey, response);
         return (200, response);
@@ -944,6 +979,7 @@ public sealed class AdvisorService
         public required string? ParentEncounterTemplateId { get; init; }
         public required CustomRunRuleSet CustomRules { get; init; }
         public required CombatModifiers PveModifiers { get; init; }
+        public IReadOnlyList<string>? ActiveHextechIds { get; init; }
         public required GameDataRepository Repo { get; init; }
         public required ModRuntimeContext? ModRuntime { get; init; }
         public required string ModSetHash { get; init; }
@@ -1040,15 +1076,23 @@ public sealed class AdvisorService
         if (session == null)
             return null;
 
+        using var gateCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        gateCts.CancelAfter(_gateAcquireTimeout);
         try
         {
-            await session.Gate.WaitAsync(ct);
+            await session.Gate.WaitAsync(gateCts.Token);
         }
         catch (ObjectDisposedException)
         {
             return null;
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // Bug-13：主对局 /commands 正在持锁执行高耗时战斗时，军师快速退让不堆积等锁
+            return null;
+        }
 
+        AdvisorRunSnapshot? snapshotResult = null;
         try
         {
             var handle = SessionRegistry.Get(session.Sid);
@@ -1060,6 +1104,7 @@ public sealed class AdvisorService
             var run = handle.Run;
             var repo = handle.Engine.ActiveRepository;
             var rules = (run.CustomRules ?? new CustomRunRuleSet()).CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
+            string[]? activeHexSnapshot = run.ActiveHextechIds.Count > 0 ? run.ActiveHextechIds.ToArray() : null;
 
             // 解析当前对局生效的 Mod 运行上下文（Mod 机制、拦截器与自定义词条）
             ModRuntimeContext? modRuntime = null;
@@ -1069,7 +1114,7 @@ public sealed class AdvisorService
                 try
                 {
                     var runModCtx = _modHost.ResolveRunModContext(
-                        rules.SelectedModIds,
+                        BazaarCore.Mods.RunContentSelection.FromRules(rules),
                         _cardPool,
                         _monsterPoolStore.SnapshotList(),
                         _runtimeSnapshots.Current.ArchetypeIndex);
@@ -1263,29 +1308,7 @@ public sealed class AdvisorService
                     cardIdPrefix: "adv_mir_")
                 : null;
 
-            for (int i = 0; i < activeMonsters.Count; i++)
-            {
-                if (activeMonsters[i].IsDayStartPlayerMirror && activeMonsters[i].EncounterTemplate != null)
-                {
-                    var previewOpp = PlayerStateFactory.BuildDayStartMirrorBossPlayer(
-                        activeMonsters[i].EncounterTemplate!,
-                        mirrorSnapClone,
-                        playerBoard,
-                        repo);
-                    activeMonsters[i] = new SnapshotMonsterChoice
-                    {
-                        EncounterInstanceId = activeMonsters[i].EncounterInstanceId,
-                        TemplateId = activeMonsters[i].TemplateId,
-                        MonsterId = activeMonsters[i].MonsterId,
-                        Name = activeMonsters[i].Name,
-                        IsDayStartPlayerMirror = true,
-                        EncounterTemplate = activeMonsters[i].EncounterTemplate,
-                        DynamicOpponentFingerprint = ComputeDynamicOpponentFingerprint(previewOpp),
-                    };
-                }
-            }
-
-            return new AdvisorRunSnapshot
+            snapshotResult = new AdvisorRunSnapshot
             {
                 RunId = run.RunId,
                 Day = day,
@@ -1299,6 +1322,7 @@ public sealed class AdvisorService
                 ParentEncounterTemplateId = run.ParentEncounterTemplateId,
                 CustomRules = rules,
                 PveModifiers = pveModifiers,
+                ActiveHextechIds = activeHexSnapshot,
                 Repo = repo,
                 ModRuntime = modRuntime,
                 ModSetHash = modSetHash,
@@ -1320,6 +1344,35 @@ public sealed class AdvisorService
         {
             try { session.Gate.Release(); } catch (ObjectDisposedException) { }
         }
+
+        // Bug-13 锁纪律优化：将可能携带 200+ 技能的镜像 Boss 预览构造与指纹计算移至 session.Gate 锁外执行，绝不阻塞 /commands
+        if (snapshotResult != null && snapshotResult.ActiveMonsterChoices.Count > 0)
+        {
+            for (int i = 0; i < snapshotResult.ActiveMonsterChoices.Count; i++)
+            {
+                var choice = snapshotResult.ActiveMonsterChoices[i];
+                if (choice.IsDayStartPlayerMirror && choice.EncounterTemplate != null)
+                {
+                    var previewOpp = PlayerStateFactory.BuildDayStartMirrorBossPlayer(
+                        choice.EncounterTemplate,
+                        snapshotResult.DayStartMirrorSnapshotClone,
+                        snapshotResult.PlayerBoard,
+                        snapshotResult.Repo);
+                    snapshotResult.ActiveMonsterChoices[i] = new SnapshotMonsterChoice
+                    {
+                        EncounterInstanceId = choice.EncounterInstanceId,
+                        TemplateId = choice.TemplateId,
+                        MonsterId = choice.MonsterId,
+                        Name = choice.Name,
+                        IsDayStartPlayerMirror = true,
+                        EncounterTemplate = choice.EncounterTemplate,
+                        DynamicOpponentFingerprint = ComputeDynamicOpponentFingerprint(previewOpp),
+                    };
+                }
+            }
+        }
+
+        return snapshotResult;
     }
 
     private static PlayerState ClonePlayerStateReadOnly(RunState run, GameDataRepository repo)
@@ -1459,25 +1512,53 @@ public sealed class AdvisorService
         CancellationToken ct)
     {
         if (_boardCache.TryGet(snap.BoardFingerprint, out var cached) && cached != null)
-            return cached;
-
-        var computed = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
         {
-            int skillCount = CountBoardSkills(snap.PlayerBoard);
-            var opts = BuildBoardAnalysisOptions(snap, ResolveAdaptiveParallelism(skillCount), skillCount);
-            return CombatAnalyticsEngine.AnalyzeBoard(snap.Repo, snap.PlayerBoard, opts, linkedCt);
-        }, linkedCt), ct);
+            _lastBoardByAccount[normAcc] = cached;
+            return cached;
+        }
 
-        _boardCache.Set(snap.BoardFingerprint, computed);
-        return computed;
+        try
+        {
+            var computed = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
+            {
+                int skillCount = CountBoardSkills(snap.PlayerBoard);
+                var opts = BuildBoardAnalysisOptions(snap, ResolveAdaptiveParallelism(skillCount), skillCount);
+                return CombatAnalyticsEngine.AnalyzeBoard(snap.Repo, snap.PlayerBoard, opts, linkedCt);
+            }, linkedCt), ct);
+
+            _boardCache.Set(snap.BoardFingerprint, computed);
+            _lastBoardByAccount[normAcc] = computed;
+            return computed;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            // Bug-13：软超时优雅降级（优先复用最近一次成功盘面曲线，否则返回安全零样本占位结果，绝不抛 500 导致军师彻底罢工）
+            if (_lastBoardByAccount.TryGetValue(normAcc, out var previous) && previous != null)
+                return previous;
+            return BuildDegradedBoardResult(snap);
+        }
     }
+
+    private static BoardAnalysisResult BuildDegradedBoardResult(AdvisorRunSnapshot snap) => new()
+    {
+        PlayerId = snap.PlayerBoard.PlayerId,
+        Hero = snap.Hero,
+        PlayerInitialMaxHp = snap.PlayerHealthMax,
+        TargetHealth = snap.TargetDummyHealth,
+        SampleCount = 0,
+        BaseSeed = ComputeBoardBaseSeed(snap.RunId, snap.Day),
+        HorizonMs = ResolveAdaptiveHorizonMs(CountBoardSkills(snap.PlayerBoard)),
+        SandstormEnabled = false,
+        CombatType = "PVE",
+        AppliedModifiers = snap.PveModifiers,
+    };
 
     private static BoardAnalysisOptions BuildBoardAnalysisOptions(AdvisorRunSnapshot snap, int maxDop, int skillCount = 0, int? sampleCountOverride = null) => new()
     {
         TargetHealth = snap.TargetDummyHealth,
         SampleCount = sampleCountOverride is > 0 ? sampleCountOverride.Value : ResolveAdaptiveBoardSamples(skillCount),
         BaseSeed = ComputeBoardBaseSeed(snap.RunId, snap.Day),
-        HorizonMs = CombatMetricsSink.HorizonMs,
+        HorizonMs = ResolveAdaptiveHorizonMs(skillCount),
         SandstormEnabled = false,
         CombatType = "PVE",
         Modifiers = snap.PveModifiers,
@@ -1546,7 +1627,10 @@ public sealed class AdvisorService
                     if (monsterState != null)
                     {
                         maxOppSkills = Math.Max(maxOppSkills, CountBoardSkills(monsterState));
-                        inputs.Add(MonsterChoiceInput.FromPlayerState(mc.MonsterId, mc.Name, monsterState));
+                        var perMonsterMods = mc.IsDayStartPlayerMirror
+                            ? BuildMirrorBossModifiersForSnapshot(snap, monsterState)
+                            : null;
+                        inputs.Add(MonsterChoiceInput.FromPlayerState(mc.MonsterId, mc.Name, monsterState, modifiersOverride: perMonsterMods));
                         builtOpponents.Add(mc.IsDayStartPlayerMirror ? monsterState.CloneForCombat() : null);
                     }
                 }
@@ -1554,26 +1638,22 @@ public sealed class AdvisorService
                 if (inputs.Count == 0)
                     return new List<AdvisorMonsterDto>(0);
 
-                var analysis = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
+                try
                 {
-                    // 按双边总技能数门控采样量与并发度（40v40 镜像为 80 技能，避免在手机内嵌服务端跑满 CPU）
-                    int skillCount = CountBoardSkills(snap.PlayerBoard) + maxOppSkills;
-                    var opts = new MonsterAnalysisOptions
+                    matchupResults = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
                     {
-                        SampleCount = ResolveAdaptiveMonsterSamples(skillCount),
-                        SeedOffset = 0,
-                        BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
-                        SandstormEnabled = snap.PveModifiers.SandstormEnabled,
-                        Modifiers = snap.PveModifiers,
-                        MaxDegreeOfParallelism = ResolveAdaptiveParallelism(skillCount),
-                        MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
-                        PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
-                    };
-                    return CombatAnalyticsEngine.AnalyzeMonsterChoices(snap.Repo, snap.PlayerBoard, inputs, opts, linkedCt);
-                }, linkedCt), ct);
+                        // Bug-13：按双边总技能数门控采样量与并发度，并在超深长局按时间预算分块合并（保留已完成样本，永不整批丢弃崩溃）
+                        int skillCount = CountBoardSkills(snap.PlayerBoard) + maxOppSkills;
+                        return AnalyzeMonsterChoicesWithTimeBudget(snap, snap.PlayerBoard, inputs, skillCount, linkedCt);
+                    }, linkedCt), ct);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    return new List<AdvisorMonsterDto>(0);
+                }
 
-                matchupResults = analysis.Choices.ToList();
-                _monsterBatchCache.Set(batchCacheKey, matchupResults);
+                if (matchupResults.Count > 0)
+                    _monsterBatchCache.Set(batchCacheKey, matchupResults);
             }
 
             var memEntries = new List<CachedMonsterEntry>(matchupResults.Count);
@@ -1682,26 +1762,26 @@ public sealed class AdvisorService
             if (encTpl != null && !string.IsNullOrWhiteSpace(resolvedMonsterId) && monsterState != null)
             {
                 string mName = GhostBoardValidator.ResolveCardNameZh(encTpl, snap.Repo);
-                var input = MonsterChoiceInput.FromPlayerState(resolvedMonsterId, mName, monsterState);
+                var combatMods = isMirrorBoss
+                    ? BuildMirrorBossModifiersForSnapshot(snap, monsterState)
+                    : null;
+                var input = MonsterChoiceInput.FromPlayerState(resolvedMonsterId, mName, monsterState, modifiersOverride: combatMods);
 
-                var analysis = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
+                List<MonsterMatchupResult> choiceList;
+                try
                 {
-                    int skillCount = CountBoardSkills(snap.PlayerBoard) + CountBoardSkills(monsterState);
-                    var opts = new MonsterAnalysisOptions
+                    choiceList = await RunWithAccountSlotAsync(normAcc, linkedCt => Task.Run(() =>
                     {
-                        SampleCount = ResolveAdaptiveMonsterSamples(skillCount),
-                        SeedOffset = 0,
-                        BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
-                        SandstormEnabled = snap.PveModifiers.SandstormEnabled,
-                        Modifiers = snap.PveModifiers,
-                        MaxDegreeOfParallelism = ResolveAdaptiveParallelism(skillCount),
-                        MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
-                        PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
-                    };
-                    return CombatAnalyticsEngine.AnalyzeMonsterChoices(snap.Repo, snap.PlayerBoard, new[] { input }, opts, linkedCt);
-                }, linkedCt), ct);
+                        int skillCount = CountBoardSkills(snap.PlayerBoard) + CountBoardSkills(monsterState);
+                        return AnalyzeMonsterChoicesWithTimeBudget(snap, snap.PlayerBoard, new[] { input }, skillCount, linkedCt);
+                    }, linkedCt), ct);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    choiceList = new List<MonsterMatchupResult>(0);
+                }
 
-                if (analysis.Choices.Count > 0)
+                if (choiceList.Count > 0)
                 {
                     var entry = new CachedMonsterEntry
                     {
@@ -1709,7 +1789,7 @@ public sealed class AdvisorService
                         TemplateId = snap.CurrentEncounterId,
                         MonsterId = resolvedMonsterId,
                         Name = mName,
-                        Result = analysis.Choices[0],
+                        Result = choiceList[0],
                         SnapshotBoard = snap.PlayerBoard.CloneForCombat(),
                         SnapshotOpponentBoard = isMirrorBoss ? monsterState.CloneForCombat() : null,
                     };
@@ -3019,26 +3099,188 @@ public sealed class AdvisorService
     // 并发控制与账号单在途槽位（第二层 & 第三层保护）
     // =========================================================================
 
-    /// <summary>单次军师模拟软预算超时（防止极端无尽百技盘面长时间独占线程池并挤占 /commands 进战算力）。</summary>
-    private static readonly TimeSpan SoftComputeTimeout = TimeSpan.FromSeconds(12);
+    /// <summary>单次军师模拟软预算超时（6s；防止超深无尽 200+ 技能盘面长时间独占线程池并挤占 /commands 进战算力，超时优雅降级绝不摆烂）。</summary>
+    private static readonly TimeSpan SoftComputeTimeout = TimeSpan.FromSeconds(6);
+
+    /// <summary>采集对局快照时等待 session.Gate 的最大超时（4s，避开普通战斗持锁同时防极端长局战斗下军师请求无限积压）。</summary>
+    private static readonly TimeSpan DefaultGateAcquireTimeout = TimeSpan.FromSeconds(4);
 
     private static int CountBoardSkills(PlayerState? board) => board?.Skills.Count ?? 0;
 
-    /// <summary>按技能规模自适应缩放盘面模拟样本数（&lt;40 技能零变化，40+ 与 80+ 爽局自动降载护航 /commands）。</summary>
+    /// <summary>按技能规模自适应缩放盘面模拟样本数（&lt;40 技能零变化，40+/80+/120+/160+ 阶梯降载护航 /commands）。</summary>
     public static int ResolveAdaptiveBoardSamples(int skillCount) => skillCount switch
     {
+        >= 160 => 2,
+        >= 120 => 3,
         >= 80 => 6,
         >= 40 => 10,
         _ => DefaultBoardSamples,
     };
 
-    /// <summary>按技能规模自适应缩放野怪三选一初始样本数（&lt;40 技能零变化，仍支持玩家手动 +更多采样）。</summary>
+    /// <summary>按技能规模自适应缩放野怪三选一初始样本数（&lt;40 技能零变化，超深长局大幅降载并支持分块时间预算早停）。</summary>
     public static int ResolveAdaptiveMonsterSamples(int skillCount) => skillCount switch
     {
-        >= 80 => 12,
+        >= 160 => 2,
+        >= 120 => 4,
+        >= 80 => 8,
         >= 40 => 24,
         _ => DefaultMonsterSamples,
     };
+
+    /// <summary>按技能规模自适应缩放木桩曲线模拟时域（&lt;120 技能保持完整 60s，120+ 技能收紧至 30s，160+ 技能收紧至 20s）。</summary>
+    public static int ResolveAdaptiveHorizonMs(int skillCount) => skillCount switch
+    {
+        >= 160 => 20_000,
+        >= 120 => 30_000,
+        _ => CombatMetricsSink.HorizonMs,
+    };
+
+    private static CombatModifiers BuildMirrorBossModifiersForSnapshot(AdvisorRunSnapshot snap, PlayerState mirrorBoss)
+    {
+        var p2HexIds = HextechAugmentCatalog.ExtractActiveIdsFromSkills(mirrorBoss.Skills);
+        var mod = PlayerStateFactory.BuildMirrorBossCombatModifiers(
+            snap.CustomRules,
+            snap.Day,
+            snap.ModRuntime?.EffectiveCustomMutatorsById,
+            snap.ActiveHextechIds,
+            p2HexIds.Count > 0 ? p2HexIds : null);
+        ApplyGameModeHookModifiersSafe(snap.ModRuntime, snap.CustomRules, mod, snap.Day);
+        return mod;
+    }
+
+    private List<MonsterMatchupResult> AnalyzeMonsterChoicesWithTimeBudget(
+        AdvisorRunSnapshot snap,
+        PlayerState playerBoard,
+        IReadOnlyList<MonsterChoiceInput> inputs,
+        int skillCount,
+        CancellationToken linkedCt)
+    {
+        int totalSamples = ResolveAdaptiveMonsterSamples(skillCount);
+        int dop = ResolveAdaptiveParallelism(skillCount);
+
+        // 常规技能规模（<80 技能）直接走原单批快路径（< 15ms，零额外分块开销）
+        if (skillCount < 80)
+        {
+            var fastOpts = new MonsterAnalysisOptions
+            {
+                SampleCount = totalSamples,
+                SeedOffset = 0,
+                BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
+                SandstormEnabled = snap.PveModifiers.SandstormEnabled,
+                Modifiers = snap.PveModifiers,
+                MaxDegreeOfParallelism = dop,
+                MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
+                PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
+            };
+            return CombatAnalyticsEngine.AnalyzeMonsterChoices(snap.Repo, playerBoard, inputs, fastOpts, linkedCt).Choices.ToList();
+        }
+
+        // 超深长局（80+ 技能）：按小块（每次 1~2 样本）增量跑批并检查软时间预算，超预算后无损返回已算样本而非整批抛弃崩溃
+        int chunkSamples = skillCount >= 120 ? 1 : 2;
+        double softBudgetMs = Math.Max(500.0, _softComputeTimeout.TotalMilliseconds * 0.78);
+        var sw = Stopwatch.StartNew();
+        MonsterMatchupResult[]? accumulated = null;
+        int completedSamples = 0;
+
+        while (completedSamples < totalSamples)
+        {
+            if (completedSamples > 0 && (linkedCt.IsCancellationRequested || sw.Elapsed.TotalMilliseconds >= softBudgetMs))
+                break;
+
+            linkedCt.ThrowIfCancellationRequested();
+            int batchCount = Math.Min(chunkSamples, totalSamples - completedSamples);
+            var batchOpts = new MonsterAnalysisOptions
+            {
+                SampleCount = batchCount,
+                SeedOffset = completedSamples,
+                BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
+                SandstormEnabled = snap.PveModifiers.SandstormEnabled,
+                Modifiers = snap.PveModifiers,
+                MaxDegreeOfParallelism = dop,
+                MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
+                PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
+            };
+
+            var batchRes = CombatAnalyticsEngine.AnalyzeMonsterChoices(snap.Repo, playerBoard, inputs, batchOpts, linkedCt);
+            if (batchRes.Choices.Count == 0)
+                break;
+
+            if (accumulated == null)
+            {
+                accumulated = batchRes.Choices.ToArray();
+            }
+            else
+            {
+                int count = Math.Min(accumulated.Length, batchRes.Choices.Count);
+                for (int i = 0; i < count; i++)
+                    accumulated[i] = CombatAnalyticsEngine.MergeMonsterSamples(accumulated[i], batchRes.Choices[i]);
+            }
+            completedSamples += batchCount;
+        }
+
+        return accumulated != null ? accumulated.ToList() : new List<MonsterMatchupResult>(0);
+    }
+
+    private MonsterMatchupResult? AnalyzeSingleMonsterWithTimeBudget(
+        AdvisorRunSnapshot snap,
+        PlayerState playerBoard,
+        MonsterChoiceInput input,
+        int deltaSamples,
+        int seedOffset,
+        int skillCount,
+        CombatModifiers effectiveModifiers,
+        CancellationToken linkedCt)
+    {
+        int dop = ResolveAdaptiveParallelism(skillCount);
+        if (skillCount < 80)
+        {
+            var opts = new MonsterAnalysisOptions
+            {
+                SampleCount = deltaSamples,
+                SeedOffset = seedOffset,
+                BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
+                SandstormEnabled = effectiveModifiers.SandstormEnabled,
+                Modifiers = effectiveModifiers,
+                MaxDegreeOfParallelism = dop,
+                MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
+                PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
+            };
+            var appended = CombatAnalyticsEngine.AnalyzeMonsterChoices(snap.Repo, playerBoard, new[] { input }, opts, linkedCt);
+            return appended.Choices.Count > 0 ? appended.Choices[0] : null;
+        }
+
+        int chunkSamples = skillCount >= 120 ? 1 : 2;
+        double softBudgetMs = Math.Max(500.0, _softComputeTimeout.TotalMilliseconds * 0.78);
+        var sw = Stopwatch.StartNew();
+        MonsterMatchupResult? acc = null;
+        int done = 0;
+
+        while (done < deltaSamples)
+        {
+            if (done > 0 && (linkedCt.IsCancellationRequested || sw.Elapsed.TotalMilliseconds >= softBudgetMs))
+                break;
+
+            linkedCt.ThrowIfCancellationRequested();
+            int batchCount = Math.Min(chunkSamples, deltaSamples - done);
+            var opts = new MonsterAnalysisOptions
+            {
+                SampleCount = batchCount,
+                SeedOffset = seedOffset + done,
+                BaseSeed = ComputeMonsterBaseSeed(snap.RunId, snap.Day),
+                SandstormEnabled = effectiveModifiers.SandstormEnabled,
+                Modifiers = effectiveModifiers,
+                MaxDegreeOfParallelism = dop,
+                MechanicDefinitionsOverride = snap.ModRuntime?.MechanicsById,
+                PipelineInterceptorsOverride = snap.ModRuntime?.PipelineInterceptors,
+            };
+            var batch = CombatAnalyticsEngine.AnalyzeMonsterChoices(snap.Repo, playerBoard, new[] { input }, opts, linkedCt);
+            if (batch.Choices.Count == 0)
+                break;
+            acc = acc == null ? batch.Choices[0] : CombatAnalyticsEngine.MergeMonsterSamples(acc, batch.Choices[0]);
+            done += batchCount;
+        }
+        return acc;
+    }
 
     private async Task<T> RunWithAccountSlotAsync<T>(
         string normAcc,
@@ -3071,7 +3313,7 @@ public sealed class AdvisorService
             await _computeGate.WaitAsync(linkedCts.Token);
             gateAcquired = true;
             linkedCts.Token.ThrowIfCancellationRequested();
-            linkedCts.CancelAfter(SoftComputeTimeout);
+            linkedCts.CancelAfter(_softComputeTimeout);
             return await work(linkedCts.Token);
         }
         finally
@@ -3084,9 +3326,11 @@ public sealed class AdvisorService
         }
     }
 
-    private int ResolveAdaptiveParallelism(int skillCount = 0)
+    public int ResolveAdaptiveParallelism(int skillCount = 0)
     {
-        // 单人请求时吃满配额实现 < 15ms 响应；多人并发抢占门控或 40+/80+ 技能爽局时自动退避，为 /commands 进战留足 CPU 核心
+        // 单人请求时吃满配额实现 < 15ms 响应；多人并发抢占门控或 40+/80+/100+ 技能爽局时逐级退避，100+ 技能强制单线程为 /commands 留足 CPU 核心
+        if (skillCount >= 100)
+            return 1;
         int baseDop = _computeGate.CurrentCount == 0
             ? Math.Max(1, _maxAnalysisConcurrency / 2)
             : _maxAnalysisConcurrency;

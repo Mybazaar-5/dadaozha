@@ -3046,7 +3046,7 @@ def run_stage5_architecture_audit(
             build_py_src = an_build_py.read_text(encoding="utf-8", errors="ignore")
             m_samples = re.search(r"sample_names\s*=\s*\[(.*?)\]", build_py_src, re.S)
             listed_samples = set(re.findall(r'["\']([^"\']+)["\']', m_samples.group(1))) if m_samples else set()
-            # 只核对已被 git 追踪的正式内置 Mod（忽略未入库实验目录如 mods/ai-chan-war）
+            # 只核对已被 git 追踪且仍在磁盘存在的正式内置 Mod（忽略未入库实验目录如 mods/ai-chan-war，并兼容本轮尚未 git rm 的合法删除）
             try:
                 tr_proc = subprocess.run(
                     ["git", "-C", str(repo_root), "ls-files", "mods/"],
@@ -3055,8 +3055,9 @@ def run_stage5_architecture_audit(
                 tracked_mods = {
                     parts[1]
                     for ln in tr_proc.stdout.splitlines()
-                    for parts in [ln.strip().split("/")]
-                    if len(parts) >= 3 and parts[0] == "mods" and parts[2] == "mod.json"
+                    for rel_ln in [ln.strip()]
+                    for parts in [rel_ln.split("/")]
+                    if len(parts) >= 3 and parts[0] == "mods" and parts[2] == "mod.json" and (repo_root / rel_ln).is_file()
                 }
             except Exception:
                 tracked_mods = set()
@@ -3064,6 +3065,14 @@ def run_stage5_architecture_audit(
             if missing_in_android:
                 cross_boundary_errs.append(
                     f"[CrossBoundary Android] 以下已入库内置 Mod 未加入 build_companion_runtime.py 的 sample_names: {', '.join(missing_in_android)}"
+                )
+            stale_in_android = sorted(
+                m for m in listed_samples
+                if not (repo_root / "mods" / m / "mod.json").is_file()
+            )
+            if stale_in_android:
+                cross_boundary_errs.append(
+                    f"[CrossBoundary Android] build_companion_runtime.py 的 sample_names 残留主仓已删除的 Mod: {', '.join(stale_in_android)}"
                 )
         if an_extractor.is_file():
             ext_src = an_extractor.read_text(encoding="utf-8", errors="ignore")
@@ -3167,6 +3176,69 @@ def run_stage5_architecture_audit(
     )
     checks_passed.extend(parity_passed)
     violations.extend(parity_violations)
+
+    # 6. v17.3 双端单一真源校验（log_red_flags.json 0 自愈真源 + shared_lifecycle_truth_cases.json 双端共享真值矩阵）
+    ssot_errs: list[str] = []
+    red_flags_path = repo_root / "tools" / "log_red_flags.json"
+    if not red_flags_path.is_file():
+        ssot_errs.append("[SSOT LogRedFlags] 缺少日志红牌单一真源 tools/log_red_flags.json")
+    else:
+        try:
+            rf_cfg = json.loads(red_flags_path.read_text(encoding="utf-8-sig"))
+            sh_rules = rf_cfg.get("self_heal_zero_tolerance") or []
+            if not sh_rules:
+                ssot_errs.append("[SSOT LogRedFlags] tools/log_red_flags.json 缺少 self_heal_zero_tolerance 规则")
+            for r in sh_rules:
+                if int(r.get("threshold") or 0) != 1:
+                    ssot_errs.append(
+                        f"[SSOT LogRedFlags] 自愈规则 `{r.get('id')}` threshold={r.get('threshold')}（v17.3 必须为 1 即 0 自愈容忍）"
+                    )
+            for consumer_rel in ("tools/runtime_smoke_gate.py", "tools/diag_ai.py"):
+                c_path = repo_root / consumer_rel
+                if c_path.is_file() and "log_red_flags.json" not in c_path.read_text(encoding="utf-8", errors="ignore"):
+                    ssot_errs.append(f"[SSOT LogRedFlags] {consumer_rel} 未读取 tools/log_red_flags.json 单一真源")
+        except Exception as ex:
+            ssot_errs.append(f"[SSOT LogRedFlags] tools/log_red_flags.json 解析失败: {ex}")
+
+    truth_cases_path = repo_root / "tools" / "shared_lifecycle_truth_cases.json"
+    if not truth_cases_path.is_file():
+        ssot_errs.append("[SSOT SharedTruth] 缺少双端共享生命周期真值用例矩阵 tools/shared_lifecycle_truth_cases.json")
+    else:
+        try:
+            tc_cfg = json.loads(truth_cases_path.read_text(encoding="utf-8-sig"))
+            suites = tc_cfg.get("suites") or {}
+            anchors = tc_cfg.get("android_parity_anchors") or {}
+            total_cases = sum(len(v) for v in suites.values() if isinstance(v, list))
+            if len(suites) < 15 or total_cases < 70:
+                ssot_errs.append(
+                    f"[SSOT SharedTruth] shared_lifecycle_truth_cases.json 覆盖不足 (suites={len(suites)}, cases={total_cases})"
+                )
+            pc_math_path = launcher_dir / "Core" / "ClientLifecycleDecisionMath.cs"
+            pc_math_src = _strip_line_comments(pc_math_path)
+            an_corpus = ""
+            if android_repo.is_dir() and (android_repo / "native-hook").is_dir():
+                an_corpus = "\n".join(
+                    _strip_line_comments(p)
+                    for p in sorted((android_repo / "native-hook").glob("*.[ch]pp"))
+                )
+            for suite_key, meta in sorted(anchors.items()):
+                if not isinstance(meta, dict):
+                    continue
+                pc_m = str(meta.get("pc_method") or "").strip()
+                an_s = str(meta.get("android_symbol") or "").strip()
+                if pc_m and pc_m not in pc_math_src:
+                    ssot_errs.append(f"[SSOT SharedTruth] PC ClientLifecycleDecisionMath.cs 缺失真值函数 `{pc_m}` (suite={suite_key})")
+                if an_corpus and an_s and an_s not in an_corpus:
+                    ssot_errs.append(f"[SSOT SharedTruth] Android native-hook 缺失共享真值对齐锚点 `{an_s}` (suite={suite_key})")
+        except Exception as ex:
+            ssot_errs.append(f"[SSOT SharedTruth] tools/shared_lifecycle_truth_cases.json 解析失败: {ex}")
+
+    if ssot_errs:
+        violations.extend(ssot_errs)
+    else:
+        checks_passed.append(
+            "v17.3 双端单一真源校验通过（tools/log_red_flags.json 0 自愈红牌 + tools/shared_lifecycle_truth_cases.json 双端真值锚点完好）"
+        )
 
     status = "RED" if violations else "GREEN"
     return {

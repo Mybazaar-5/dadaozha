@@ -505,6 +505,10 @@ internal static partial class CompatAuditPatch
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.UserFix.SocketOperations: " + ex.Message);
         }
 
+        // ── F. Wave173 客户端源头根治：Bug-01（八臂达维弯刀 2D 预览 Tiny 缩格 + _ISTINY_ON）、Bug-08 B（UpdateInstanceFromTierData NRE）、
+        //      BUG-783J（SocketedContainer.Remove 越界）、BUG-D5MK（CardOperationUtility.CreateController 空参数 NRE）──
+        InstallWave173PreviewAndContainerFixes(patcher);
+
         Interlocked.Exchange(ref _userFeedbackPatchedCount, Math.Max(0, patcher.SucceededCount - before));
     }
 
@@ -3866,5 +3870,679 @@ internal static partial class CompatAuditPatch
         }
 
         return modified;
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    //  Wave173 源头根治：
+    //    1. Bug-01：八臂达维弯刀 2D 预览 Tiny 缩格与 _ISTINY_ON（不污染共享 TCardBase、0 重复挂点）；
+    //    2. Bug-08 B：CardPreviewBase.UpdateInstanceFromTierData NRE（含 SetupForStore 补建 _clientCard）；
+    //    3. BUG-783J：SocketedContainer.Remove 按引用全数组安全清除，彻底消灭 IndexOutOfRangeException；
+    //    4. BUG-D5MK：CardOperationUtility.CreateController 空参数护盾。
+    // ════════════════════════════════════════════════════════════════════════
+
+    private sealed class TinyPreviewRecord
+    {
+        public bool IsTiny;
+        public ECardSize EffectiveSize;
+
+        public TinyPreviewRecord(bool isTiny, ECardSize effectiveSize)
+        {
+            IsTiny = isTiny;
+            EffectiveSize = effectiveSize;
+        }
+    }
+
+    private struct TinyUiCardScope
+    {
+        public TCardBase CardBase;
+        public bool IsTiny;
+        public ECardSize EffectiveSize;
+        public bool Active;
+    }
+
+    private static readonly ConditionalWeakTable<Component, TinyPreviewRecord> _w173TinyPreviewRecords = new();
+    private static TinyUiCardScope _w173ActiveTinyUiScope;
+
+    private static FieldInfo _w173AlSmallUiRefField;
+    private static FieldInfo _w173AlMediumUiRefField;
+    private static MethodInfo _w173AlInstantiateByRefMethod;
+    private static FieldInfo _w173PreviewCardDataField;
+    private static FieldInfo _w173PreviewClientCardField;
+    private static FieldInfo _w173PreviewMaterialField;
+    private static MethodInfo _w173PreviewUpdateOffsetMethod;
+    private static FieldInfo _w173PreviewItemCardRectField;
+    private static FieldInfo _w173PreviewItemAspectFitterField;
+    private static FieldInfo _w173MonsterTooltipActiveCardsField;
+
+    private static int _w173TinyPreviewAppliedCount;
+    private static int _w173TierDataNreGuardedCount;
+    private static int _w173SocketRemoveSafeCount;
+    private static int _w173CreateControllerNullGuardedCount;
+
+    private static void InstallWave173PreviewAndContainerFixes(SafeHarmonyPatcher patcher)
+    {
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+        try
+        {
+            var alType = typeof(AssetLoader);
+            _w173AlSmallUiRefField = alType.GetField("SmallCardUIAssetRef", anyInst);
+            _w173AlMediumUiRefField = alType.GetField("MediumCardUIAssetRef", anyInst);
+            foreach (var m in alType.GetMethods(anyInst))
+            {
+                if (m.Name != "InstantiateAssetAsyncByReference") continue;
+                var ps = m.GetParameters();
+                if (ps.Length == 2 && ps[0].ParameterType == typeof(UnityEngine.AddressableAssets.AssetReference))
+                {
+                    _w173AlInstantiateByRefMethod = m;
+                    break;
+                }
+            }
+
+            var previewBaseType = typeof(TheBazaar.UI.CardPreviewBase);
+            _w173PreviewCardDataField = previewBaseType.GetField("_cardData", anyInst);
+            _w173PreviewClientCardField = previewBaseType.GetField("_clientCard", anyInst);
+            _w173PreviewMaterialField = previewBaseType.GetField("_cardMaterial", anyInst);
+            _w173PreviewUpdateOffsetMethod = previewBaseType.GetMethod("UpdateOffset", anyInst, null, Type.EmptyTypes, null);
+
+            var previewItemType = typeof(TheBazaar.UI.CardPreviewItem);
+            _w173PreviewItemCardRectField = previewItemType.GetField("_cardRect", anyInst);
+            _w173PreviewItemAspectFitterField = previewItemType.GetField("_aspectRatioFitter", anyInst);
+
+            var monsterTooltipType = typeof(TheBazaar.UI.Tooltips.MonsterBoardTooltip);
+            _w173MonsterTooltipActiveCardsField = monsterTooltipType.GetField("_activeCards", anyInst);
+
+            // 1a. Bug-01：AssetLoader.InstantiateUICardAsync(TCardInstance, Transform, CancellationToken)
+            var instUiByInstance = alType.GetMethod(
+                "InstantiateUICardAsync",
+                anyInst,
+                null,
+                new[] { typeof(TCardInstance), typeof(Transform), typeof(CancellationToken) },
+                null);
+            if (instUiByInstance != null)
+            {
+                patcher.TryPatchMethod(
+                    instUiByInstance,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173AssetLoaderInstantiateUICardInstancePrefix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173AssetLoaderInstantiateUICardInstancePostfix)),
+                    optional: true,
+                    label: "Wave173.Bug01.AssetLoader.InstantiateUICardAsync(TCardInstance)");
+            }
+
+            // 1b. Bug-01：AssetLoader.GenerateUICard(Transform, CancellationToken, TCardBase)
+            var genUiCard = alType.GetMethod(
+                "GenerateUICard",
+                anyInst,
+                null,
+                new[] { typeof(Transform), typeof(CancellationToken), typeof(TCardBase) },
+                null);
+            if (genUiCard != null)
+            {
+                patcher.TryPatchMethod(
+                    genUiCard,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173AssetLoaderGenerateUICardPrefix)),
+                    optional: true,
+                    label: "Wave173.Bug01.AssetLoader.GenerateUICard");
+            }
+
+            // 1c. Bug-01：CardPreviewBase.get_Size 返回缩格后真实尺寸
+            var previewGetSize = previewBaseType.GetProperty("Size", anyInst)?.GetGetMethod(nonPublic: true);
+            if (previewGetSize != null)
+            {
+                patcher.TryPatchMethod(
+                    previewGetSize,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173CardPreviewBaseGetSizePostfix)),
+                    optional: true,
+                    label: "Wave173.Bug01.CardPreviewBase.get_Size");
+            }
+
+            // 1d. Bug-01：CardPreviewItem.LoadArt 完成后启用 _ISTINY_ON（覆写原版 UpdateCardImageMaterial:102 硬编码 DisableKeyword）
+            var previewItemLoadArt = previewItemType.GetMethod(
+                "LoadArt",
+                anyInst | BindingFlags.DeclaredOnly,
+                null,
+                new[] { typeof(bool), typeof(CancellationToken) },
+                null);
+            if (previewItemLoadArt != null)
+            {
+                patcher.TryPatchMethod(
+                    previewItemLoadArt,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173CardPreviewItemLoadArtPostfix)),
+                    optional: true,
+                    label: "Wave173.Bug01.CardPreviewItem.LoadArt");
+            }
+
+            // 1e. Bug-01：MonsterBoardTooltip.Show(float) 完成后对 Tiny 预览卡锁定缩格宽高比与位置（避免被其他 Resize Prefix 还原为 Medium）
+            var monsterTooltipShow = monsterTooltipType.GetMethod("Show", anyInst, null, new[] { typeof(float) }, null);
+            if (monsterTooltipShow != null)
+            {
+                patcher.TryPatchMethod(
+                    monsterTooltipShow,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173MonsterBoardTooltipShowPostfix)),
+                    optional: true,
+                    label: "Wave173.Bug01.MonsterBoardTooltip.Show");
+            }
+
+            // 2. Bug-08 B：CardPreviewBase.UpdateInstanceFromTierData(ETier) 空引用护盾（根治 SetupForStore 漏建 _clientCard 与残缺 Tiers NRE）
+            var updateTierData = previewBaseType.GetMethod("UpdateInstanceFromTierData", anyInst, null, new[] { typeof(ETier) }, null);
+            if (updateTierData != null)
+            {
+                patcher.TryPatchMethod(
+                    updateTierData,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173CardPreviewUpdateInstanceFromTierDataPrefix)),
+                    optional: true,
+                    label: "Wave173.Bug08.CardPreviewBase.UpdateInstanceFromTierData");
+            }
+
+            // 3. BUG-783J：SocketedContainer.Remove(ISocketable) 按引用安全清槽（根治 Socket_9 越界与尺寸变化误清邻居槽位）
+            var scRemove = typeof(SocketedContainer).GetMethod("Remove", anyInst, null, new[] { typeof(ISocketable) }, null);
+            if (scRemove != null)
+            {
+                patcher.TryPatchMethod(
+                    scRemove,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173SocketedContainerRemoveSafePrefix)),
+                    optional: true,
+                    label: "Wave173.Bug783J.SocketedContainer.Remove");
+            }
+
+            // 4. BUG-D5MK：CardOperationUtility.CreateController 空参数护盾
+            var cardOpUtilType = typeof(TheBazaar.CardOperationUtility);
+            MethodInfo createCtrlMethod = null;
+            foreach (var m in cardOpUtilType.GetMethods(anyStatic))
+            {
+                if (m.Name == "CreateController" && m.GetParameters().Length == 4)
+                {
+                    createCtrlMethod = m;
+                    break;
+                }
+            }
+            if (createCtrlMethod != null)
+            {
+                patcher.TryPatchMethod(
+                    createCtrlMethod,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave173CardOperationCreateControllerNullGuardPrefix)),
+                    optional: true,
+                    label: "Wave173.BugD5MK.CardOperationUtility.CreateController");
+            }
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.InstallWave173PreviewAndContainerFixes: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Layer 1 统一缩格规则：仅当 Item 原模板尺寸为 Medium/Large 且实例带 <c>Attributes[Tiny] &gt; 0</c> 时降 1 阶（Large-&gt;Medium, Medium-&gt;Small）；
+    /// 原版 Small 严禁写入/触发 Tiny 缩格。
+    /// </summary>
+    private static bool TryResolveTinyPreviewFromInstance(TCardInstance cardInstance, out TCardBase cardBase, out ECardSize effectiveSize)
+    {
+        cardBase = null;
+        effectiveSize = ECardSize.Medium;
+        if (cardInstance == null) return false;
+
+        try
+        {
+            var staticData = TheBazaar.Data.GetStatic();
+            if (staticData == null) return false;
+            cardBase = staticData.GetCardById(cardInstance.TemplateId) as TCardBase;
+            if (cardBase == null || cardBase.Type != ECardType.Item || cardBase.Size == ECardSize.Small)
+            {
+                return false;
+            }
+            var attrs = cardInstance.Attributes;
+            if (attrs == null || !attrs.TryGetValue(ECardAttributeType.Tiny, out int tinyVal) || tinyVal <= 0)
+            {
+                return false;
+            }
+
+            effectiveSize = cardBase.Size == ECardSize.Large ? ECardSize.Medium : ECardSize.Small;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void Wave173AssetLoaderInstantiateUICardInstancePrefix(
+        TCardInstance __0,
+        out TinyUiCardScope __state)
+    {
+        __state = _w173ActiveTinyUiScope;
+        if (TryResolveTinyPreviewFromInstance(__0, out var cardBase, out var effectiveSize))
+        {
+            _w173ActiveTinyUiScope = new TinyUiCardScope
+            {
+                CardBase = cardBase,
+                IsTiny = true,
+                EffectiveSize = effectiveSize,
+                Active = true,
+            };
+        }
+        else
+        {
+            _w173ActiveTinyUiScope = default;
+        }
+    }
+
+    private static void Wave173AssetLoaderInstantiateUICardInstancePostfix(
+        TCardInstance __0,
+        TinyUiCardScope __state,
+        ref Task<GameObject> __result)
+    {
+        bool isTiny = TryResolveTinyPreviewFromInstance(__0, out _, out var effectiveSize);
+        _w173ActiveTinyUiScope = __state;
+        if (__result != null)
+        {
+            __result = ContinueApplyTinyPreviewAfterInstantiateAsync(__result, isTiny, effectiveSize);
+        }
+    }
+
+    private static bool Wave173AssetLoaderGenerateUICardPrefix(
+        AssetLoader __instance,
+        Transform __0,
+        CancellationToken __1,
+        TCardBase __2,
+        ref Task<TheBazaar.UI.CardPreviewBase> __result)
+    {
+        if (!_w173ActiveTinyUiScope.Active || !_w173ActiveTinyUiScope.IsTiny || __instance == null || __2 == null)
+        {
+            return true;
+        }
+        if (!ReferenceEquals(_w173ActiveTinyUiScope.CardBase, __2))
+        {
+            return true;
+        }
+
+        ECardSize targetSize = _w173ActiveTinyUiScope.EffectiveSize;
+        _w173ActiveTinyUiScope = default;
+
+        try
+        {
+            var assetRef = targetSize switch
+            {
+                ECardSize.Small => _w173AlSmallUiRefField?.GetValue(__instance) as UnityEngine.AddressableAssets.AssetReference,
+                ECardSize.Medium => _w173AlMediumUiRefField?.GetValue(__instance) as UnityEngine.AddressableAssets.AssetReference,
+                _ => null,
+            };
+            if (assetRef == null || _w173AlInstantiateByRefMethod == null)
+            {
+                return true;
+            }
+
+            __result = GenerateTinyUICardAsync(__instance, __0, __1, assetRef, targetSize);
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static async Task<TheBazaar.UI.CardPreviewBase> GenerateTinyUICardAsync(
+        AssetLoader assetLoader,
+        Transform parentTransform,
+        CancellationToken token,
+        UnityEngine.AddressableAssets.AssetReference assetRef,
+        ECardSize targetSize)
+    {
+        if (_w173AlInstantiateByRefMethod?.Invoke(assetLoader, new object[] { assetRef, null }) is not Task<GameObject> instTask)
+        {
+            return null;
+        }
+        GameObject go = await instTask;
+        token.ThrowIfCancellationRequested();
+        if (go == null) return null;
+
+        if (!go.TryGetComponent<TheBazaar.UI.CardPreviewBase>(out var component) || component == null)
+        {
+            UnityEngine.Object.Destroy(go);
+            return null;
+        }
+
+        if (parentTransform != null)
+        {
+            go.transform.SetParent(parentTransform, worldPositionStays: false);
+        }
+
+        _w173TinyPreviewRecords.AddOrUpdate(component, new TinyPreviewRecord(true, targetSize));
+        ApplyTinyPreviewGeometryAndOffset(component, targetSize);
+        component.Resize();
+        ApplyTinyPreviewGeometryAndOffset(component, targetSize);
+        return component;
+    }
+
+    private static async Task<GameObject> ContinueApplyTinyPreviewAfterInstantiateAsync(
+        Task<GameObject> innerTask,
+        bool isTiny,
+        ECardSize effectiveSize)
+    {
+        GameObject go = await innerTask;
+        if (go == null) return null;
+
+        try
+        {
+            if (go.TryGetComponent<TheBazaar.UI.CardPreviewBase>(out var preview) && preview != null)
+            {
+                if (isTiny)
+                {
+                    _w173TinyPreviewRecords.AddOrUpdate(preview, new TinyPreviewRecord(true, effectiveSize));
+                    ApplyTinyStateToPreview(preview, isTiny: true, effectiveSize);
+                    Interlocked.Increment(ref _w173TinyPreviewAppliedCount);
+                }
+                else
+                {
+                    _w173TinyPreviewRecords.Remove(preview);
+                    ApplyTinyMaterialKeywordSafe(preview, enableTiny: false);
+                }
+            }
+        }
+        catch { }
+
+        return go;
+    }
+
+    private static void ApplyTinyStateToPreview(TheBazaar.UI.CardPreviewBase preview, bool isTiny, ECardSize effectiveSize)
+    {
+        if (preview == null) return;
+        try
+        {
+            if (isTiny)
+            {
+                if (_w173PreviewClientCardField?.GetValue(preview) is BazaarGameClient.Domain.Models.Cards.Card clientCard && clientCard != null)
+                {
+                    clientCard.Size = effectiveSize;
+                    if (clientCard.Attributes == null)
+                    {
+                        clientCard.Attributes = new Dictionary<ECardAttributeType, int>();
+                    }
+                    if (!clientCard.Attributes.TryGetValue(ECardAttributeType.Tiny, out int curTiny) || curTiny <= 0)
+                    {
+                        clientCard.Attributes[ECardAttributeType.Tiny] = 1;
+                    }
+                }
+                ApplyTinyMaterialKeywordSafe(preview, enableTiny: true);
+                ApplyTinyPreviewGeometryAndOffset(preview, effectiveSize);
+            }
+            else
+            {
+                ApplyTinyMaterialKeywordSafe(preview, enableTiny: false);
+            }
+        }
+        catch { }
+    }
+
+    private static void ApplyTinyMaterialKeywordSafe(Component preview, bool enableTiny)
+    {
+        if (preview == null || _w173PreviewMaterialField == null) return;
+        try
+        {
+            if (_w173PreviewMaterialField.GetValue(preview) is Material mat && mat != null)
+            {
+                if (enableTiny) mat.EnableKeyword("_ISTINY_ON");
+                else mat.DisableKeyword("_ISTINY_ON");
+            }
+        }
+        catch { }
+    }
+
+    private static void ApplyTinyPreviewGeometryAndOffset(Component preview, ECardSize effectiveSize)
+    {
+        if (preview == null) return;
+        try
+        {
+            if (preview is TheBazaar.UI.CardPreviewItem)
+            {
+                var fitter = _w173PreviewItemAspectFitterField?.GetValue(preview) as UnityEngine.UI.AspectRatioFitter;
+                if (fitter == null)
+                {
+                    preview.TryGetComponent(out fitter);
+                }
+                float targetRatio = effectiveSize switch
+                {
+                    ECardSize.Small => 0.5f,
+                    ECardSize.Large => 1.5f,
+                    _ => 1.0f,
+                };
+                if (fitter != null && Mathf.Abs(fitter.aspectRatio - targetRatio) > 0.005f)
+                {
+                    fitter.aspectRatio = targetRatio;
+                }
+
+                var cardRect = _w173PreviewItemCardRectField?.GetValue(preview) as RectTransform;
+                if (cardRect == null)
+                {
+                    preview.TryGetComponent(out cardRect);
+                }
+                if (cardRect != null && fitter != null && preview.transform.parent is RectTransform parentRect)
+                {
+                    Vector2 anchoredPos = cardRect.anchoredPosition;
+                    if (fitter.aspectMode == UnityEngine.UI.AspectRatioFitter.AspectMode.HeightControlsWidth)
+                    {
+                        float w = fitter.aspectRatio * parentRect.rect.height;
+                        anchoredPos.x = w * 0.5f;
+                        anchoredPos.y = 0f;
+                        cardRect.anchoredPosition = anchoredPos;
+                    }
+                    else if (fitter.aspectMode == UnityEngine.UI.AspectRatioFitter.AspectMode.WidthControlsHeight && fitter.aspectRatio > 0.001f)
+                    {
+                        float h = parentRect.rect.width / fitter.aspectRatio;
+                        anchoredPos.x = 0f;
+                        anchoredPos.y = h * 0.5f;
+                        cardRect.anchoredPosition = anchoredPos;
+                    }
+                }
+            }
+
+            _w173PreviewUpdateOffsetMethod?.Invoke(preview, null);
+        }
+        catch { }
+    }
+
+    private static void Wave173CardPreviewBaseGetSizePostfix(TheBazaar.UI.CardPreviewBase __instance, ref int __result)
+    {
+        if (__instance == null) return;
+        if (_w173TinyPreviewRecords.TryGetValue(__instance, out var rec) && rec != null && rec.IsTiny)
+        {
+            __result = (int)rec.EffectiveSize;
+        }
+    }
+
+    private static void Wave173CardPreviewItemLoadArtPostfix(TheBazaar.UI.CardPreviewItem __instance, ref Task __result)
+    {
+        if (__instance == null || __result == null) return;
+        __result = ContinueApplyTinyMaterialAfterLoadArtAsync(__result, __instance);
+    }
+
+    private static async Task ContinueApplyTinyMaterialAfterLoadArtAsync(Task innerTask, TheBazaar.UI.CardPreviewItem previewItem)
+    {
+        await innerTask;
+        if (previewItem == null) return;
+        try
+        {
+            bool isTiny = false;
+            ECardSize effectiveSize = ECardSize.Small;
+            if (_w173TinyPreviewRecords.TryGetValue(previewItem, out var rec) && rec != null && rec.IsTiny)
+            {
+                isTiny = true;
+                effectiveSize = rec.EffectiveSize;
+            }
+            else if (_w173PreviewCardDataField?.GetValue(previewItem) is TCardBase tpl
+                && tpl != null
+                && tpl.Type == ECardType.Item
+                && tpl.Size != ECardSize.Small
+                && _w173PreviewClientCardField?.GetValue(previewItem) is BazaarGameClient.Domain.Models.Cards.Card cc
+                && cc?.Attributes != null
+                && cc.Attributes.TryGetValue(ECardAttributeType.Tiny, out int tv)
+                && tv > 0)
+            {
+                isTiny = true;
+                effectiveSize = tpl.Size == ECardSize.Large ? ECardSize.Medium : ECardSize.Small;
+                _w173TinyPreviewRecords.AddOrUpdate(previewItem, new TinyPreviewRecord(true, effectiveSize));
+            }
+
+            ApplyTinyStateToPreview(previewItem, isTiny, effectiveSize);
+        }
+        catch { }
+    }
+
+    private static void Wave173MonsterBoardTooltipShowPostfix(TheBazaar.UI.Tooltips.MonsterBoardTooltip __instance)
+    {
+        if (__instance == null || _w173MonsterTooltipActiveCardsField == null) return;
+        try
+        {
+            if (_w173MonsterTooltipActiveCardsField.GetValue(__instance) is not IList activeCards || activeCards.Count == 0)
+            {
+                return;
+            }
+            for (int i = 0; i < activeCards.Count; i++)
+            {
+                if (activeCards[i] is TheBazaar.UI.CardPreviewItem card && card != null
+                    && _w173TinyPreviewRecords.TryGetValue(card, out var rec)
+                    && rec != null && rec.IsTiny)
+                {
+                    ApplyTinyStateToPreview(card, isTiny: true, rec.EffectiveSize);
+                }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Bug-08 B 源头根治：原版 <c>CardPreviewItem.SetupForStore</c> 未初始化 <c>_clientCard</c> 即调用 <c>UpdateInstanceFromTierData</c>，
+    /// 且原版方法未对 <c>hasTierData.Tiers</c> / <c>tier2.Value</c> / <c>Attributes</c> 做空检查，高频抛出 NRE。
+    /// </summary>
+    private static bool Wave173CardPreviewUpdateInstanceFromTierDataPrefix(TheBazaar.UI.CardPreviewBase __instance, ETier __0)
+    {
+        if (__instance == null) return false;
+        try
+        {
+            if (_w173PreviewCardDataField?.GetValue(__instance) is not TCardBase cardData || cardData == null)
+            {
+                Interlocked.Increment(ref _w173TierDataNreGuardedCount);
+                return false;
+            }
+
+            if (cardData is not BazaarGameShared.Domain.Cards.Interfaces.IHasTierData hasTierData)
+            {
+                return false;
+            }
+
+            var clientCard = _w173PreviewClientCardField?.GetValue(__instance) as BazaarGameClient.Domain.Models.Cards.Card;
+            if (clientCard == null)
+            {
+                clientCard = TheBazaar.DTOUtils.CreateCard(cardData.Id.ToString(), cardData.Type);
+                if (clientCard == null)
+                {
+                    Interlocked.Increment(ref _w173TierDataNreGuardedCount);
+                    return false;
+                }
+                _w173PreviewClientCardField?.SetValue(__instance, clientCard);
+                Interlocked.Increment(ref _w173TierDataNreGuardedCount);
+            }
+
+            if (clientCard.Attributes == null)
+            {
+                clientCard.Attributes = new Dictionary<ECardAttributeType, int>();
+            }
+
+            var tiers = hasTierData.Tiers;
+            if (tiers == null)
+            {
+                Interlocked.Increment(ref _w173TierDataNreGuardedCount);
+                return false;
+            }
+
+            bool hasNullSubEntry = false;
+            foreach (var kv in tiers)
+            {
+                if (kv.Key > __0) break;
+                if (kv.Value == null || kv.Value.Attributes == null)
+                {
+                    hasNullSubEntry = true;
+                    break;
+                }
+            }
+
+            if (!hasNullSubEntry)
+            {
+                return true;
+            }
+
+            Interlocked.Increment(ref _w173TierDataNreGuardedCount);
+            foreach (var kv in tiers)
+            {
+                if (kv.Key > __0) break;
+                var attrs = kv.Value?.Attributes;
+                if (attrs == null) continue;
+                foreach (var attr in attrs)
+                {
+                    clientCard.Attributes[attr.Key] = attr.Value;
+                }
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// BUG-783J 源头根治：原版 <c>SocketedContainer.Remove(ISocketable)</c> 依赖当前 <c>socketable.Size</c> 直接写
+    /// <c>Sockets[socketFor + 1/+2] = null</c>，全迷你模式卡片位于 <c>Socket_9</c> 或发生尺寸变化时必炸
+    /// <c>IndexOutOfRangeException</c> 并误清邻居槽位。按引用全数组清零既零越界又绝不误伤邻卡。
+    /// </summary>
+    private static bool Wave173SocketedContainerRemoveSafePrefix(
+        SocketedContainer __instance,
+        ISocketable __0,
+        ref bool __result)
+    {
+        if (__instance == null || __0 == null || __instance.Sockets == null)
+        {
+            __result = false;
+            return false;
+        }
+
+        var sockets = __instance.Sockets;
+        bool removed = false;
+        for (int i = 0; i < sockets.Length; i++)
+        {
+            if (ReferenceEquals(sockets[i], __0))
+            {
+                sockets[i] = null;
+                removed = true;
+            }
+        }
+        if (removed)
+        {
+            Interlocked.Increment(ref _w173SocketRemoveSafeCount);
+        }
+        __result = removed;
+        return false;
+    }
+
+    /// <summary>
+    /// BUG-D5MK 客户端侧护盾：拦截空卡/空槽位进入 <c>CardOperationUtility.CreateController</c>，防止单卡 NRE 炸断整批 <c>SpawnCards</c>。
+    /// </summary>
+    private static bool Wave173CardOperationCreateControllerNullGuardPrefix(
+        BazaarGameClient.Domain.Models.Cards.Card __0,
+        TheBazaar.CardSocketController __2,
+        ref Task<global::CardController> __result)
+    {
+        if (__0 == null || __2 == null || __2.gameObject == null || TheBazaar.AppFramework.Services.Get<AssetLoader>() == null)
+        {
+            int cnt = Interlocked.Increment(ref _w173CreateControllerNullGuardedCount);
+            if (cnt <= 5 || cnt % 20 == 0)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    $"[CompatAuditPatch][Wave173] CardOperationUtility.CreateController 拦截空参数防 SpawnCards 中断 (cardNull={__0 == null}, socketNull={__2 == null}, count={cnt})");
+            }
+            __result = Task.FromResult<global::CardController>(null);
+            return false;
+        }
+        return true;
     }
 }

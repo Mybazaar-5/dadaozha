@@ -358,12 +358,101 @@ public sealed class GoldButton : Control
         set { _cornerRadius = Math.Max(2, value); Invalidate(); }
     }
 
+    private bool _autoSize;
+    private int _logicalMinWidth = 76;
+    private int _logicalMinHeight = 34;
+
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override bool AutoSize
+    {
+        get => _autoSize;
+        set
+        {
+            if (_autoSize == value) return;
+            _autoSize = value;
+            base.AutoSize = value;
+            if (value)
+            {
+                ApplyAutoSizeIfEnabled();
+            }
+        }
+    }
+
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int LogicalMinWidth
+    {
+        get => _logicalMinWidth;
+        set { _logicalMinWidth = Math.Max(32, value); ApplyAutoSizeIfEnabled(); }
+    }
+
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int LogicalMinHeight
+    {
+        get => _logicalMinHeight;
+        set { _logicalMinHeight = Math.Max(24, value); ApplyAutoSizeIfEnabled(); }
+    }
+
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public HubIconKind? Icon
     {
         get => _icon;
-        set { _icon = value; Invalidate(); }
+        set { _icon = value; ApplyAutoSizeIfEnabled(); Invalidate(); }
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        Size textSize = TextRenderer.MeasureText(
+            string.IsNullOrEmpty(Text) ? " " : Text,
+            Font,
+            new Size(2400, 200),
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+
+        int padX = HubTheme.Scale(this, 14);
+        int padY = HubTheme.Scale(this, 8);
+        int iconReserve = _icon.HasValue ? HubTheme.Scale(this, 15 + 6) : 0;
+        int minW = Math.Max(MinimumSize.Width, HubTheme.Scale(this, _logicalMinWidth));
+        int minH = Math.Max(MinimumSize.Height, HubTheme.Scale(this, _logicalMinHeight));
+
+        int prefW = Math.Max(minW, textSize.Width + iconReserve + padX * 2);
+        int prefH = Math.Max(minH, textSize.Height + padY * 2);
+        return new Size(prefW, prefH);
+    }
+
+    private void ApplyAutoSizeIfEnabled()
+    {
+        if (!_autoSize || IsDisposed || Disposing) return;
+        Size pref = GetPreferredSize(Size.Empty);
+        if (Size != pref)
+        {
+            Size = pref;
+        }
+    }
+
+    protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+    {
+        base.ScaleControl(factor, specified);
+        if (_autoSize)
+        {
+            ApplyAutoSizeIfEnabled();
+        }
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        ApplyAutoSizeIfEnabled();
+        Invalidate();
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        ApplyAutoSizeIfEnabled();
+        Invalidate();
     }
 
     protected override void OnMouseEnter(EventArgs e)
@@ -419,6 +508,7 @@ public sealed class GoldButton : Control
     protected override void OnTextChanged(EventArgs e)
     {
         base.OnTextChanged(e);
+        ApplyAutoSizeIfEnabled();
         Invalidate();
     }
 
@@ -575,7 +665,7 @@ public sealed class GoldButton : Control
 
         if (_icon.HasValue)
         {
-            int iconSize = HubTheme.Scale(this, Height >= 46 ? 17 : 14);
+            int iconSize = HubTheme.Scale(this, Height >= HubTheme.Scale(this, 46) ? 17 : 14);
             int gap = HubTheme.Scale(this, 6);
             int naturalTotalW = iconSize + gap + textSize.Width;
             int startX = naturalTotalW <= textAreaWidth
@@ -871,20 +961,51 @@ public sealed class StatusPill : Control
         RecalcWidth();
     }
 
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        Size sz = TextRenderer.MeasureText(
+            string.IsNullOrEmpty(Text) ? " " : Text,
+            Font,
+            new Size(1600, 200),
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        int leading = _icon.HasValue ? HubTheme.Scale(this, 19) : (_showDot ? HubTheme.Scale(this, 14) : 0);
+        int pad = HubTheme.Scale(this, 24);
+        int targetW = Math.Max(HubTheme.Scale(this, 58), sz.Width + leading + pad);
+        int targetH = Math.Max(Height > 0 ? Height : HubTheme.Scale(this, 24), sz.Height + HubTheme.Scale(this, 8));
+        return new Size(targetW, targetH);
+    }
+
+    protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+    {
+        base.ScaleControl(factor, specified);
+        if (_autoWidth)
+        {
+            RecalcWidth();
+        }
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        RecalcWidth();
+        Invalidate();
+    }
+
     private void RecalcWidth()
     {
         if (!_autoWidth || IsDisposed || Disposing) return;
         Size sz = TextRenderer.MeasureText(
             string.IsNullOrEmpty(Text) ? " " : Text,
             Font,
-            new Size(960, 40),
+            new Size(1600, 200),
             TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
         int leading = _icon.HasValue ? HubTheme.Scale(this, 19) : (_showDot ? HubTheme.Scale(this, 14) : 0);
         int pad = HubTheme.Scale(this, 24);
         int targetW = Math.Max(HubTheme.Scale(this, 58), sz.Width + leading + pad);
-        if (Width != targetW)
+        int minH = sz.Height + HubTheme.Scale(this, 6);
+        if (Width != targetW || Height < minH)
         {
-            Width = targetW;
+            Size = new Size(targetW, Math.Max(Height, minH));
         }
     }
 
@@ -1059,6 +1180,20 @@ public sealed class GoldTextBox : Control
         if (_inner is null || _inner.IsDisposed) return;
         _inner.Font = Font;
         LayoutInner();
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        LayoutInner();
+        Invalidate();
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        int innerH = (_inner is not null && !_inner.IsDisposed) ? _inner.PreferredHeight : HubTheme.Scale(this, 18);
+        int minH = Math.Max(HubTheme.Scale(this, 34), innerH + HubTheme.Scale(this, 14));
+        return new Size(Math.Max(HubTheme.Scale(this, 120), Width), minH);
     }
 
     protected override void OnClick(EventArgs e)
@@ -1574,6 +1709,23 @@ public sealed class GoldComboBox : Control
         base.Dispose(disposing);
     }
 
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        Invalidate();
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        Size sz = TextRenderer.MeasureText(
+            SelectedItem?.ToString() ?? " ",
+            Font,
+            new Size(1200, 200),
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        int minH = Math.Max(HubTheme.Scale(this, 30), sz.Height + HubTheme.Scale(this, 10));
+        return new Size(Math.Max(Width, HubTheme.Scale(this, 120)), minH);
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         if (Width <= 2 || Height <= 2) return;
@@ -1649,6 +1801,26 @@ public sealed class GoldToggleSwitch : Control
         BackColor = Color.Transparent;
         Cursor = Cursors.Hand;
         Size = new Size(44, 24);
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+        => new(HubTheme.Scale(this, 44), HubTheme.Scale(this, 24));
+
+    protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+    {
+        base.ScaleControl(factor, specified);
+        Size pref = GetPreferredSize(Size.Empty);
+        if (Size != pref)
+        {
+            Size = pref;
+        }
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        Size = GetPreferredSize(Size.Empty);
+        Invalidate();
     }
 
     [Browsable(false)]
@@ -1762,6 +1934,79 @@ public sealed class GoldToggleChip : Control
         Font = HubTheme.FontSmall;
         Cursor = Cursors.Hand;
         Size = new Size(168, 32);
+    }
+
+    private bool _autoSize;
+
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override bool AutoSize
+    {
+        get => _autoSize;
+        set
+        {
+            if (_autoSize == value) return;
+            _autoSize = value;
+            base.AutoSize = value;
+            if (value)
+            {
+                ApplyAutoSizeIfEnabled();
+            }
+        }
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        Size sz = TextRenderer.MeasureText(
+            string.IsNullOrEmpty(Text) ? " " : Text,
+            Font,
+            new Size(2000, 200),
+            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        int leading = HubTheme.Scale(this, 9 + 14 + 7);
+        int trailing = HubTheme.Scale(this, 12);
+        int prefW = Math.Max(HubTheme.Scale(this, 96), leading + sz.Width + trailing);
+        int prefH = Math.Max(HubTheme.Scale(this, 32), sz.Height + HubTheme.Scale(this, 12));
+        return new Size(prefW, prefH);
+    }
+
+    private void ApplyAutoSizeIfEnabled()
+    {
+        if (!_autoSize || IsDisposed || Disposing) return;
+        Size pref = GetPreferredSize(Size.Empty);
+        if (Size != pref)
+        {
+            Size = pref;
+        }
+    }
+
+    protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+    {
+        base.ScaleControl(factor, specified);
+        if (_autoSize)
+        {
+            ApplyAutoSizeIfEnabled();
+        }
+    }
+
+    protected override void OnTextChanged(EventArgs e)
+    {
+        base.OnTextChanged(e);
+        ApplyAutoSizeIfEnabled();
+        Invalidate();
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        ApplyAutoSizeIfEnabled();
+        Invalidate();
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        ApplyAutoSizeIfEnabled();
+        Invalidate();
     }
 
     [Browsable(false)]
@@ -2479,13 +2724,17 @@ public sealed class SectionHeaderBar : Panel
 {
     public SectionHeaderBar(string title, string subtitle, params Control[] rightActions)
     {
-        Dock = DockStyle.Fill;
+        Dock = DockStyle.Top;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
         BackColor = Color.Transparent;
         Margin = new Padding(0, 0, 0, 10);
 
         var grid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = rightActions.Length > 0 ? 2 : 1,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -2499,7 +2748,9 @@ public sealed class SectionHeaderBar : Panel
 
         var titleStack = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 2,
             BackColor = Color.Transparent,
@@ -2533,12 +2784,13 @@ public sealed class SectionHeaderBar : Panel
         {
             var actionsFlow = new FlowLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
                 AutoSize = true,
-                WrapContents = false,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = true,
                 FlowDirection = FlowDirection.LeftToRight,
                 BackColor = Color.Transparent,
-                Margin = new Padding(12, 6, 0, 0)
+                Margin = new Padding(12, 4, 0, 0)
             };
             foreach (Control action in rightActions)
             {
@@ -2605,7 +2857,7 @@ public sealed class SettingRowControl : Panel
 
         if (!string.IsNullOrWhiteSpace(description))
         {
-            leftStack.Controls.Add(new Label
+            var lblDesc = new Label
             {
                 Text = description,
                 Font = HubTheme.FontSmall,
@@ -2613,7 +2865,9 @@ public sealed class SettingRowControl : Panel
                 AutoSize = true,
                 Dock = DockStyle.Top,
                 Margin = new Padding(0)
-            }, 0, 1);
+            };
+            HubDpiLayout.BindResponsiveWrap(lblDesc, leftStack);
+            leftStack.Controls.Add(lblDesc, 0, 1);
         }
 
         trailingControl.Anchor = AnchorStyles.Right;

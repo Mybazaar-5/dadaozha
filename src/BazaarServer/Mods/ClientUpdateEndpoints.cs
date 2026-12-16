@@ -27,7 +27,7 @@ public sealed record ClientUpdateFilePolicy(
 /// </summary>
 public static class ClientUpdateEndpoints
 {
-    private const string DefaultFallbackVersion = "17.2";
+    private const string DefaultFallbackVersion = "17.3";
 
     private static readonly StringComparer PathComparer =
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -101,6 +101,18 @@ public static class ClientUpdateEndpoints
                 Category: "patcher",
                 UpdatePolicy: "always",
                 AtomicGroup: "bepinex-loader",
+                Required: false);
+            return true;
+        }
+
+        if (string.Equals(rel, "historical_cards.pack", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(rel, "BepInEx/data/historical_cards.pack", StringComparison.OrdinalIgnoreCase))
+        {
+            policy = new ClientUpdateFilePolicy(
+                TargetPath: "BepInEx/data/historical_cards.pack",
+                Category: "data",
+                UpdatePolicy: "always",
+                AtomicGroup: "client-data",
                 Required: false);
             return true;
         }

@@ -80,9 +80,14 @@ public static class WireProtocolReconciler
 
     /// <summary>
     /// W8b 出口兜底屏障：若本次指令后玩家持有物品的多附魔指纹发生任意变更且 <c>run.VisualBindingsRevision</c> 尚未递增，
-    /// 自动兜底 <c>run.VisualBindingsRevision++</c>，确保双端侧带同步永不漏推。
+    /// 生产环境自动兜底 <c>run.VisualBindingsRevision++</c>、递增 <c>run.WireW8bFallbackCount</c> 并大声输出 <c>[WARN]</c> 告警，
+    /// 绝不静默掩盖源头漏增；测试契约应断言正常走 <see cref="EnchantmentConvergenceHub"/> 后 <c>WireW8bFallbackCount == 0</c>。
     /// </summary>
-    public static bool EnsureMultiEnchantRevisionBumped(RunState? run, string? beforeFingerprint, long revisionBefore)
+    public static bool EnsureMultiEnchantRevisionBumped(
+        RunState? run,
+        string? beforeFingerprint,
+        long revisionBefore,
+        string? commandName = null)
     {
         if (run == null)
             return false;
@@ -101,6 +106,10 @@ public static class WireProtocolReconciler
             return false;
 
         run.VisualBindingsRevision++;
+        run.WireW8bFallbackCount++;
+        Console.WriteLine(
+            $"[WireProtocolReconciler][WARN] WIRE_W8B_MULTI_ENCHANT_REV_BUMP run={run.RunId} cmd={commandName ?? "?"} " +
+            $"rev={revisionBefore}->{run.VisualBindingsRevision} count={run.WireW8bFallbackCount} before=[{before}] after=[{after}]");
         return true;
     }
 
@@ -161,7 +170,7 @@ public static class WireProtocolReconciler
     {
         if (outcome.Error != null) return;
         List<string>? wireFixups = null;
-        var tailEvs = outcome.SecondaryGameSimEvents ?? outcome.Events;
+        var tailEvs = outcome.CombatDespawnSim?.Events ?? outcome.SecondaryGameSimEvents ?? outcome.Events;
         bool isTerminalOrCombat = runEnded
             || run.State is ERunState.Combat or ERunState.PVPCombat
                 or ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown;
@@ -297,8 +306,8 @@ public static class WireProtocolReconciler
                 }
             }
 
-            // ── W8b：多附魔指纹修订号出口兜底屏障 ──
-            if (EnsureMultiEnchantRevisionBumped(run, before.MultiEnchantFingerprint, before.VisualBindingsRevisionBefore))
+            // ── W8b：多附魔指纹修订号出口兜底屏障（生产保底+大声告警，源头走 EnchantmentConvergenceHub 时应恒为 0） ──
+            if (EnsureMultiEnchantRevisionBumped(run, before.MultiEnchantFingerprint, before.VisualBindingsRevisionBefore, commandName))
             {
                 (wireFixups ??= new List<string>()).Add("WIRE_W8B_MULTI_ENCHANT_REV_BUMP");
             }
@@ -308,7 +317,9 @@ public static class WireProtocolReconciler
         var recorder = BazaarServer.Diagnostics.FlightRecorderService.Current;
         if (recorder != null)
         {
-            int totalEvents = outcome.Events.Count + (outcome.SecondaryGameSimEvents?.Count ?? 0);
+            int totalEvents = outcome.Events.Count
+                + (outcome.SecondaryGameSimEvents?.Count ?? 0)
+                + (outcome.CombatDespawnSim?.Events?.Count ?? 0);
             recorder.RecordCommandTape(run, commandName, wireFixups, totalEvents, outcome.AppendStateSyncAtTail);
             if (runEnded)
             {
@@ -354,7 +365,7 @@ public static class WireProtocolReconciler
         }
         if (orphanIds == null) return;
 
-        var tailEvs = outcome.SecondaryGameSimEvents ?? outcome.Events;
+        var tailEvs = outcome.CombatDespawnSim?.Events ?? outcome.SecondaryGameSimEvents ?? outcome.Events;
         foreach (string orphanId in orphanIds)
         {
             run.Cards.Remove(orphanId);
@@ -378,7 +389,7 @@ public static class WireProtocolReconciler
         RunEngine.Outcome outcome,
         List<string>? wireFixups)
     {
-        var tailEvs = outcome.SecondaryGameSimEvents ?? outcome.Events;
+        var tailEvs = outcome.CombatDespawnSim?.Events ?? outcome.SecondaryGameSimEvents ?? outcome.Events;
 
         // 1. W5b：SelectionSet 纯净校验（严禁已归属玩家或悬空/顶栏卡混入 SelectionSet）
         if (run.SelectionSet.Count > 0)
@@ -554,6 +565,7 @@ public static class WireProtocolReconciler
                 if (ListHasEvent<TEvent>(extra?.Events)) return true;
             }
         }
+        if (ListHasEvent<TEvent>(outcome.CombatDespawnSim?.Events)) return true;
         return false;
     }
 
@@ -582,6 +594,8 @@ public static class WireProtocolReconciler
                 if (ListCoversCardRemoval(extra?.Events, instanceId)) return true;
             }
         }
+        if (ListCoversCardRemoval(outcome.CombatDespawnSim?.Events, instanceId)) return true;
+        if (ListCoversCardRemoval(outcome.CombatSpawnSim?.Events, instanceId)) return true;
         return false;
     }
 

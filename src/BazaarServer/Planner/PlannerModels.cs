@@ -513,24 +513,25 @@ public static class PlannerCatalogConstants
     }
 
     /// <summary>
-    /// 按当前选中的 Mod 列表构建 <see cref="ModEnvironmentSpec"/>（记录数据版本、有效玩法 Mod 集哈希及完整已加载包清单）。
+    /// 按当前选中的内容选择（Mod 列表 + 历史版本覆写）构建 <see cref="ModEnvironmentSpec"/>（记录数据版本、有效联合哈希及完整已加载包清单）。
     /// </summary>
     public static ModEnvironmentSpec BuildModEnvironmentSpec(
-        IReadOnlyList<string>? selectedModIds,
+        BazaarCore.Mods.RunContentSelection? selection,
         ServerModHost? modHost,
         GameDataRepository? repo,
         string? customModeId = null)
     {
+        var effSelection = selection ?? BazaarCore.Mods.RunContentSelection.Empty;
         var spec = new ModEnvironmentSpec
         {
             GameDataVersion = ResolveGameDataVersion(repo ?? modHost?.ActiveRepository),
-            EffectiveModSetHash = ServerModHost.ComputeEffectiveModSetHash(selectedModIds, modHost),
+            EffectiveModSetHash = ServerModHost.ComputeEffectiveModSetHashForSelection(effSelection, modHost),
             CustomModeId = string.IsNullOrWhiteSpace(customModeId) ? null : customModeId.Trim(),
         };
 
         if (modHost != null)
         {
-            var effectiveRegistry = modHost.ResolveEffectiveRegistryForMods(selectedModIds);
+            var effectiveRegistry = modHost.ResolveEffectiveRegistryForMods(effSelection);
             foreach (var pkg in effectiveRegistry.LoadedPackages)
             {
                 if (pkg?.Manifest == null) continue;
@@ -550,6 +551,18 @@ public static class PlannerCatalogConstants
 
         return spec;
     }
+
+    /// <summary>向后兼容重载（纯 Mod ID 列表）。</summary>
+    public static ModEnvironmentSpec BuildModEnvironmentSpec(
+        IReadOnlyList<string>? selectedModIds,
+        ServerModHost? modHost,
+        GameDataRepository? repo,
+        string? customModeId = null)
+        => BuildModEnvironmentSpec(
+            BazaarCore.Mods.RunContentSelection.FromModIds(selectedModIds),
+            modHost,
+            repo,
+            customModeId);
 
     private static Dictionary<string, (string CanonicalId, string NameZh)> BuildHeroLookup()
     {

@@ -249,7 +249,8 @@ public static partial class ModValidator
     private static partial Regex TooltipLinkTagRegex();
 
     public static bool IsValidModId(string? modId)
-        => SafePathGuard.IsValidModId(modId);
+        => string.Equals(modId?.Trim(), HistoricalCardCatalog.SyntheticModId, StringComparison.Ordinal)
+           || SafePathGuard.IsValidModId(modId);
 
     /// <summary>
     /// 校验并按依赖拓扑顺序排序全部候选 ModPackage（执行全部静态 8 闸门拦截，供 ModRegistry 装载与热重载调用）。
@@ -857,6 +858,11 @@ public static partial class ModValidator
             {
                 issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_STARTING_TIER",
                     $"原位补丁 '{pid}' 的 startingTier '{patch.StartingTier}' 非法。", pid, GateId: 1));
+            }
+            if (!string.IsNullOrWhiteSpace(patch.Size) && !ValidSizes.Contains(patch.Size))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_SIZE",
+                    $"原位补丁 '{pid}' 的 size '{patch.Size}' 非法（仅允许 Small / Medium / Large）。", pid, GateId: 1));
             }
             if (patch.TierAttributeOverrides != null)
             {
@@ -2824,6 +2830,17 @@ public static partial class ModValidator
                     };
                 }
             }
+            if (p.RemoveAttributes is { Count: > 0 })
+            {
+                foreach (var remKey in p.RemoveAttributes)
+                {
+                    if (string.IsNullOrWhiteSpace(remKey)) continue;
+                    string cleanKey = remKey.Trim();
+                    mergedTopAttrs.Remove(cleanKey);
+                    foreach (var td in mergedTiers.Values)
+                        td.Attributes.Remove(cleanKey);
+                }
+            }
             if (p.TierAttributeOverrides != null)
             {
                 foreach (var (tk, attrs) in p.TierAttributeOverrides)
@@ -2844,7 +2861,7 @@ public static partial class ModValidator
                 mergedTopAttrs.Count > 0 ? mergedTopAttrs : null,
                 mergedTiers.Count > 0 ? mergedTiers : null,
                 p.AbilitiesOverride ?? baseCard?.Abilities,
-                p.AurasOverride ?? baseCard?.Auras);
+                p.AurasOverride);
         }
     }
 

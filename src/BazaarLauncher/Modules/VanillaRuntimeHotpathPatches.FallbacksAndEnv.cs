@@ -1941,6 +1941,7 @@ public static partial class VanillaRuntimeHotpathPatches
 
                 PatchMethodSafe(
                     AccessTools.Method(typeof(AbilityVFX), "Play", Type.EmptyTypes),
+                    prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(AbilityVfxPlayActiveGuardPrefix)),
                     postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(AbilityVfxPlayEarlyReturnPostfix)),
                     label: "Leak.T0_1.AbilityVFX.Play.EarlyReturnCleanup");
             }
@@ -2059,6 +2060,9 @@ public static partial class VanillaRuntimeHotpathPatches
             return true;
         }
     }
+
+    private static bool AbilityVfxPlayActiveGuardPrefix(AbilityVFX __instance)
+        => global::BazaarLauncher.Core.ClientVfxAudioHygiene.EnsureAbilityVfxActiveBeforePlay(__instance);
 
     private static void AbilityVfxPlayEarlyReturnPostfix(AbilityVFX __instance)
     {

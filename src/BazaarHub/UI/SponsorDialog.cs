@@ -28,10 +28,10 @@ public sealed class SponsorDialog : Form
     public SponsorDialog(Action<string>? onCopyQqGroup = null)
     {
         _onCopyQqGroup = onCopyQqGroup;
+        SuspendLayout();
 
-        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "请作者喝杯咖啡 · 自愿赞助与捐赠致谢墙";
-        FormBorderStyle = FormBorderStyle.FixedDialog;
+        FormBorderStyle = FormBorderStyle.Sizable;
         MaximizeBox = false;
         MinimizeBox = false;
         ShowInTaskbar = false;
@@ -41,12 +41,7 @@ public sealed class SponsorDialog : Form
         ForeColor = HubTheme.TextPrimary;
         Font = HubTheme.FontBody;
         DoubleBuffered = true;
-
-        // 默认尺寸适配 16:13 双码大图 + 顶部声明 + 致谢墙 + 底部操作栏，并在小屏设备上自动限幅防溢出
-        Rectangle workArea = Screen.FromPoint(Cursor.Position).WorkingArea;
-        int targetW = Math.Min(760, Math.Max(620, workArea.Width - 64));
-        int targetH = Math.Min(750, Math.Max(560, workArea.Height - 56));
-        ClientSize = new Size(targetW, targetH);
+        ClientSize = new Size(740, 720);
 
         HandleCreated += (_, _) => HubTheme.ApplyDarkWindowChrome(this);
         KeyDown += (_, e) =>
@@ -103,9 +98,9 @@ public sealed class SponsorDialog : Form
             ForeColor = HubTheme.TextSecondary,
             BackColor = Color.Transparent,
             Dock = DockStyle.Top,
-            AutoSize = true,
-            MaximumSize = new Size(targetW - 44, 0)
+            AutoSize = true
         };
+        HubDpiLayout.BindResponsiveWrap(lblSubtitle, headerPanel);
 
         headerPanel.Controls.Add(lblSubtitle);
         headerPanel.Controls.Add(lblTitle);
@@ -188,9 +183,9 @@ public sealed class SponsorDialog : Form
             ForeColor = HubTheme.GoldBright,
             BackColor = Color.Transparent,
             AutoSize = true,
-            MaximumSize = new Size(targetW - 72, 0),
             Margin = new Padding(0, 0, 0, 4)
         };
+        HubDpiLayout.BindResponsiveWrap(lblDonorNames, donorCard, logicalExtraReserve: 24);
         var lblDonorNote = new Label
         {
             Text = DonorNoteText,
@@ -198,9 +193,9 @@ public sealed class SponsorDialog : Form
             ForeColor = HubTheme.TextSecondary,
             BackColor = Color.Transparent,
             AutoSize = true,
-            MaximumSize = new Size(targetW - 72, 0),
             Margin = new Padding(0)
         };
+        HubDpiLayout.BindResponsiveWrap(lblDonorNote, donorCard, logicalExtraReserve: 24);
 
         donorLayout.Controls.Add(lblDonorTitle, 0, 0);
         donorLayout.Controls.Add(lblDonorNames, 0, 1);
@@ -227,7 +222,9 @@ public sealed class SponsorDialog : Form
             Text = $"💬 一键加群 {QqGroupNumber}",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Copy,
-            Size = new Size(216, 36),
+            AutoSize = true,
+            LogicalMinWidth = 200,
+            LogicalMinHeight = 36,
             Margin = new Padding(0)
         };
         _btnCopyQq.Click += (_, _) => HandleCopyQqGroupClick();
@@ -245,7 +242,9 @@ public sealed class SponsorDialog : Form
         {
             Text = "关闭",
             Variant = GoldButtonVariant.PrimaryGold,
-            Size = new Size(104, 36),
+            AutoSize = true,
+            LogicalMinWidth = 100,
+            LogicalMinHeight = 36,
             Margin = new Padding(0)
         };
         btnClose.Click += (_, _) => Close();
@@ -258,6 +257,17 @@ public sealed class SponsorDialog : Form
         root.Controls.Add(donorCard, 0, 2);
         root.Controls.Add(footerBar, 0, 3);
         Controls.Add(root);
+
+        AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ResumeLayout(false);
+        PerformLayout();
+
+        HubDpiLayout.ApplyClampedBounds(
+            this,
+            logicalPreferredSize: new Size(740, 720),
+            logicalMinSize: new Size(540, 480),
+            isClientSize: true);
     }
 
     private void HandleCopyQqGroupClick()

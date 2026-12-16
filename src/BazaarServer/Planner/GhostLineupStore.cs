@@ -787,7 +787,11 @@ public sealed class GhostLineupStore
 
         var monsters = ResolveBaseMonsters();
         var archetypes = ResolveBaseArchetypes();
-        var selectedCtx = _modHost.ResolveRunModContext(selectedModIds, _basePool, monsters, archetypes);
+        var selectedCtx = _modHost.ResolveRunModContext(
+            BazaarCore.Mods.RunContentSelection.FromModIds(selectedModIds),
+            _basePool,
+            monsters,
+            archetypes);
         var explicitAllowed = new HashSet<string>(selectedCtx.ActiveModIds, StringComparer.OrdinalIgnoreCase);
 
         if (referencedTemplateIds == null)
@@ -809,7 +813,11 @@ public sealed class GhostLineupStore
             return (selectedCtx.Repository, selectedCtx.Pool, explicitAllowed, extraModIds);
 
         var combinedIds = MergeModIds(selectedModIds, extraModIds, null);
-        var combinedCtx = _modHost.ResolveRunModContext(combinedIds, _basePool, monsters, archetypes);
+        var combinedCtx = _modHost.ResolveRunModContext(
+            BazaarCore.Mods.RunContentSelection.FromModIds(combinedIds),
+            _basePool,
+            monsters,
+            archetypes);
         return (combinedCtx.Repository, combinedCtx.Pool, explicitAllowed, extraModIds);
     }
 

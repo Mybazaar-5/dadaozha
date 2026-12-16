@@ -606,11 +606,11 @@ public sealed class V7IntegrationTests
             Assert.DoesNotContain(exitLvlSubOut.Events, e => e is GameSimEventPlayerIncomeGained);
         }
 
-        // LevelUp 完成后恢复 Day 6 Hour 1 Choice：常规 3 张 + 第 4 张免费 CrashSite 入口卡（不重复发 Income）
+        // LevelUp 完成后恢复 Day 6 Hour 1 Choice：v17.3 门票新规下双持 CrashSite + Jungle 门票均在次日 Hour 1 开放入口（常规 3 + 2 张免费入口卡）
         Assert.Equal(ERunState.Choice, run.State);
         Assert.Equal(6u, run.Day);
         Assert.Equal(1u, run.Hour);
-        Assert.Equal(4, run.SelectionSet.Count);
+        Assert.Equal(5, run.SelectionSet.Count);
         Assert.True(run.PlayerAttributes[EPlayerAttributeType.Gold] >= goldBeforeLvlPick);
 
         var crashRoomChoice = run.SelectionSet
@@ -618,7 +618,7 @@ public sealed class V7IntegrationTests
             .Single(c => string.Equals(c.TemplateId.ToString(), CardPool.CrashSiteExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
         Assert.Equal(0, crashRoomChoice.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, -1));
 
-        // 选择第 4 张 Crash Site 卡进入房间：仅消耗 CrashSite 门票，保留 Jungle 门票
+        // 选择 Crash Site 卡进入房间：仅消耗 CrashSite 门票，保留 Jungle 门票
         var enterCrashOut = engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(crashRoomChoice.InstanceId) });
         Assert.Null(enterCrashOut.Error);
         Assert.False(run.Cards.ContainsKey(crashTicket1.InstanceId));
@@ -642,8 +642,8 @@ public sealed class V7IntegrationTests
         Assert.Equal(2u, run.Hour);
 
         // 6b. Day 8 Hour 6 持 Jungle + TinyWorld 双票跨日到 Day 9 Hour 1：
-        //     仅第 4 张下发 Temple/Jungle 入口卡；若玩家改选常规商店跳过，门票完整保留到后续日期，
-        //     直至于 Day 10 Hour 1 正常下发第 4 张 Tiny World 入口卡并自选消耗 Tiny World 门票
+        //     两张门票对应的 Jungle 与 TinyWorld 入口均开放；若玩家改选常规商店跳过，两张门票完整保留到后续日期，
+        //     直至于 Day 10 Hour 1 仍可自选进入 Tiny World 并严格仅消耗 Tiny World 门票
         var tinyTicket = AddOwnedItem(run, ov.Repo, ov.Pool, CardPool.TinyWorldExpeditionTicketId, EInventorySection.Stash, slot: 2);
         run.Defeats = Math.Max(run.Defeats, 8u - run.Victories);
         Assert.Null(engine.Handle(new CheatCommand { Args = new List<string> { "day", "8" } }).Error);
@@ -662,17 +662,17 @@ public sealed class V7IntegrationTests
         Assert.Equal(ERunState.Choice, run.State);
         Assert.Equal(9u, run.Day);
         Assert.Equal(1u, run.Hour);
-        Assert.Equal(4, run.SelectionSet.Count);
+        Assert.Equal(5, run.SelectionSet.Count);
         Assert.Contains(run.SelectionSet, id => string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.JungleExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(run.SelectionSet, id => string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.TinyWorldExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(run.SelectionSet, id => string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.TinyWorldExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
 
-        // 跳过第 4 张 Jungle 入口卡（改选第 1 张常规遭遇再退场）-> 两张门票均不销毁
-        var regularPickId = run.SelectionSet.First(id => !string.Equals(run.Cards[id].TemplateId.ToString(), CardPool.JungleExpeditionRoomId, StringComparison.OrdinalIgnoreCase));
+        // 跳过探险入口卡（改选常规遭遇再退场）-> 两张门票均不销毁
+        var regularPickId = run.SelectionSet.First(id => !CardPool.IsExpeditionRoomTemplate(run.Cards[id].TemplateId.ToString()));
         Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(regularPickId) }).Error);
         Assert.True(run.Cards.ContainsKey(jungleTicketReserve.InstanceId));
         Assert.True(run.Cards.ContainsKey(tinyTicket.InstanceId));
 
-        // 跳到 Day 9 Hour 6 跨日进入 Day 10 Hour 1 -> 下发第 4 张 TinyWorld 入口卡并点击进入
+        // 跳到 Day 9 Hour 6 跨日进入 Day 10 Hour 1 -> 两张未消费门票对应入口仍可自选，点击进入 TinyWorld 仅消耗 TinyWorld 门票
         run.Defeats = Math.Max(run.Defeats, 9u - run.Victories);
         Assert.Null(engine.Handle(new CheatCommand { Args = new List<string> { "day", "9" } }).Error);
         Assert.Null(engine.Handle(new CheatCommand { Args = new List<string> { "hour", ov.Mode.HoursInADay.ToString() } }).Error);
@@ -695,7 +695,7 @@ public sealed class V7IntegrationTests
         Assert.Equal(ERunState.Choice, run.State);
         Assert.Equal(10u, run.Day);
         Assert.Equal(1u, run.Hour);
-        Assert.Equal(4, run.SelectionSet.Count);
+        Assert.Equal(5, run.SelectionSet.Count);
         var tinyRoomChoice = run.SelectionSet
             .Select(id => run.Cards[id])
             .Single(c => string.Equals(c.TemplateId.ToString(), CardPool.TinyWorldExpeditionRoomId, StringComparison.OrdinalIgnoreCase));

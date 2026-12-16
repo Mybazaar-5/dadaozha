@@ -1301,7 +1301,9 @@ public static class CombatSimConverter
                 Entry = e,
                 CoreTemplateId = coreTplId,
                 Owner = owner,
-                BaseTemplateSize = tplForSize != null ? ParseCoreCardSize(tplForSize.Size) : e.Size,
+                BaseTemplateSize = coreCard?.SizeOverride is CardSize ovBaseSize
+                    ? MapCoreCardSize(ovBaseSize)
+                    : (tplForSize != null ? ParseCoreCardSize(tplForSize.Size) : e.Size),
                 CurrentSize = e.Size,
                 CurrentEnchantment = e.Enchantment,
             };
@@ -1898,7 +1900,9 @@ public static class CombatSimConverter
                     EActionCommandType act = ResolveActionCommandType(ev, tpl);
                     string effectId = ResolveEffectId(ev, tpl, act, srcMeta.CurrentEnchantment);
                     sim.UpdateStats(srcMeta.Entry.InstanceId, ECardStats.UseCount, 1);
-                    passiveUseRecorded.Add((ev.TimeMs, srcMeta.Entry.InstanceId, BuildPassiveUseChainKey(ev)));
+                    bool isPassiveNoCdItem = !(ev.IsSkillSource || srcMeta.Entry.Type == ECardType.Skill)
+                        && !(srcMeta.Entry.Attributes.TryGetValue(ECardAttributeType.CooldownMax, out int firedCdMax) && firedCdMax > 0);
+                    passiveUseRecorded.Add((ev.TimeMs, srcMeta.Entry.InstanceId, BuildPassiveUseChainKey(ev, isPassiveNoCdItem)));
 
                     // 若主动作是卡指卡类型但 CardFired 未携带目标卡，跳过空目标 EffectExecuted（交由后续 Haste/Slow/Freeze 等事件发射真实 EffectTargetCard）
                     if (IsCardTargetedAction(act) && !TryResolveCard(cardEntryByCoreId, ev.TargetCardInstanceId, out _))
@@ -2426,13 +2430,20 @@ public static class CombatSimConverter
             ? ev.ExecutionContextId
             : $"{fallbackPrefix}_{frameIndex}_{eventSeq}";
 
-    private static string BuildPassiveUseChainKey(CombatEvent ev)
-        => !string.IsNullOrEmpty(ev.ExecutionContextId)
+    private static string BuildPassiveUseChainKey(CombatEvent ev, bool isPassiveNoCdItem = false)
+    {
+        // Bug-07：无主动冷却的纯被动物品（如回复口器基础能力 "0" + 恢复附魔 "e1"）在同一帧同一触发波次下
+        // 会通过不同 AbilityId / ExecutionContextId 并发执行多条子效果，必须按 (TimeMs, CardInstanceId) 去重计 1 次 UseCount，
+        // 避免战后统计把 4 次触发翻倍显示为 x8。
+        if (isPassiveNoCdItem)
+            return "passive_item";
+        return !string.IsNullOrEmpty(ev.ExecutionContextId)
             ? $"{ev.ExecutionContextId}|{ev.AbilityId ?? string.Empty}"
             : $"{ev.AbilityId ?? ev.ActionType ?? string.Empty}";
+    }
 
     /// <summary>
-    /// P2-13：为无主动冷却的纯被动物品及技能按单次触发链去重累加 ECardStats.UseCount（避免 TActionAnd 多子动作重复计数）。
+    /// P2-13：为无主动冷却的纯被动物品及技能按单次触发链去重累加 ECardStats.UseCount（避免 TActionAnd 与多附魔被动多能力重复计数）。
     /// </summary>
     private static void TryRecordPassiveUseCount(
         CombatSim sim,
@@ -2445,7 +2456,8 @@ public static class CombatSimConverter
         if (!isSkill && hasCooldown)
             return;
 
-        if (passiveUseRecorded.Add((ev.TimeMs, srcMeta.Entry.InstanceId, BuildPassiveUseChainKey(ev))))
+        bool isPassiveNoCdItem = !isSkill && !hasCooldown;
+        if (passiveUseRecorded.Add((ev.TimeMs, srcMeta.Entry.InstanceId, BuildPassiveUseChainKey(ev, isPassiveNoCdItem))))
             sim.UpdateStats(srcMeta.Entry.InstanceId, ECardStats.UseCount, 1);
     }
 
@@ -3551,7 +3563,9 @@ public static class CombatSimConverter
             Entry = newEntry,
             CoreTemplateId = newCoreTemplateId,
             Owner = origMeta.Owner,
-            BaseTemplateSize = newTpl != null ? ParseCoreCardSize(newTpl.Size) : newSize,
+            BaseTemplateSize = productCard?.SizeOverride is CardSize prodOvSize
+                ? MapCoreCardSize(prodOvSize)
+                : (newTpl != null ? ParseCoreCardSize(newTpl.Size) : newSize),
             CurrentSize = newSize,
             CurrentEnchantment = newEnchantment,
             IsRuntimeTransformed = true,

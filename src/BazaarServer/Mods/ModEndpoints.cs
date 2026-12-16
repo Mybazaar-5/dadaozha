@@ -3,11 +3,13 @@ using BazaarCore.Mods;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using BazaarServer.Accounts;
 using BazaarServer.Data;
 using BazaarServer.Endpoints;
 using BazaarServer.Game;
+using BazaarServer.Storage;
 using BazaarServer.Tournament;
 using Microsoft.Net.Http.Headers;
 
@@ -37,6 +39,23 @@ public static class ModEndpoints
     {
         public bool? Enabled { get; set; }
     }
+
+    private sealed class UpdateHistoricalSelectionBody
+    {
+        public Dictionary<string, string>? Overrides { get; set; }
+        public string? PresetId { get; set; }
+        public string? ApplyPresetVersion { get; set; }
+        public uint HeroMask { get; set; }
+        public bool ClearAll { get; set; }
+        public bool ApplyImmediately { get; set; }
+    }
+
+    private static readonly JsonSerializerOptions HistoryBodyReadOpts = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
 
     private static string? AttachGameDataEtagHeader(HttpContext ctx)
     {
@@ -371,6 +390,398 @@ public static class ModEndpoints
 
         app.MapGet("/api/localization/overlay", HandleLocalizationOverlay);
         app.MapGet("/api/localization/zh-overlay", HandleLocalizationOverlay);
+
+        // 8. 1.0.0+ 历史版本卡库索引、单卡详情与双端统一选卡配置接口（PC 与 Android 共用，天然命中 /api/mods/ 鉴权白名单；
+        //    统一通过 ctx.RequestServices.GetService<T>() 按需解析服务，避免未注册 PlayerRuleStore/AccountStore 的精简测试宿主在路由构建期触发 Minimal API DI 推断 500）
+        app.MapGet("/api/mods/history/index", (HttpContext ctx) =>
+        {
+            var modHost = ctx.RequestServices.GetService<ServerModHost>();
+            var catalog = modHost?.HistoricalCatalog ?? HistoricalCardCatalog.Empty;
+            string packSha = catalog.IsLoaded && !string.IsNullOrWhiteSpace(catalog.PackSha256)
+                ? catalog.PackSha256.Trim()
+                : "empty";
+            string etag = $"\"hist-idx-{packSha}\"";
+            if (IsNotModified(ctx.Request, etag))
+                return Results.StatusCode(StatusCodes.Status304NotModified);
+
+            ctx.Response.Headers[HeaderNames.ETag] = etag;
+            ctx.Response.Headers[HeaderNames.CacheControl] = "no-cache";
+
+            if (!catalog.IsLoaded)
+            {
+                return Results.Json(new
+                {
+                    etag,
+                    packSha256 = string.Empty,
+                    cardCount = 0,
+                    playableStateCount = 0,
+                    presets = Array.Empty<object>(),
+                }, JsonOpts);
+            }
+
+            var dto = catalog.BuildIndexDto();
+            var node = JsonSerializer.SerializeToNode(dto, JsonOpts) as JsonObject ?? new JsonObject();
+            node["etag"] ??= etag;
+            node["packSha256"] ??= catalog.PackSha256;
+            node["cardCount"] ??= catalog.CardCount;
+            node["playableStateCount"] ??= catalog.PlayableStateCount;
+            node["presets"] ??= new JsonArray();
+            return Results.Content(node.ToJsonString(JsonOpts), "application/json; charset=utf-8", Encoding.UTF8);
+        });
+
+        app.MapGet("/api/mods/history/card/{templateId}", (HttpContext ctx, string templateId) =>
+        {
+            var modHost = ctx.RequestServices.GetService<ServerModHost>();
+            var catalog = modHost?.HistoricalCatalog ?? HistoricalCardCatalog.Empty;
+            if (!catalog.IsLoaded || string.IsNullOrWhiteSpace(templateId))
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "未找到该卡牌的历史版本记录",
+                }, JsonOpts, statusCode: StatusCodes.Status404NotFound);
+            }
+
+            string cleanTid = templateId.Trim();
+            string etag = $"\"hist-card-{catalog.PackSha256}-{cleanTid.ToLowerInvariant()}\"";
+            if (IsNotModified(ctx.Request, etag))
+                return Results.StatusCode(StatusCodes.Status304NotModified);
+
+            var detail = catalog.BuildCardDetailDto(cleanTid);
+            if (detail == null)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = $"未找到卡牌 {cleanTid} 的历史版本记录",
+                }, JsonOpts, statusCode: StatusCodes.Status404NotFound);
+            }
+
+            ctx.Response.Headers[HeaderNames.ETag] = etag;
+            ctx.Response.Headers[HeaderNames.CacheControl] = "no-cache";
+            return Results.Json(detail, JsonOpts);
+        });
+
+        app.MapGet("/api/mods/history/selection", (HttpContext ctx) =>
+        {
+            var accounts = ctx.RequestServices.GetService<AccountStore>();
+            var ruleStore = ctx.RequestServices.GetService<PlayerRuleStore>();
+            var sessions = ctx.RequestServices.GetService<SessionStore>();
+            if (accounts == null || ruleStore == null || sessions == null)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "当前服务实例未启用历史配置同步服务",
+                }, JsonOpts, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
+            if (!TryResolveHistoryAccountId(ctx, accounts, out string accountId, out var authErr))
+                return authErr!;
+
+            var rules = ruleStore.Get(accountId);
+            var overrides = rules.HistoricalCardOverrides != null
+                ? new Dictionary<string, string>(rules.HistoricalCardOverrides, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            var activeRun = TryFindActiveNonTerminalRun(accountId, sessions);
+            var lockedOverrides = activeRun?.CustomRules?.HistoricalCardOverrides != null
+                ? new Dictionary<string, string>(activeRun.CustomRules.HistoricalCardOverrides, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            return Results.Json(new
+            {
+                ok = true,
+                overrides,
+                presetId = rules.HistoricalPresetId,
+                enabledCount = overrides.Count,
+                activeRunLockedOverrides = lockedOverrides,
+                isSandboxRun = activeRun?.IsSandboxRun ?? false,
+            }, JsonOpts);
+        });
+
+        app.MapPut("/api/mods/history/selection", async (HttpContext ctx) =>
+        {
+            var accounts = ctx.RequestServices.GetService<AccountStore>();
+            var ruleStore = ctx.RequestServices.GetService<PlayerRuleStore>();
+            var sessions = ctx.RequestServices.GetService<SessionStore>();
+            var modHost = ctx.RequestServices.GetService<ServerModHost>();
+            if (accounts == null || ruleStore == null || sessions == null || modHost == null)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "当前服务实例未启用历史配置同步服务",
+                }, JsonOpts, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
+            var sandboxService = ctx.RequestServices.GetService<SandboxEngineService>();
+            return await HandleUpdateHistoricalSelectionAsync(
+                ctx, accounts, ruleStore, sessions, modHost, sandboxService, forceSandboxOnly: false);
+        });
+
+        // 沙盒实验室历史版本热切快捷端点（与 PUT /api/mods/history/selection applyImmediately=true 共享唯一实现）
+        app.MapPost("/api/sandbox/history-overrides", async (HttpContext ctx) =>
+        {
+            var accounts = ctx.RequestServices.GetService<AccountStore>();
+            var ruleStore = ctx.RequestServices.GetService<PlayerRuleStore>();
+            var sessions = ctx.RequestServices.GetService<SessionStore>();
+            var modHost = ctx.RequestServices.GetService<ServerModHost>();
+            if (accounts == null || ruleStore == null || sessions == null || modHost == null)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "当前服务实例未启用沙盒历史热切服务",
+                }, JsonOpts, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
+            var sandboxService = ctx.RequestServices.GetService<SandboxEngineService>();
+            return await HandleUpdateHistoricalSelectionAsync(
+                ctx, accounts, ruleStore, sessions, modHost, sandboxService, forceSandboxOnly: true);
+        });
+    }
+
+    private static bool TryResolveHistoryAccountId(
+        HttpContext ctx,
+        AccountStore accounts,
+        out string accountId,
+        out IResult? errorResult)
+    {
+        if (CustomRuleEndpoints.TryResolveAuthenticatedAccountId(ctx, accounts, out accountId, out errorResult))
+            return true;
+
+        // 本机单机/伴侣模式无任何鉴权头时的回环安全兜底（带无效 Token 或严格鉴权模式下仍严格 401）
+        bool hasAuthHeader = !string.IsNullOrWhiteSpace(ctx.Request.Headers["Authorization"].FirstOrDefault());
+        if (!hasAuthHeader
+            && !AccountAuthResolver.IsStrictAuthEnabled()
+            && ctx.Connection.RemoteIpAddress != null
+            && System.Net.IPAddress.IsLoopback(ctx.Connection.RemoteIpAddress))
+        {
+            var latestHandle = SessionRegistry.TryGetSingleOrLatest();
+            if (!string.IsNullOrWhiteSpace(latestHandle?.Run?.AccountId))
+            {
+                string rawAid = latestHandle!.Run.AccountId.Trim();
+                var byId = accounts.FindByAccountId(rawAid);
+                accountId = byId != null
+                    ? byId.AccountId.ToString("D")
+                    : (Guid.TryParse(rawAid, out var parsed) ? parsed.ToString("D") : rawAid);
+                errorResult = null;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static RunState? TryFindActiveNonTerminalRun(string accountId, SessionStore sessions)
+    {
+        if (string.IsNullOrWhiteSpace(accountId))
+            return null;
+        string normAid = LobbyStore.NormalizeAccountKey(accountId);
+        var handle = TryFindHandleByAccountId(normAid, accountId, sessions);
+        if (handle?.Run == null || Persistence.IsTerminalState(handle.Run.State))
+            return null;
+        return handle.Run;
+    }
+
+    private static async Task<IResult> HandleUpdateHistoricalSelectionAsync(
+        HttpContext ctx,
+        AccountStore accounts,
+        PlayerRuleStore ruleStore,
+        SessionStore sessions,
+        ServerModHost modHost,
+        SandboxEngineService? sandboxService,
+        bool forceSandboxOnly)
+    {
+        if (!TryResolveHistoryAccountId(ctx, accounts, out string accountId, out var authErr))
+            return authErr!;
+
+        UpdateHistoricalSelectionBody? body;
+        try
+        {
+            if (ctx.Request.ContentLength is > 0 || ctx.Request.Body.CanRead)
+            {
+                body = await JsonSerializer.DeserializeAsync<UpdateHistoricalSelectionBody>(
+                    ctx.Request.Body, HistoryBodyReadOpts, ctx.RequestAborted);
+            }
+            else
+            {
+                body = new UpdateHistoricalSelectionBody();
+            }
+        }
+        catch
+        {
+            return Results.Json(new
+            {
+                ok = false,
+                error = "请求体 JSON 格式无效",
+            }, JsonOpts, statusCode: StatusCodes.Status400BadRequest);
+        }
+        body ??= new UpdateHistoricalSelectionBody();
+        if (forceSandboxOnly)
+            body.ApplyImmediately = true;
+
+        var activeRun = TryFindActiveNonTerminalRun(accountId, sessions);
+        if (forceSandboxOnly && (activeRun == null || !activeRun.IsSandboxRun))
+        {
+            return Results.Json(new
+            {
+                ok = false,
+                error = "仅沙盒对局支持局中立即切换历史版本",
+            }, JsonOpts, statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        var catalog = modHost.HistoricalCatalog;
+        var currentRules = ruleStore.Get(accountId);
+        Dictionary<string, string>? nextOverrides = currentRules.HistoricalCardOverrides != null
+            ? new Dictionary<string, string>(currentRules.HistoricalCardOverrides, StringComparer.OrdinalIgnoreCase)
+            : null;
+        string? nextPresetId = currentRules.HistoricalPresetId;
+
+        if (body.ClearAll)
+        {
+            nextOverrides = null;
+            nextPresetId = null;
+        }
+        else if (!string.IsNullOrWhiteSpace(body.ApplyPresetVersion))
+        {
+            string reqPreset = body.ApplyPresetVersion.Trim();
+            if (!catalog.IsLoaded)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "历史卡库尚未就绪，暂无法套用历史版本预设",
+                }, JsonOpts, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+            var resolved = catalog.ResolvePresetOverrides(reqPreset, body.HeroMask);
+            if (resolved == null)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = $"未找到历史版本预设：{reqPreset}",
+                }, JsonOpts, statusCode: StatusCodes.Status404NotFound);
+            }
+            if (body.HeroMask == 0u)
+            {
+                nextOverrides = resolved.Count > 0
+                    ? new Dictionary<string, string>(resolved, StringComparer.OrdinalIgnoreCase)
+                    : null;
+                nextPresetId = nextOverrides != null ? reqPreset : null;
+            }
+            else
+            {
+                // 按英雄筛选局部套用大版本预设：保留其他英雄已选，仅替换匹配 heroMask 的卡牌
+                var merged = nextOverrides != null
+                    ? new Dictionary<string, string>(nextOverrides, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var entries = catalog.GetEntries();
+                var matchedMaskTids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    if ((entries[i].HeroMask & body.HeroMask) != 0u && !string.IsNullOrWhiteSpace(entries[i].TemplateId))
+                        matchedMaskTids.Add(entries[i].TemplateId);
+                }
+                foreach (string existingTid in merged.Keys.ToList())
+                {
+                    if (matchedMaskTids.Contains(existingTid))
+                        merged.Remove(existingTid);
+                }
+                foreach (var kv in resolved)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                        merged[kv.Key.Trim()] = kv.Value.Trim();
+                }
+                nextOverrides = merged.Count > 0 ? merged : null;
+                nextPresetId = null;
+            }
+        }
+        else if (body.Overrides != null)
+        {
+            var cleaned = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in body.Overrides)
+            {
+                string tid = kv.Key?.Trim() ?? string.Empty;
+                string stateKey = kv.Value?.Trim() ?? string.Empty;
+                if (tid.Length == 0 || stateKey.Length == 0
+                    || string.Equals(stateKey, "current", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (catalog.IsLoaded && !IsKnownPlayableHistoricalState(catalog, tid, stateKey))
+                    continue;
+                cleaned[tid] = stateKey;
+            }
+            nextOverrides = cleaned.Count > 0 ? cleaned : null;
+            nextPresetId = nextOverrides != null && !string.IsNullOrWhiteSpace(body.PresetId)
+                ? body.PresetId.Trim()
+                : null;
+        }
+
+        currentRules.HistoricalCardOverrides = nextOverrides;
+        currentRules.HistoricalPresetId = nextPresetId;
+        var saved = ruleStore.Set(accountId, currentRules);
+        var responseOverrides = saved.HistoricalCardOverrides != null
+            ? new Dictionary<string, string>(saved.HistoricalCardOverrides, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        int enabledCount = responseOverrides.Count;
+
+        bool appliedToActiveRun = false;
+        string message;
+        if (body.ApplyImmediately && activeRun is { IsSandboxRun: true } && sandboxService != null)
+        {
+            string normalizedSandboxAccountId = LobbyStore.NormalizeAccountKey(accountId);
+            var sbRes = await sandboxService.ApplyHistoricalOverridesAsync(
+                normalizedSandboxAccountId, saved.HistoricalCardOverrides, saved.HistoricalPresetId, ctx.RequestAborted);
+            appliedToActiveRun = sbRes.Ok;
+            message = sbRes.Ok
+                ? (enabledCount == 0 ? "已恢复当前版本并刷新沙盒对局" : $"已在沙盒对局中生效 {enabledCount} 张历史版本卡")
+                : (sbRes.MessageZh ?? "沙盒即时刷新失败，配置已保存");
+        }
+        else if (activeRun != null && !activeRun.IsSandboxRun)
+        {
+            message = enabledCount == 0
+                ? "已恢复当前版本，下一局生效"
+                : $"已启用 {enabledCount} 张历史版本卡，下一局生效";
+        }
+        else
+        {
+            message = enabledCount == 0
+                ? "已恢复当前版本"
+                : $"已启用 {enabledCount} 张历史版本卡";
+        }
+
+        return Results.Json(new
+        {
+            ok = true,
+            overrides = responseOverrides,
+            presetId = saved.HistoricalPresetId,
+            enabledCount,
+            appliedToActiveRun,
+            message,
+        }, JsonOpts);
+    }
+
+    private static bool IsKnownPlayableHistoricalState(
+        HistoricalCardCatalog catalog,
+        string templateId,
+        string stateKey)
+    {
+        if (catalog.TryBuildPatch(templateId, stateKey, out _))
+            return true;
+        if (!catalog.TryGetCardDetail(templateId, out var detail) || detail == null)
+            return false;
+        for (int i = 0; i < detail.Revisions.Count; i++)
+        {
+            var rev = detail.Revisions[i];
+            if (rev == null || rev.IsCurrent || !rev.IsPlayable)
+                continue;
+            if (string.Equals(rev.StateKey, stateKey, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     private static IResult BuildActiveBindingsResponse(
@@ -506,7 +917,7 @@ public static class ModEndpoints
         }
 
         var run = handle?.Run;
-        var modView = run != null ? modHost.ResolveReadOnlyModView(run.CustomRules?.SelectedModIds) : default;
+        var modView = run != null ? modHost.ResolveReadOnlyModView(RunContentSelection.FromRules(run.CustomRules)) : default;
         int revision = (run?.VisualBindingsRevision ?? 0) + (run != null ? modView.TransientRevision : 0);
         string effectiveModSetHash = run != null
             ? modView.EffectiveModSetHash
@@ -618,7 +1029,7 @@ public static class ModEndpoints
     {
         // 固定优先级：核心机制 -> 控制/加速 -> 输出/续航 -> 经济/其他
         ["Shiny"] = ("闪耀", "闪", "#80DEEA", 10),
-        ["Radiant"] = ("圣光", "圣", "#FFF1A8", 11),
+        ["Radiant"] = ("辉耀", "辉", "#FFF1A8", 11),
         ["Icy"] = ("冰霜", "冰", "#66D9FF", 20),
         ["Heavy"] = ("沉重", "沉", "#B39DDB", 21),
         ["Turbo"] = ("疾速", "疾", "#6CE5E8", 22),
@@ -627,7 +1038,7 @@ public static class ModEndpoints
         ["Toxic"] = ("剧毒", "毒", "#8CE86B", 32),
         ["Shielded"] = ("护盾", "盾", "#F5D061", 33),
         ["Restorative"] = ("恢复", "复", "#6FE8B0", 34),
-        ["Mossy"] = ("苔藓", "苔", "#7FD87F", 35),
+        ["Mossy"] = ("长青", "青", "#7FD87F", 35),
         ["Deadly"] = ("致命", "致", "#FF5C77", 36),
         ["Golden"] = ("黄金", "金", "#FFD54F", 40),
         ["Tiny"] = ("迷你", "微", "#B0BEC5", 90),

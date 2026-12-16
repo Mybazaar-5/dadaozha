@@ -44,6 +44,225 @@ public static class HextechCombatEngine
     internal static int GetCardSizeWidth(CardInstance c)
         => c.SlotWidth;
 
+    /// <summary>判断卡牌是否为棱彩海克斯「幻镜复刻（hex_p_mirror_cloner）」生成的战斗临时幻影。</summary>
+    public static bool IsMirrorClonerPhantom(CardInstance? c)
+        => c != null && c.InstanceId.StartsWith("hex_phantom_", StringComparison.Ordinal);
+
+    /// <summary>判断指定阵营技能栏是否持有任意会在局外影响盘面缩格或冷却展示的海克斯虚拟技能卡（O(S) 零分配）。</summary>
+    public static bool SideHasOutOfCombatHextechAura(PlayerState? side)
+    {
+        if (side == null || side.Skills.Count == 0) return false;
+        for (int i = 0; i < side.Skills.Count; i++)
+        {
+            string? tplId = side.Skills[i]?.Template?.Id;
+            if (!HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(tplId, out string hexId))
+                continue;
+            if (IsOutOfCombatCooldownOrFoldHextech(hexId))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsOutOfCombatCooldownOrFoldHextech(string hexId)
+    {
+        if (string.Equals(hexId, "hex_p_pocket_fold", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_s_light_pack", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_s_left_vanguard", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_s_lone_blade", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_g_vinyl_cadence", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_g_mirror_symmetry", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_g_giant_domain", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_g_sky_dominance", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_g_enchant_catalyst", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(hexId, "hex_p_phantom_flagship", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        var meta = HextechAugmentCatalog.TryGet(hexId);
+        return meta != null && (meta.CooldownReductionPct > 1e-6 || meta.MinCooldownFloorMs < GameDefaults.OfficialMinCooldownFloorMs);
+    }
+
+    /// <summary>
+    /// 局外（RuleScope.OutOfCombat）海克斯冷却缩减统一投影：
+    /// 复用与战内 <see cref="ApplySidePreCombat"/> / <see cref="CombatModifiers"/> 完全一致的条件与全局减 CD 算法，
+    /// 仅写入瞬态光环层（AuraMult["CooldownMax"] + AuraPostScaleCooldownMultiplier + AuraMinCooldownFloorMs），
+    /// 每次 AuraEngine.ClearSide 自动重算，且严禁落盘或带入 CloneForCombat 避免与战内双算（根治 BUG-TXZ5 战外/战内冷却脱节）。
+    /// </summary>
+    public static void ApplyOutOfCombatHextechCooldownPreview(PlayerState? side)
+    {
+        if (side == null || side.Skills.Count == 0 || side.Hand.Cards.Count == 0)
+            return;
+
+        var activeIds = HextechAugmentCatalog.ExtractActiveIdsFromSkills(side.Skills);
+        if (activeIds.Count == 0) return;
+
+        var hexIds = new HashSet<string>(activeIds, StringComparer.OrdinalIgnoreCase);
+        var summary = HextechAugmentCatalog.ResolveSummary(hexIds);
+        bool hasGlobalCdr = summary.CooldownReductionPct > 1e-6;
+        bool hasCustomFloor = summary.MinCooldownFloorMs is > 0 and < GameDefaults.OfficialMinCooldownFloorMs;
+        bool hasConditionalCdr = hexIds.Contains("hex_s_light_pack")
+            || hexIds.Contains("hex_s_left_vanguard")
+            || hexIds.Contains("hex_s_lone_blade")
+            || hexIds.Contains("hex_g_vinyl_cadence")
+            || hexIds.Contains("hex_g_mirror_symmetry")
+            || hexIds.Contains("hex_g_giant_domain")
+            || hexIds.Contains("hex_g_sky_dominance")
+            || hexIds.Contains("hex_g_enchant_catalyst")
+            || hexIds.Contains("hex_p_phantom_flagship");
+        if (!hasGlobalCdr && !hasCustomFloor && !hasConditionalCdr)
+            return;
+
+        var items = GetOrderedHandItems(side);
+        if (items.Count == 0) return;
+
+        // 1. 先按与战内完全相同的顺序投影条件减 CD 到 AuraMult["CooldownMax"]
+        ApplyConditionalCooldownScaling(side, items, hexIds, isAuraLayer: true);
+
+        // 2. 镜像对称：在全部条件减 CD 之后同步最左/最右更低冷却（使用 floorMs=0 无截断探测）
+        if (hexIds.Contains("hex_g_mirror_symmetry") && items.Count >= 2)
+        {
+            ApplyMirrorSymmetryCooldown(items[0], items[^1], isAuraLayer: true);
+        }
+
+        // 3. 全局海克斯减 CD（CooldownReductionPct）与最低冷却下限（MinCooldownFloorMs）投影至瞬态后置缩放层，
+        //    与 CombatSimulator.ComputeEffectiveCardCooldownMaxMs 数学 1:1 等价（不污染未带主动冷却的被动卡）
+        double postScale = Math.Clamp(1.0 - summary.CooldownReductionPct, 0.0, 1.0);
+        int? floorOverride = hasCustomFloor ? summary.MinCooldownFloorMs : null;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var c = items[i];
+            if (c.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 1.0) <= 0.0)
+                continue;
+            bool changed = false;
+            if (hasGlobalCdr && Math.Abs(c.AuraPostScaleCooldownMultiplier - postScale) > 1e-9)
+            {
+                c.AuraPostScaleCooldownMultiplier = postScale;
+                changed = true;
+            }
+            if (floorOverride.HasValue && c.AuraMinCooldownFloorMs != floorOverride)
+            {
+                c.AuraMinCooldownFloorMs = floorOverride;
+                changed = true;
+            }
+            if (changed) c.MarkAttributeDirty();
+        }
+    }
+
+    private static bool IsCardEffectivelyFlying(CardInstance c)
+        => c.IsFlying || c.GetAttribute("Flying") > 0;
+
+    private static void ScaleCardCooldownInLayer(CardInstance c, double reductionPct, bool isAuraLayer)
+    {
+        if (reductionPct <= 1e-6) return;
+        if (c.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 1.0) <= 0.0) return;
+        double mult = Math.Clamp(1.0 - reductionPct, 0.25, 1.0);
+        if (isAuraLayer)
+            c.ApplyAuraAttribute("CooldownMax", "Multiply", mult);
+        else
+            c.ModifyAttribute("CooldownMax", "Multiply", mult, DurationTarget.Combat);
+    }
+
+    private static void ApplyConditionalCooldownScaling(
+        PlayerState side,
+        List<CardInstance> items,
+        IReadOnlySet<string> hexIds,
+        bool isAuraLayer)
+    {
+        // #11 hex_s_light_pack: 轻装简行（每空 1 格 CD -5%，最多计 3 格）
+        if (hexIds.Contains("hex_s_light_pack"))
+        {
+            int unlockedSlots = Math.Clamp(System.Numerics.BitOperations.PopCount((uint)side.Hand.UnlockedMask), 1, 10);
+            int usedSlots = items.Sum(GetCardSizeWidth);
+            int emptySlots = Math.Clamp(unlockedSlots - usedSlots, 0, 3);
+            if (emptySlots > 0)
+            {
+                double cdr = emptySlots * 0.05;
+                for (int i = 0; i < items.Count; i++) ScaleCardCooldownInLayer(items[i], cdr, isAuraLayer);
+            }
+        }
+
+        // #25 hex_s_left_vanguard: 左侧先锋（最左物品 CD -20%）
+        if (hexIds.Contains("hex_s_left_vanguard"))
+        {
+            ScaleCardCooldownInLayer(items[0], 0.20, isAuraLayer);
+        }
+
+        // hex_s_lone_blade: 孤刃寂声（盘面仅装备 1 件武器时，该武器冷却 -15%）
+        if (hexIds.Contains("hex_s_lone_blade"))
+        {
+            var weapons = items.Where(IsWeapon).ToList();
+            if (weapons.Count == 1)
+                ScaleCardCooldownInLayer(weapons[0], 0.15, isAuraLayer);
+        }
+
+        // hex_g_vinyl_cadence: 黑胶余韵（盘面最右侧 1 件物品冷却缩短 25%）
+        if (hexIds.Contains("hex_g_vinyl_cadence"))
+        {
+            ScaleCardCooldownInLayer(items[^1], 0.25, isAuraLayer);
+        }
+
+        // #46 hex_g_giant_domain: 巨兽领域（盘面无小型物品时全物品 CD -10%）
+        if (hexIds.Contains("hex_g_giant_domain") && !items.Any(c => GetCardSizeWidth(c) == 1))
+        {
+            for (int i = 0; i < items.Count; i++) ScaleCardCooldownInLayer(items[i], 0.10, isAuraLayer);
+        }
+
+        // #51 hex_g_sky_dominance: 制空权（处于 Flying 状态的物品 CD -25%）
+        if (hexIds.Contains("hex_g_sky_dominance"))
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (IsCardEffectivelyFlying(items[i]))
+                    ScaleCardCooldownInLayer(items[i], 0.25, isAuraLayer);
+            }
+        }
+
+        // #54 hex_g_enchant_catalyst: 附魔催化（附魔物品 CD -15%）
+        if (hexIds.Contains("hex_g_enchant_catalyst"))
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (items[i].NonTinyEnchantmentCount > 0)
+                    ScaleCardCooldownInLayer(items[i], 0.15, isAuraLayer);
+            }
+        }
+
+        // hex_p_phantom_flagship: 幽灵旗舰（工具/水生/科技物品冷却 -15%）
+        if (hexIds.Contains("hex_p_phantom_flagship"))
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (IsFlagshipTagged(items[i]))
+                    ScaleCardCooldownInLayer(items[i], 0.15, isAuraLayer);
+            }
+        }
+    }
+
+    private static void ApplyMirrorSymmetryCooldown(CardInstance left, CardInstance right, bool isAuraLayer)
+    {
+        if (left.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 1.0) <= 0.0
+            || right.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 1.0) <= 0.0)
+            return;
+
+        double cdL = left.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 0.0);
+        double cdR = right.GetAttributeWithCooldownFloor("CooldownMax", minCooldownFloorMs: 0.0);
+        if (cdL <= 1e-6 || cdR <= 1e-6) return;
+
+        double minCd = Math.Min(cdL, cdR);
+        if (cdL > minCd + 1e-6)
+        {
+            double ratio = minCd / cdL;
+            if (isAuraLayer) left.ApplyAuraAttribute("CooldownMax", "Multiply", ratio);
+            else left.ModifyAttribute("CooldownMax", "Multiply", ratio, DurationTarget.Combat);
+        }
+        else if (cdR > minCd + 1e-6)
+        {
+            double ratio = minCd / cdR;
+            if (isAuraLayer) right.ApplyAuraAttribute("CooldownMax", "Multiply", ratio);
+            else right.ModifyAttribute("CooldownMax", "Multiply", ratio, DurationTarget.Combat);
+        }
+    }
+
     /// <summary>判断指定阵营技能栏是否持有棱彩海克斯「折叠空间（hex_p_pocket_fold）」虚拟技能卡（O(S) 零分配）。</summary>
     public static bool SideHasPocketFoldSkill(PlayerState? side)
     {
@@ -167,6 +386,7 @@ public static class HextechCombatEngine
 
             var phantom = candidate.CloneNonCombatState($"hex_phantom_{candidate.InstanceId}");
             phantom.StartSlot = slot;
+            phantom.IsCombatTemporary = true;
             // Layer 1 硬红线：Tiny 仅写入属性层，严禁写入 ExtraTags；原模板已是 Small 的物品不写 Tiny，防客户端误开 _ISTINY_ON 拉伸卡面
             if (phantom.Template.CardSize != CardSize.Small)
                 phantom.ModifyAttribute("Tiny", "Set", 1, DurationTarget.Combat);
@@ -187,7 +407,7 @@ public static class HextechCombatEngine
             for (int s = c.StartSlot; s < c.StartSlot + w && s < 10; s++)
                 if (s >= 0) occupied[s] = true;
         }
-        // 1. 优先寻找连续空位
+        // 严格仅返回连续可用空位（严禁对 width=2 回退到仅 1 格空位导致与邻卡重叠及客户端 SocketedContainer.Remove 越界）
         for (int s = 0; s <= 10 - width; s++)
         {
             bool fits = true;
@@ -201,18 +421,7 @@ public static class HextechCombatEngine
             }
             if (fits) return s;
         }
-        // 2. 若总解锁空位 >= width（非连续空位，战斗中可自动整理腾出），取首个可用空位
-        int totalEmpty = 0;
-        int firstEmpty = -1;
-        for (int s = 0; s < 10; s++)
-        {
-            if (((p.Hand.UnlockedMask >> s) & 1) != 0 && !occupied[s])
-            {
-                totalEmpty++;
-                if (firstEmpty < 0) firstEmpty = s;
-            }
-        }
-        return totalEmpty >= width ? firstEmpty : -1;
+        return -1;
     }
 
     /// <summary>H3 战前快照光环统一入口（对 P1 / P2 对称独立执行）。</summary>
@@ -227,6 +436,54 @@ public static class HextechCombatEngine
             ApplySidePreCombat(p1, p2, mod.P1HextechIds, mod.P1StashCards, repo, rng);
         if (mod.P2HextechIds is { Count: > 0 })
             ApplySidePreCombat(p2, p1, mod.P2HextechIds, stashCards: null, repo, rng);
+    }
+
+    /// <summary>
+    /// H3-post：在开战首轮 <see cref="AuraEngine.RecalculateAurasWithOwnerMap"/> 收敛后补齐依赖原版光环状态的海克斯效果：
+    /// 1) #51 制空权（hex_g_sky_dominance）：为通过原版光环开战即起飞的物品补发 -25% CD 与 +30% 暴击（跳过战前已加过的卡，绝不双算）；
+    /// 2) #39 镜像对称（hex_g_mirror_symmetry）：在原版冷却/暴击光环收敛后再次对齐最左与最右的最高暴击与更低冷却。
+    /// </summary>
+    public static void ApplyPostInitialAuraHextech(
+        PlayerState p1,
+        PlayerState p2,
+        CombatModifiers mod)
+    {
+        if (mod.P1HextechIds is { Count: > 0 })
+            ApplySidePostInitialAura(p1, mod.P1HextechIds);
+        if (mod.P2HextechIds is { Count: > 0 })
+            ApplySidePostInitialAura(p2, mod.P2HextechIds);
+    }
+
+    private static void ApplySidePostInitialAura(PlayerState self, IReadOnlySet<string> hexIds)
+    {
+        var items = GetOrderedHandItems(self);
+        if (items.Count == 0) return;
+
+        if (hexIds.Contains("hex_g_sky_dominance"))
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                var c = items[i];
+                if (!IsCardEffectivelyFlying(c)) continue;
+                if (c.CombatCustomFlags.Contains("hex_sky_dom_applied")) continue;
+                c.CombatCustomFlags.Add("hex_sky_dom_applied");
+                ScaleCardCooldown(c, 0.25);
+                c.ModifyAttribute("CritChance", "Add", 30, DurationTarget.Combat);
+            }
+        }
+
+        if (hexIds.Contains("hex_g_mirror_symmetry") && items.Count >= 2)
+        {
+            var left = items[0];
+            var right = items[^1];
+            double maxCrit = Math.Max(left.GetAttribute("CritChance"), right.GetAttribute("CritChance"));
+            if (left.GetAttribute("CritChance") < maxCrit)
+                left.ModifyAttribute("CritChance", "Add", maxCrit - left.GetAttribute("CritChance"), DurationTarget.Combat);
+            if (right.GetAttribute("CritChance") < maxCrit)
+                right.ModifyAttribute("CritChance", "Add", maxCrit - right.GetAttribute("CritChance"), DurationTarget.Combat);
+
+            ApplyMirrorSymmetryCooldown(left, right, isAuraLayer: false);
+        }
     }
 
     private static void ApplySidePreCombat(
@@ -320,6 +577,22 @@ public static class HextechCombatEngine
             }
         }
 
+        // #24 hex_s_slow_burn_shield: 缓步蓄势（CD >= 6s 物品伤害/护盾/灼烧/治疗 +30%）
+        // 必须在全部海克斯减 CD 之前判定基础/永久冷却阈值，避免被轻装简行等先减到 5.1s 而漏触发
+        if (hexIds.Contains("hex_s_slow_burn_shield"))
+        {
+            foreach (var c in items)
+            {
+                if (c.GetAttribute("CooldownMax") >= 6000)
+                {
+                    ScaleCardAttr(c, "DamageAmount", 1.30);
+                    ScaleCardAttr(c, "ShieldApplyAmount", 1.30);
+                    ScaleCardAttr(c, "BurnApplyAmount", 1.30);
+                    ScaleCardAttr(c, "HealAmount", 1.30);
+                }
+            }
+        }
+
         // #11 hex_s_light_pack: 轻装简行（每空 1 格 CD -5%，最多计 3 格）
         if (hexIds.Contains("hex_s_light_pack"))
         {
@@ -402,20 +675,7 @@ public static class HextechCombatEngine
             }
         }
 
-        // #24 hex_s_slow_burn_shield: 缓步蓄势（CD >= 6s 物品伤害/护盾/灼烧/治疗 +30%）
-        if (hexIds.Contains("hex_s_slow_burn_shield"))
-        {
-            foreach (var c in items)
-            {
-                if (c.GetAttribute("CooldownMax") >= 6000)
-                {
-                    ScaleCardAttr(c, "DamageAmount", 1.30);
-                    ScaleCardAttr(c, "ShieldApplyAmount", 1.30);
-                    ScaleCardAttr(c, "BurnApplyAmount", 1.30);
-                    ScaleCardAttr(c, "HealAmount", 1.30);
-                }
-            }
-        }
+        // #24 hex_s_slow_burn_shield 已前置至海克斯减 CD 之前判定（防被轻装简行降到 <6s 漏吃加成）。
 
         // #25 hex_s_left_vanguard: 左侧先锋（最左物品 CD -20%, 暴击 +25%）
         if (hexIds.Contains("hex_s_left_vanguard"))
@@ -470,26 +730,7 @@ public static class HextechCombatEngine
                 left.ModifyAttribute("SellPrice", "Multiply", 2.0, DurationTarget.Combat);
         }
 
-        // #39 hex_g_mirror_symmetry: 镜像对称（最左与最右互相取最高暴击率与更低冷却）
-        if (hexIds.Contains("hex_g_mirror_symmetry") && items.Count >= 2)
-        {
-            var left = items[0];
-            var right = items[^1];
-            double maxCrit = Math.Max(left.GetAttribute("CritChance"), right.GetAttribute("CritChance"));
-            if (left.GetAttribute("CritChance") < maxCrit)
-                left.ModifyAttribute("CritChance", "Add", maxCrit - left.GetAttribute("CritChance"), DurationTarget.Combat);
-            if (right.GetAttribute("CritChance") < maxCrit)
-                right.ModifyAttribute("CritChance", "Add", maxCrit - right.GetAttribute("CritChance"), DurationTarget.Combat);
-
-            double cdL = left.GetAttribute("CooldownMax");
-            double cdR = right.GetAttribute("CooldownMax");
-            if (cdL > 0 && cdR > 0)
-            {
-                double minCd = Math.Min(cdL, cdR);
-                if (cdL > minCd) left.ModifyAttribute("CooldownMax", "Multiply", minCd / cdL, DurationTarget.Combat);
-                if (cdR > minCd) right.ModifyAttribute("CooldownMax", "Multiply", minCd / cdR, DurationTarget.Combat);
-            }
-        }
+        // #39 hex_g_mirror_symmetry 已移至全部其他冷却/暴击海克斯之后统一结算（并在初始光环收敛后复核对齐）。
 
         // #46 hex_g_giant_domain: 巨兽领域（盘面无小型物品时全物品伤害/护盾/治疗 +35%，CD -10%）
         if (hexIds.Contains("hex_g_giant_domain") && !items.Any(c => GetCardSizeWidth(c) == 1))
@@ -513,12 +754,13 @@ public static class HextechCombatEngine
             }
         }
 
-        // #51 hex_g_sky_dominance: 制空权（处于 Flying 状态的物品 CD -25% 且暴击 +30%）
+        // #51 hex_g_sky_dominance: 制空权（处于 Flying 状态的物品 CD -25% 且暴击 +30%，标记防战前光环后重复叠加）
         if (hexIds.Contains("hex_g_sky_dominance"))
         {
             foreach (var c in items)
             {
-                if (!c.IsFlying) continue;
+                if (!IsCardEffectivelyFlying(c)) continue;
+                if (!c.CombatCustomFlags.Add("hex_sky_dom_applied")) continue;
                 ScaleCardCooldown(c, 0.25);
                 c.ModifyAttribute("CritChance", "Add", 30, DurationTarget.Combat);
             }
@@ -631,6 +873,19 @@ public static class HextechCombatEngine
                     ScaleCardAttr(c, "HealAmount", mult);
                 }
             }
+        }
+        // #39 hex_g_mirror_symmetry: 镜像对称（在全部冷却/暴击海克斯之后统一取最左与最右最高暴击率与更低冷却，且不提前 1000ms 截断）
+        if (hexIds.Contains("hex_g_mirror_symmetry") && items.Count >= 2)
+        {
+            var left = items[0];
+            var right = items[^1];
+            double maxCrit = Math.Max(left.GetAttribute("CritChance"), right.GetAttribute("CritChance"));
+            if (left.GetAttribute("CritChance") < maxCrit)
+                left.ModifyAttribute("CritChance", "Add", maxCrit - left.GetAttribute("CritChance"), DurationTarget.Combat);
+            if (right.GetAttribute("CritChance") < maxCrit)
+                right.ModifyAttribute("CritChance", "Add", maxCrit - right.GetAttribute("CritChance"), DurationTarget.Combat);
+
+            ApplyMirrorSymmetryCooldown(left, right, isAuraLayer: false);
         }
     }
 }

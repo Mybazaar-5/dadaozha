@@ -53,7 +53,9 @@ public sealed class V12CombatFrameParityTests
             extraAttrs: new() { ["AmmoMax"] = 1, ["DamageAmount"] = 10 });
         gun.StartSlot = 0;
 
-        // 2. 1200ms 时仅对最左侧（已空弹的 gun）施加 1000ms Haste 与 2000ms Charge（均应在 Ammo==0 期间归零进度且 Haste 计时正常消耗，同时不误充能 reloader）
+        // 2. 1200ms 时仅对最左侧（已空弹的 gun）施加 1000ms Haste 与 2000ms Charge：
+        //    对齐现行官方规则（Conditionals.ChargePriorities / Bug-06）：空弹药但带冷却的物品合法接受 Charge 并保留满额进度待装填，
+        //    期间自然冷却停走、不开火，且 Haste 计时正常倒计时（同时不误充能 reloader）
         var helper = CreateSimpleActiveItem(
             "ammo_helper",
             cooldownMs: 1200,
@@ -91,7 +93,7 @@ public sealed class V12CombatFrameParityTests
             extraAttrs: new() { ["AmmoMax"] = 1 });
         helper.StartSlot = 1;
 
-        // 3. 2500ms 时为 gun 补弹 1 发：因为缺弹期间已重置冷却进度为 0 且 Haste 已消耗完毕，gun 需从 0 读条完整 1000ms 才能开第 2 枪
+        // 3. 2500ms 时为 gun 补弹 1 发：由于缺弹期间保留了 Charge 充能进度，补弹后下一帧应立刻打出第 2 枪
         var reloader = CreateSimpleActiveItem(
             "late_reloader",
             cooldownMs: 2500,
@@ -114,14 +116,14 @@ public sealed class V12CombatFrameParityTests
         Assert.Equal(2, gunFires.Count);
         Assert.Equal(950, gunFires[0].TimeMs);
 
-        // 1300ms 时（缺弹期）冷却进度必须已被清零，且 Haste 正在正常倒计时（< 1000ms）
+        // 1300ms 时（缺弹期）已接受的 Charge 进度必须完整保留（且未在空弹时偷跑开火），同时 Haste 正在正常倒计时（< 1000ms）
         var snap1300 = res.Timeline.First(t => t.TimeMs == 1300).Cards.First(c => c.InstanceId == gun.InstanceId);
         Assert.Equal(0, snap1300.Ammo);
-        Assert.Equal(0f, snap1300.Progress01);
+        Assert.True(snap1300.Progress01 >= 0.99f, $"对齐 Bug-06 官服规则：空弹期间接受 Charge 应保留进度待装填，实际 Progress01={snap1300.Progress01}");
         Assert.True(snap1300.HasteMs < 1000 && snap1300.HasteMs > 0, $"缺弹期间 Haste 应正常扣减，实际 {snap1300.HasteMs}ms");
 
-        // 2480ms 补弹后，gun 不能瞬间利用滞留 Charge 开火，必须在 >= 3400ms 完成完整 1000ms 冷却后才开第 2 枪
-        Assert.True(gunFires[1].TimeMs >= 3400, $"缺弹重置冷却后补弹不应残留旧充能，实际第 2 枪时间 {gunFires[1].TimeMs}ms");
+        // 2450ms 补弹后，gun 利用滞留的 Charge 进度在下一帧（2450~2550ms）即刻打出第 2 枪
+        Assert.InRange(gunFires[1].TimeMs, 2450, 2550);
     }
 
     [Fact]

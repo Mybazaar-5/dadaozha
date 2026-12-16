@@ -71,11 +71,11 @@ public sealed class PvpGhostPool : IDisposable
         CustomRunRuleSet? rules,
         bool hasTrueCustomCardInRun,
         ServerModHost? modHost)
-        => ServerModHost.ResolveEffectiveGhostPoolPartition(rules, rules?.SelectedModIds, hasTrueCustomCardInRun, modHost);
+        => ServerModHost.ResolveEffectiveGhostPoolPartitionForSelection(rules, BazaarCore.Mods.RunContentSelection.FromRules(rules), hasTrueCustomCardInRun, modHost);
 
-    /// <summary>D3-P1-12（合流胶水 #5）：统一有效 Mod 集哈希，直接委托单一权威函数 ServerModHost.ComputeEffectiveModSetHash。</summary>
+    /// <summary>D3-P1-12（合流胶水 #5）：统一有效 Mod 集哈希，直接委托单一权威函数 ServerModHost.ComputeEffectiveModSetHashForSelection。</summary>
     public static string ComputeEffectiveModHashLocal(IReadOnlyList<string>? selectedModIds, ServerModHost? modHost)
-        => ServerModHost.ComputeEffectiveModSetHash(selectedModIds, modHost);
+        => ServerModHost.ComputeEffectiveModSetHashForSelection(BazaarCore.Mods.RunContentSelection.FromModIds(selectedModIds), modHost);
 
     private static readonly string[] ValidFallbackEnchantments =
     [

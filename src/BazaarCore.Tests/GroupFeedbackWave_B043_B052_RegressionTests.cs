@@ -124,58 +124,39 @@ public sealed class GroupFeedbackWave_B043_B052_RegressionTests
     }
 
     [Fact]
-    public void B049_TravelAgent_DealsBothSteps_AndNeverSpawnsOnceAllTicketsExpiredAtDay10Plus()
+    public void B049_TravelAgent_DealsBothSteps_AndAllThreeTicketsStayAvailableAcrossDaysAndEndless()
     {
+        // v17.3 门票新规（一票进一次）：全部 3 张探险门票永不过期，Day 10+ 与无尽模式买到新票后次日均可再度进房
         Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(9, 5));
         Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(10, 0));
-        Assert.False(CardPool.HasAnyUnexpiredExpeditionTicket(10, 1));
-        Assert.False(CardPool.HasAnyUnexpiredExpeditionTicket(12, 2));
+        Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(10, 1));
+        Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(12, 2));
 
-        var (run4, eng4) = CreateRun(hero: EHero.Vanessa, day: 4, hour: 2, gold: 80, seed: 88409);
-        var shop4 = new ShopEngine(run4, Shared.Pool, Shared.Repo);
-        shop4.DealEncounterShelf(CardPool.TravelAgentEncounterId, isReroll: false);
-        run4.State = ERunState.Encounter;
-        run4.CurrentEncounterId = CardPool.TravelAgentEncounterId;
-
-        var stepTemplateIds = run4.SelectionSet
-            .Select(id => run4.Cards[id].TemplateId.ToString())
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        Assert.Contains(CardPool.TravelAgentSurpriseMeStepId, stepTemplateIds);
-        Assert.Contains(CardPool.TravelAgentBrowseAllStepId, stepTemplateIds);
-
-        var browseStep = run4.SelectionSet
-            .Select(id => run4.Cards[id])
-            .First(c => string.Equals(c.TemplateId.ToString(), CardPool.TravelAgentBrowseAllStepId, StringComparison.OrdinalIgnoreCase));
-        Assert.Null(eng4.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(browseStep.InstanceId) }).Error);
-
-        var dealtTickets = run4.SelectionSet
-            .Select(id => run4.Cards[id].TemplateId.ToString())
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        Assert.Contains(CardPool.CrashSiteExpeditionTicketId, dealtTickets);
-        Assert.Contains(CardPool.JungleExpeditionTicketId, dealtTickets);
-        Assert.Contains(CardPool.TinyWorldExpeditionTicketId, dealtTickets);
-
-        var boostedRules = new CustomRunRuleSet();
-        var prop = typeof(CustomRunRuleSet).GetProperty("EventExpeditionAgent");
-        if (prop != null)
+        foreach (uint testDay in new uint[] { 4, 10, 12 })
         {
-            var targetType = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
-            prop.SetValue(boostedRules, Convert.ChangeType(8.0, targetType));
-        }
+            var (run, eng) = CreateRun(hero: EHero.Vanessa, day: testDay, hour: 2, gold: 80, seed: 88400 + (int)testDay);
+            var shop = new ShopEngine(run, Shared.Pool, Shared.Repo);
+            shop.DealEncounterShelf(CardPool.TravelAgentEncounterId, isReroll: false);
+            run.State = ERunState.Encounter;
+            run.CurrentEncounterId = CardPool.TravelAgentEncounterId;
 
-        foreach (uint expiredDay in new uint[] { 10, 12 })
-        {
-            var (expiredRun, _) = CreateRun(hero: EHero.Vanessa, day: expiredDay, hour: 2, seed: 88500 + (int)expiredDay, rules: boostedRules);
-            var expiredShop = new ShopEngine(expiredRun, Shared.Pool, Shared.Repo, boostedRules);
-            for (int i = 0; i < 250; i++)
-            {
-                expiredRun.VisitedDayEncounterIds.Clear();
-                expiredRun.VisitedSingleSpawnEncounterIds.Clear();
-                expiredShop.DealHourEncounters();
-                Assert.DoesNotContain(
-                    expiredRun.SelectionSet,
-                    id => string.Equals(expiredRun.Cards[id].TemplateId.ToString(), CardPool.TravelAgentEncounterId, StringComparison.OrdinalIgnoreCase));
-            }
+            var stepTemplateIds = run.SelectionSet
+                .Select(id => run.Cards[id].TemplateId.ToString())
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(CardPool.TravelAgentSurpriseMeStepId, stepTemplateIds);
+            Assert.Contains(CardPool.TravelAgentBrowseAllStepId, stepTemplateIds);
+
+            var browseStep = run.SelectionSet
+                .Select(id => run.Cards[id])
+                .First(c => string.Equals(c.TemplateId.ToString(), CardPool.TravelAgentBrowseAllStepId, StringComparison.OrdinalIgnoreCase));
+            Assert.Null(eng.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(browseStep.InstanceId) }).Error);
+
+            var dealtTickets = run.SelectionSet
+                .Select(id => run.Cards[id].TemplateId.ToString())
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(CardPool.CrashSiteExpeditionTicketId, dealtTickets);
+            Assert.Contains(CardPool.JungleExpeditionTicketId, dealtTickets);
+            Assert.Contains(CardPool.TinyWorldExpeditionTicketId, dealtTickets);
         }
     }
 

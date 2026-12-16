@@ -197,37 +197,37 @@ internal sealed partial class CustomGameplayUI
     }
 
     /// <summary>
-    /// 响应主大厅 7 大模式与预设原生直达选择，同步服务端 /custom-rules/me/mode/{id} 或 /preset/{id} 并回退 /custom-rules/me。
+    /// 响应主大厅快捷模式条选择核心玩法：保留玩家已设置的无尽开关、爽玩节奏档位与词条，统一走 /custom-rules/me 同步服务端。
     /// </summary>
     internal void ApplyQuickModeFromNativeLobby(string quickId, string modeId, string presetId, string titleZh)
     {
         _normalRules.EnsureCollections();
-        _normalRules.ApplyLocalPresetDefaults(presetId, modeId);
+        _normalRules.ApplyCoreModeSelection(modeId);
         _normalBuf.SyncFromRules(_normalRules);
 
         // D4-P1-4：进入 Task.Run 前在主线程先深拷贝不可变规则快照，禁止后台直接访问可变 _normalRules
         var rulesSnapshot = _normalRules.Clone();
+        string combinedSummary = FormatCombinedModeSummaryZh(rulesSnapshot);
         _rulesVersion++;
         MarkHudDirty();
-        SetStatus($"正在同步下局玩法模式「{titleZh}」...", isError: false);
-        ShowToastBanner($"正在切换下局玩法：【{titleZh}】...");
+        SetStatus($"正在同步下局玩法「{combinedSummary}」...", isError: false);
+        ShowToastBanner($"正在切换下局玩法：【{combinedSummary}】...");
 
         _ = Task.Run(async () =>
         {
-            NameAuth.HttpJsonResponse resp;
-            if (!string.Equals(modeId, "Standard", StringComparison.OrdinalIgnoreCase))
-            {
-                resp = await NameAuth.PostJsonAsync($"/custom-rules/me/mode/{Uri.EscapeDataString(modeId)}", new { presetId, modeId }).ConfigureAwait(false);
-            }
-            else
-            {
-                resp = await NameAuth.PostJsonAsync($"/custom-rules/me/preset/{Uri.EscapeDataString(presetId)}", new { presetId, modeId }).ConfigureAwait(false);
-            }
-
-            // 向后兼容旧服务端：若快捷端点不存在则回退 PUT /custom-rules/me（使用主线程不可变快照）
+            // 优先 PUT /custom-rules/me 提交完整组合快照，确保已选的无尽模式、爽玩增强与词条完整保留；
+            // 仅在旧服务端不支持时回退快捷端点。
+            var resp = await NameAuth.PutJsonAsync("/custom-rules/me", rulesSnapshot).ConfigureAwait(false);
             if (!resp.Ok && (resp.StatusCode == 404 || resp.StatusCode == 405))
             {
-                resp = await NameAuth.PutJsonAsync("/custom-rules/me", rulesSnapshot).ConfigureAwait(false);
+                if (!string.Equals(modeId, "Standard", StringComparison.OrdinalIgnoreCase))
+                {
+                    resp = await NameAuth.PostJsonAsync($"/custom-rules/me/mode/{Uri.EscapeDataString(modeId)}", new { presetId = rulesSnapshot.PresetId, modeId }).ConfigureAwait(false);
+                }
+                else
+                {
+                    resp = await NameAuth.PostJsonAsync($"/custom-rules/me/preset/{Uri.EscapeDataString(rulesSnapshot.PresetId)}", new { presetId = rulesSnapshot.PresetId, modeId }).ConfigureAwait(false);
+                }
             }
 
             string serverNoticeZh = null;
@@ -253,9 +253,10 @@ internal sealed partial class CustomGameplayUI
                         _normalRules.NormalizeBounds();
                         _normalBuf.SyncFromRules(_normalRules);
                     }
+                    string finalSummary = FormatCombinedModeSummaryZh(_normalRules);
                     string noticeSuffix = string.IsNullOrWhiteSpace(serverNoticeZh) ? string.Empty : $"（{Truncate(serverNoticeZh.Trim(), 42)}）";
-                    SetStatus($"已切换下局玩法「{titleZh}」并同步服务端（下局生效）{noticeSuffix}", isError: false);
-                    ShowToastBanner($"已切换下局玩法：【{titleZh}】（下局生效）{noticeSuffix}");
+                    SetStatus($"已切换下局玩法「{finalSummary}」（下局生效）{noticeSuffix}", isError: false);
+                    ShowToastBanner($"已切换下局玩法：【{finalSummary}】（下局生效）{noticeSuffix}");
                 }
                 else
                 {

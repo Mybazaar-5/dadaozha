@@ -129,6 +129,9 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
     private static FieldInfo _previewCardDataField;
     private static FieldInfo _previewClientCardField;
     private static FieldInfo _previewCardImageField;
+    private static FieldInfo _previewItemAspectFitterField;
+    private static MethodInfo _previewItemResizeMethod;
+    private static MethodInfo _previewBaseUpdateOffsetMethod;
     private static FieldInfo _previewEncounterPortraitField;
     private static FieldInfo _encounterPortraitRendererField;
     private static FieldInfo _encounterAnimatedPortraitField;
@@ -1165,6 +1168,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             _previewCardDataField = AccessTools.Field(previewBase, "_cardData");
             _previewClientCardField = AccessTools.Field(previewBase, "_clientCard");
             _previewCardImageField = AccessTools.Field(previewBase, "_cardImage");
+            _previewBaseUpdateOffsetMethod = AccessTools.Method(previewBase, "UpdateOffset", Type.EmptyTypes);
 
             // P0-26：必须显式指定 4 参类型数组防止 CardPreviewBase.SetUp 双重载引发 AmbiguousMatchException
             var tCardBaseType = GameInspector.FindTypeSafe("BazaarGameShared.Domain.Cards.TCardBase");
@@ -1180,6 +1184,14 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                     optional: true,
                     label: "Visual.P3.CardPreviewBase.SetUp(4)");
             }
+
+            patcher.TryPatch(
+                previewBase,
+                "CreateTooltipData",
+                Type.EmptyTypes,
+                postfix: AccessTools.Method(typeof(CustomContentVisualModule), nameof(CardPreviewBaseCreateTooltipDataPostfix)),
+                optional: true,
+                label: "Visual.P3.CardPreviewBase.CreateTooltipData");
         }
 
         var previewItem = GameInspector.FindTypeSafe("TheBazaar.UI.CardPreviewItem");
@@ -1187,6 +1199,8 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         {
             _previewItemType = previewItem;
             _previewItemMaterialField = AccessTools.Field(previewItem, "_cardMaterial");
+            _previewItemAspectFitterField = AccessTools.Field(previewItem, "_aspectRatioFitter");
+            _previewItemResizeMethod = AccessTools.Method(previewItem, "Resize", Type.EmptyTypes);
             patcher.TryPatch(
                 previewItem,
                 "UpdateCardImageMaterial",
@@ -1194,6 +1208,13 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
                 postfix: AccessTools.Method(typeof(CustomContentVisualModule), nameof(CardPreviewItemPostfix)),
                 optional: true,
                 label: "Visual.P3.CardPreviewItem.UpdateCardImageMaterial");
+            patcher.TryPatch(
+                previewItem,
+                "Resize",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(CustomContentVisualModule), nameof(CardPreviewItemResizePrefix)),
+                optional: true,
+                label: "Visual.P3.CardPreviewItem.Resize");
         }
 
         var previewSkill = GameInspector.FindTypeSafe("TheBazaar.UI.CardPreviewSkill");
@@ -2756,6 +2777,11 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         __state = null;
         try
         {
+            if (Historical.HistoricalPreviewRegistry.IsMarked(__instance)
+                || Historical.HistoricalPreviewRegistry.IsMarked(__2))
+            {
+                return;
+            }
             PreviewCardContext ctx = null;
             if (__2 != null && PreviewContextMap.TryGetValue(__2, out var fromInst))
             {
@@ -2836,6 +2862,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
             ag.HostController = previewComp;
             if (_previewItemType != null && _previewItemType.IsInstanceOfType(previewComp))
             {
+                ApplyPreviewSizeOverrideOnItem(previewComp, triggerResize: true);
                 ag.SetContext(BuildQueryFromPreview(previewComp, CardVisualTarget.ItemArt));
                 TryApplyPreviewItemVisual(previewComp, ag, ag.Epoch, triggerSyncIfMissing: false);
             }
@@ -2852,11 +2879,134 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         });
     }
 
+    /// <summary>
+    /// 历史版本/补丁改尺寸（如 Eagle Sigil 12.0 Medium->Small）的 2D 预览 Tooltip 尺寸与比例对齐：
+    /// 仅覆写实例 _clientCard.Size（绝不污染共享模板 _cardData），并校准 CardPreviewItem 宽高比。
+    /// </summary>
+    private static void CardPreviewBaseCreateTooltipDataPostfix(Component __instance)
+    {
+        try
+        {
+            if (__instance == null || Historical.HistoricalPreviewRegistry.IsMarked(__instance)) return;
+            if (!TryResolvePreviewSizeOverride(__instance, out BazaarGameShared.Domain.Core.Types.ECardSize overrideSize))
+            {
+                return;
+            }
+
+            if (_previewClientCardField?.GetValue(__instance) is BazaarGameClient.Domain.Models.Cards.Card clientCard
+                && clientCard != null
+                && clientCard.Size != overrideSize)
+            {
+                clientCard.Size = overrideSize;
+            }
+
+            if (_previewItemType != null && _previewItemType.IsInstanceOfType(__instance))
+            {
+                ApplyPreviewItemAspectRatio(__instance, overrideSize);
+                _previewBaseUpdateOffsetMethod?.Invoke(__instance, null);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(CardPreviewBaseCreateTooltipDataPostfix), ex);
+        }
+    }
+
+    /// <summary>
+    /// 在 CardPreviewItem.Resize() 依 _aspectRatioFitter.aspectRatio 定位前注入覆盖尺寸比例，
+    /// 无覆盖时按 _cardData.Size 还原默认比例防止对象池复用串比例。
+    /// </summary>
+    private static void CardPreviewItemResizePrefix(Component __instance)
+    {
+        try
+        {
+            if (__instance == null || Historical.HistoricalPreviewRegistry.IsMarked(__instance)) return;
+            ApplyPreviewSizeOverrideOnItem(__instance, triggerResize: false);
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(CardPreviewItemResizePrefix), ex);
+        }
+    }
+
+    private static void ApplyPreviewSizeOverrideOnItem(Component previewComp, bool triggerResize)
+    {
+        if (previewComp == null) return;
+        if (TryResolvePreviewSizeOverride(previewComp, out var overrideSize))
+        {
+            if (_previewClientCardField?.GetValue(previewComp) is BazaarGameClient.Domain.Models.Cards.Card cc && cc != null)
+            {
+                cc.Size = overrideSize;
+            }
+            ApplyPreviewItemAspectRatio(previewComp, overrideSize);
+            if (triggerResize)
+            {
+                _previewItemResizeMethod?.Invoke(previewComp, null);
+            }
+            return;
+        }
+
+        // 无覆盖时若组件来自对象池复用，确保按原版 _cardData.Size 还原默认宽高比
+        object cardData = _previewCardDataField?.GetValue(previewComp);
+        if (cardData is BazaarGameShared.Domain.Cards.TCardBase tpl)
+        {
+            ApplyPreviewItemAspectRatio(previewComp, tpl.Size);
+        }
+    }
+
+    private static bool TryResolvePreviewSizeOverride(
+        Component previewComp,
+        out BazaarGameShared.Domain.Core.Types.ECardSize parsedSize)
+    {
+        parsedSize = BazaarGameShared.Domain.Core.Types.ECardSize.Medium;
+        if (previewComp == null) return false;
+
+        var query = BuildQueryFromPreview(previewComp, CardVisualTarget.ItemArt);
+        string rawSize = null;
+
+        if (LocalizationOverlayModule.Instance != null
+            && LocalizationOverlayModule.Instance.TryResolveCardMetadata(query.InstanceId, query.CustomCardId, query.TemplateId, out var ov)
+            && !string.IsNullOrWhiteSpace(ov?.SizeOverride))
+        {
+            rawSize = ov.SizeOverride;
+        }
+        else if (Instance != null
+            && Instance.TryResolveVisual(in query, out var binding)
+            && !string.IsNullOrWhiteSpace(binding?.SizeOverride))
+        {
+            rawSize = binding.SizeOverride;
+        }
+
+        if (string.IsNullOrWhiteSpace(rawSize)) return false;
+        return Enum.TryParse(rawSize.Trim(), ignoreCase: true, out parsedSize);
+    }
+
+    private static void ApplyPreviewItemAspectRatio(Component previewItem, BazaarGameShared.Domain.Core.Types.ECardSize size)
+    {
+        if (previewItem == null) return;
+        AspectRatioFitter fitter = _previewItemAspectFitterField?.GetValue(previewItem) as AspectRatioFitter;
+        if (fitter == null && !previewItem.TryGetComponent(out fitter)) return;
+        if (fitter == null) return;
+
+        // 巴扎 1/2/3 格标准 2D 卡面宽高比：Small=1:2(0.5), Medium=2:2(1.0), Large=3:2(1.5)
+        float targetRatio = size switch
+        {
+            BazaarGameShared.Domain.Core.Types.ECardSize.Small => 0.5f,
+            BazaarGameShared.Domain.Core.Types.ECardSize.Large => 1.5f,
+            _ => 1.0f,
+        };
+        if (Mathf.Abs(fitter.aspectRatio - targetRatio) > 0.005f)
+        {
+            fitter.aspectRatio = targetRatio;
+        }
+    }
+
     private static void CardPreviewItemPrefix(Component __instance)
     {
         try
         {
             if (__instance == null || Instance == null) return;
+            if (Historical.HistoricalPreviewRegistry.IsMarked(__instance)) return;
             var agent = GetOrAddAgent(__instance);
             agent.HostController = __instance;
             agent.SetContext(BuildQueryFromPreview(__instance, CardVisualTarget.ItemArt));
@@ -2872,6 +3022,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         try
         {
             if (__instance == null || Instance == null) return;
+            if (Historical.HistoricalPreviewRegistry.IsMarked(__instance)) return;
             var agent = GetOrAddAgent(__instance);
             agent.HostController = __instance;
             var query = BuildQueryFromPreview(__instance, CardVisualTarget.ItemArt);
@@ -2986,6 +3137,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         try
         {
             if (__instance == null || Instance == null) return;
+            if (Historical.HistoricalPreviewRegistry.IsMarked(__instance)) return;
             var agent = GetOrAddAgent(__instance);
             agent.HostController = __instance;
             agent.SetContext(BuildQueryFromPreview(__instance, CardVisualTarget.SkillIcon));
@@ -3001,6 +3153,7 @@ internal sealed class CustomContentVisualModule : IBuiltInPatchModule, ICardVisu
         try
         {
             if (__instance == null || Instance == null) return;
+            if (Historical.HistoricalPreviewRegistry.IsMarked(__instance)) return;
             var agent = GetOrAddAgent(__instance);
             agent.HostController = __instance;
             var query = BuildQueryFromPreview(__instance, CardVisualTarget.SkillIcon);

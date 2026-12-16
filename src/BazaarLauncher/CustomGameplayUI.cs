@@ -101,7 +101,9 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
     private bool HasAnyEscapableModalOpen()
     {
-        return BazaarLauncher.Modules.QoLConvenienceModule.Instance?.IsFastChestSummaryOpen == true
+        return BazaarLauncher.Modules.Historical.HistoricalCompendiumModule.IsOpen
+            || BazaarLauncher.Modules.QoLConvenienceModule.Instance?.IsFastChestSummaryOpen == true
+            || _skillOverviewOpen
             || _isOpen
             || _showPreRunPrompt
             || SpIsPopupOpen();
@@ -262,6 +264,11 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
         {
             DismissOpeningPromptOnly();
         }
+        if (_skillOverviewOpen)
+        {
+            CloseSkillOverviewPanel();
+        }
+        _lastSkillOverflowKey = string.Empty;
 
         _lastPillKey = "";
         _lastInRunBadgeKey = "";
@@ -1616,11 +1623,25 @@ internal sealed partial class CustomGameplayUI : MonoBehaviour
 
     private bool TryConsumeEscapeForCustomModal()
     {
+        // 全屏原生「历史图鉴」在最顶层：三级 Esc（输入框失焦 -> 关闭抽屉/下拉 -> 关闭图鉴），绝不穿透原版暂停菜单
+        if (BazaarLauncher.Modules.Historical.HistoricalCompendiumModule.IsOpen
+            && BazaarLauncher.Modules.Historical.HistoricalCompendiumModule.Instance?.TryConsumeEscape() == true)
+        {
+            _lastEscConsumedFrame = Time.frameCount;
+            return true;
+        }
         // 极速开箱汇总弹窗（sortingOrder=535）在最顶层：Esc 仅关它，不误关 F8 主面板
         if (BazaarLauncher.Modules.QoLConvenienceModule.Instance?.IsFastChestSummaryOpen == true)
         {
             _lastEscConsumedFrame = Time.frameCount;
             BazaarLauncher.Modules.QoLConvenienceModule.Instance.CloseFastChestSummaryPopup();
+            return true;
+        }
+        // 全部技能总览弹窗开着时，Esc 优先仅关闭它
+        if (_skillOverviewOpen)
+        {
+            _lastEscConsumedFrame = Time.frameCount;
+            CloseSkillOverviewPanel();
             return true;
         }
         // 二级弹窗（分享码 / 收藏对手等）开着时，Esc 先只关它

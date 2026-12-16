@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Text;
 using BazaarGameShared.Domain.Core.Types;
@@ -861,6 +862,23 @@ internal static class ClientLifecycleTruth
             bool hasData = curCard != null || curData != null;
             if (!hasData) return;
 
+            bool isLocked = _ttcIsLockedField?.GetValue(ttc) is bool lk && lk;
+            // 原版 CardTooltipController.StartTooltipFadeOut 仅清空 _currentCard 而不清空 CurrentTooltipData；
+            // 若当前既未锁定详情，也没有任何存活 CardController 处于悬停/预览态（IsCursorOverCard || _cardState == 1），
+            // 说明这是空闲已隐藏面板而非异常卡透明，绝不可强拉 alpha=1 或误记自愈。
+            bool hasActiveCardIntent = isLocked;
+            if (!hasActiveCardIntent && curCard != null && Data.CardAndSkillLookup != null)
+            {
+                var intentCtrl = Data.CardAndSkillLookup.GetCardController(curCard);
+                if (IsUnityAlive(intentCtrl))
+                {
+                    EnsureHandles();
+                    int intentState = _ccCardStateField?.GetValue(intentCtrl) is int st ? st : 0;
+                    hasActiveCardIntent = intentCtrl.IsCursorOverCard || intentState == 1;
+                }
+            }
+            if (!hasActiveCardIntent) return;
+
             var model = _tpCardTooltipDataModelField?.GetValue(tp) as NodeSequenceDataModel;
             var seqProc = Data.SequenceProcessor;
             bool nodeActive = seqProc != null && model != null && seqProc.IsNodeActive(model);
@@ -869,7 +887,6 @@ internal static class ClientLifecycleTruth
             bool compCompleted = hasSpawned && ((_nscIsCompletedProp?.GetValue(spawnedComp) is bool c && c)
                 || (_nscIsCompletedBackingField?.GetValue(spawnedComp) is bool cb && cb));
             bool inPool = IsComponentInAssetPoolSafe(ttc);
-            bool isLocked = _ttcIsLockedField?.GetValue(ttc) is bool lk && lk;
             bool isLegendOnly = _ttcIsLegendTrayOnlyProp?.GetValue(ttc) is bool lo && lo;
             bool fadeOutActive = IsDotweenActiveSafe(_ttcFadeOutSeqField?.GetValue(ttc));
             bool fadeInActive = IsDotweenActiveSafe(_ttcFadeInSeqField?.GetValue(ttc));
@@ -1033,9 +1050,135 @@ internal static class ClientLifecycleTruth
         catch { }
     }
 
+    private const int FlightEventMemoryRingCapacity = 512;
+
+    private readonly struct FlightEventRecord
+    {
+        public readonly long Seq;
+        public readonly string TsUtc;
+        public readonly string Tag;
+        public readonly string Detail;
+        public readonly bool IsSelfHeal;
+
+        public FlightEventRecord(long seq, string tsUtc, string tag, string detail, bool isSelfHeal)
+        {
+            Seq = seq;
+            TsUtc = tsUtc;
+            Tag = tag;
+            Detail = detail;
+            IsSelfHeal = isSelfHeal;
+        }
+    }
+
+    private static readonly object _flightMemLock = new();
+    private static readonly FlightEventRecord[] _flightMemRing = new FlightEventRecord[FlightEventMemoryRingCapacity];
+    private static readonly Dictionary<string, int> _flightAllCountsByTag = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, int> _flightSelfHealCountsByTag = new(StringComparer.Ordinal);
+    private static long _flightMemSeq;
+    private static int _flightMemCount;
+    private static int _flightMemWriteIdx;
+    private static int _flightTotalSelfHealCount;
+    private static int _flightTotalEventCount;
+
+    /// <summary>
+    /// 判定飞行记录标签是否属于“运行期自愈/脱困事件”：
+    /// 主动触发的 L1 重置与启动标记记为观测事件（<c>false</c>），不误计入 0 自愈红牌；
+    /// 其余所有隐式自愈/兜底纠偏均记为 <c>true</c>，供 <c>GET /diag/self-heal</c> 精确暴露，消除磁盘日志仅记 Error 的盲区。
+    /// </summary>
+    internal static bool IsSelfHealFlightTag(string tag)
+    {
+        if (string.IsNullOrWhiteSpace(tag)) return false;
+        if (string.Equals(tag, "STARTUP", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(tag, "L1_LOCKS_RESET", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(tag, "L1_CLEAR_BUSY_FLAGS", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(tag, "L1_PICKER_FAST_EXIT", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(tag, "L1_XP_BAR_RESET", StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.Equals(tag, "L1_ITEM_DISABLE_POSE_RESET", StringComparison.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
     internal static void RecordFlightEvent(string tag, string detail)
     {
-        FlightRingBuffer.Record(tag, detail);
+        string cleanTag = string.IsNullOrWhiteSpace(tag) ? "EVT" : tag.Trim();
+        string cleanDetail = detail ?? string.Empty;
+        if (cleanDetail.Length > 280) cleanDetail = cleanDetail.Substring(0, 280);
+        bool isSelfHeal = IsSelfHealFlightTag(cleanTag);
+        string tsUtc = DateTime.UtcNow.ToString("O");
+
+        lock (_flightMemLock)
+        {
+            long seq = ++_flightMemSeq;
+            _flightTotalEventCount++;
+            _flightAllCountsByTag.TryGetValue(cleanTag, out int allCur);
+            _flightAllCountsByTag[cleanTag] = allCur + 1;
+
+            if (isSelfHeal)
+            {
+                _flightTotalSelfHealCount++;
+                _flightSelfHealCountsByTag.TryGetValue(cleanTag, out int healCur);
+                _flightSelfHealCountsByTag[cleanTag] = healCur + 1;
+            }
+
+            _flightMemRing[_flightMemWriteIdx] = new FlightEventRecord(seq, tsUtc, cleanTag, cleanDetail, isSelfHeal);
+            _flightMemWriteIdx = (_flightMemWriteIdx + 1) % FlightEventMemoryRingCapacity;
+            if (_flightMemCount < FlightEventMemoryRingCapacity)
+            {
+                _flightMemCount++;
+            }
+        }
+
+        FlightRingBuffer.Record(cleanTag, cleanDetail);
+    }
+
+    /// <summary>
+    /// 直读内存飞行环与精确自愈计数，供 <c>GameDriver</c> 的 <c>GET /diag/self-heal</c> 端点输出，
+    /// 彻底解决 BepInEx 磁盘日志仅记 Error 导致 Info/Warning 级自愈不可见的门禁盲区。
+    /// </summary>
+    internal static Dictionary<string, object> BuildSelfHealDiagSnapshot(long sinceSeq = 0, bool includeAll = false)
+    {
+        long lastSeq;
+        int totalSelfHeal;
+        int totalFlight;
+        Dictionary<string, int> countsByTag;
+        Dictionary<string, int> allCountsByTag;
+        List<Dictionary<string, object>> events;
+
+        lock (_flightMemLock)
+        {
+            lastSeq = _flightMemSeq;
+            totalSelfHeal = _flightTotalSelfHealCount;
+            totalFlight = _flightTotalEventCount;
+            countsByTag = new Dictionary<string, int>(_flightSelfHealCountsByTag, StringComparer.Ordinal);
+            allCountsByTag = new Dictionary<string, int>(_flightAllCountsByTag, StringComparer.Ordinal);
+            events = new List<Dictionary<string, object>>(_flightMemCount);
+
+            int startIdx = _flightMemCount == FlightEventMemoryRingCapacity ? _flightMemWriteIdx : 0;
+            for (int i = 0; i < _flightMemCount; i++)
+            {
+                var rec = _flightMemRing[(startIdx + i) % FlightEventMemoryRingCapacity];
+                if (rec.Seq <= sinceSeq) continue;
+                if (!includeAll && !rec.IsSelfHeal) continue;
+                events.Add(new Dictionary<string, object>
+                {
+                    ["seq"] = rec.Seq,
+                    ["tsUtc"] = rec.TsUtc,
+                    ["tag"] = rec.Tag,
+                    ["detail"] = rec.Detail,
+                    ["isSelfHeal"] = rec.IsSelfHeal,
+                });
+            }
+        }
+
+        return new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["lastSeq"] = lastSeq,
+            ["totalSelfHealCount"] = totalSelfHeal,
+            ["totalFlightEventCount"] = totalFlight,
+            ["countsByTag"] = countsByTag,
+            ["allCountsByTag"] = allCountsByTag,
+            ["events"] = events,
+        };
     }
 
     internal static void ResetPendingExperienceStorageBlockClock()
@@ -1206,11 +1349,21 @@ internal static class ClientLifecycleTruth
             if (xpDesync || hadCached)
             {
                 _pendingXpBlockedSinceSec = -1.0;
-                RecordFlightEvent(
-                    "XP_BAR_SYNCED",
-                    $"reason={reason} prev={prevCurrentXp} auth={authoritativeXp} hadCached={hadCached} forceUi={forceUpdateUi}");
-                BazaarLauncherPlugin.Log?.LogWarning(
-                    $"[ClientLifecycleTruth] 经验条陈旧待结算态已自愈对齐 (reason={reason}, s_currentXP: {prevCurrentXp} -> {authoritativeXp}, hadCached={hadCached}, forceUi={forceUpdateUi})");
+                // Data.Reset 属于 Layer 1 跨局显式根清理（清空上局遗留经验计数），不是运行期自愈，不误记入 0 自愈红牌。
+                if (string.Equals(reason, "Data.Reset", StringComparison.OrdinalIgnoreCase))
+                {
+                    RecordFlightEvent(
+                        "L1_XP_BAR_RESET",
+                        $"reason={reason} prev={prevCurrentXp} auth={authoritativeXp} hadCached={hadCached}");
+                }
+                else
+                {
+                    RecordFlightEvent(
+                        "XP_BAR_SYNCED",
+                        $"reason={reason} prev={prevCurrentXp} auth={authoritativeXp} hadCached={hadCached} forceUi={forceUpdateUi}");
+                    BazaarLauncherPlugin.Log?.LogWarning(
+                        $"[ClientLifecycleTruth] 经验条陈旧待结算态已自愈对齐 (reason={reason}, s_currentXP: {prevCurrentXp} -> {authoritativeXp}, hadCached={hadCached}, forceUi={forceUpdateUi})");
+                }
                 return true;
             }
         }

@@ -284,7 +284,7 @@ public static class PlannerEndpoints
                 dayBaseSlots[kv.Key.ToString()] = kv.Value;
 
             var ctxModEnv = modHost.ResolveRunModContext(
-                rules.SelectedModIds,
+                BazaarCore.Mods.RunContentSelection.FromRules(rules),
                 cardPool,
                 monsterPoolStore.SnapshotList(),
                 runtimeSnapshots.Current.ArchetypeIndex);
@@ -356,8 +356,13 @@ public static class PlannerEndpoints
                 ? Math.Clamp(parsedLimit, 1, 100)
                 : 40;
 
+            var accountRules = ruleStore.Get(auth.Principal.AccountId);
+            var catalogSelection = new BazaarCore.Mods.RunContentSelection(
+                SelectedModIds: selectedModIds.Count > 0 ? selectedModIds : accountRules.SelectedModIds,
+                HistoricalCardOverrides: accountRules.HistoricalCardOverrides,
+                HistoricalPresetId: accountRules.HistoricalPresetId);
             var modCtx = modHost.ResolveRunModContext(
-                selectedModIds,
+                catalogSelection,
                 cardPool,
                 monsterPoolStore.SnapshotList(),
                 runtimeSnapshots.Current.ArchetypeIndex);
@@ -374,7 +379,11 @@ public static class PlannerEndpoints
                     var allModIds = communityMods.ListCatalog(auth.Principal.AccountId, isAdmin: false, search: null)
                         .Select(m => m.ModId)
                         .ToList();
-                    allModsFallbackRepo = modHost.ResolveEffectiveRegistryForMods(allModIds).ActiveRepository;
+                    var fallbackSel = new BazaarCore.Mods.RunContentSelection(
+                        SelectedModIds: allModIds,
+                        HistoricalCardOverrides: accountRules.HistoricalCardOverrides,
+                        HistoricalPresetId: accountRules.HistoricalPresetId);
+                    allModsFallbackRepo = modHost.ResolveEffectiveRegistryForMods(fallbackSel).ActiveRepository;
                     return allModsFallbackRepo;
                 }
 
@@ -508,8 +517,12 @@ public static class PlannerEndpoints
                 return AuthError(auth);
 
             var selectedModIds = ParseCsv(ctx.Request.Query["selectedModIds"]);
+            var accountRules = ruleStore.Get(auth.Principal.AccountId);
             var modCtx = modHost.ResolveRunModContext(
-                selectedModIds,
+                new BazaarCore.Mods.RunContentSelection(
+                    SelectedModIds: selectedModIds.Count > 0 ? selectedModIds : accountRules.SelectedModIds,
+                    HistoricalCardOverrides: accountRules.HistoricalCardOverrides,
+                    HistoricalPresetId: accountRules.HistoricalPresetId),
                 cardPool,
                 monsterPoolStore.SnapshotList(),
                 runtimeSnapshots.Current.ArchetypeIndex);
@@ -530,8 +543,12 @@ public static class PlannerEndpoints
             {
                 var root = doc?.RootElement ?? default;
                 var selectedModIds = ReadOptionalStringList(root, "selectedModIds");
+                var accountRules = ruleStore.Get(auth.Principal.AccountId);
                 var modCtx = modHost.ResolveRunModContext(
-                    selectedModIds,
+                    new BazaarCore.Mods.RunContentSelection(
+                        SelectedModIds: selectedModIds ?? accountRules.SelectedModIds,
+                        HistoricalCardOverrides: accountRules.HistoricalCardOverrides,
+                        HistoricalPresetId: accountRules.HistoricalPresetId),
                     cardPool,
                     monsterPoolStore.SnapshotList(),
                     runtimeSnapshots.Current.ArchetypeIndex);
@@ -689,9 +706,12 @@ public static class PlannerEndpoints
                     PageSize = ReadOptionalInt(root, "pageSize") ?? 20,
                 };
                 var selectedModIds = ReadOptionalStringList(root, "selectedModIds");
-
+                var accountRules = ruleStore.Get(auth.Principal.AccountId);
                 var modCtx = modHost.ResolveRunModContext(
-                    selectedModIds,
+                    new BazaarCore.Mods.RunContentSelection(
+                        SelectedModIds: selectedModIds ?? accountRules.SelectedModIds,
+                        HistoricalCardOverrides: accountRules.HistoricalCardOverrides,
+                        HistoricalPresetId: accountRules.HistoricalPresetId),
                     cardPool,
                     monsterPoolStore.SnapshotList(),
                     runtimeSnapshots.Current.ArchetypeIndex);
@@ -1148,7 +1168,7 @@ public static class PlannerEndpoints
                         if (requestedAdds.Count > 0)
                         {
                             // 递归拉齐本服可用依赖 Mod，并跳过全服默认与不存在的 Mod
-                            var effReg = modHost.ResolveEffectiveRegistryForMods(requestedAdds);
+                            var effReg = modHost.ResolveEffectiveRegistryForMods(BazaarCore.Mods.RunContentSelection.FromModIds(requestedAdds));
                             var expandedIds = new List<string>();
                             foreach (var pkg in effReg.LoadedPackages)
                             {
@@ -1641,8 +1661,7 @@ public static class PlannerEndpoints
             return null;
 
         RunSnapshotSerializer.TryReadHeader(latest.Value.SnapshotJson, null, out var header);
-        var headerModIds = header?.CustomRules?.SelectedModIds;
-        var effReg = modHost.ResolveEffectiveRegistryForMods(headerModIds);
+        var effReg = modHost.ResolveEffectiveRegistryForMods(BazaarCore.Mods.RunContentSelection.FromRules(header?.CustomRules));
         if (!RunSnapshotSerializer.TryDeserialize(
                 latest.Value.SnapshotJson,
                 effReg.ActiveRepository,

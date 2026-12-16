@@ -37,10 +37,8 @@ LEGACY_JSONS = [
 # 与安卓端 build_companion_runtime.py::sample_names 严格对齐的内置样例 Mod 白名单；
 # 仅增量更新白名单内样例目录，绝不删除远端 <installRoot>/mods/ 下玩家自建或社区导入的 Mod。
 BUILTIN_SAMPLE_MODS = [
-    "bazaar-chronicles-sample",
     "clockwork-forge",
     "mirror-world",
-    "vanessa-anime-skin",
 ]
 
 
@@ -124,7 +122,8 @@ def main() -> int:
     parser.add_argument("--tag", default="", help="本次发版标签（用于备份命名）")
     parser.add_argument("--sync-gamedata", action="store_true", help="强制同步 GameData.db（大文件 ~45MB）")
     parser.add_argument("--sync-ghosts", action="store_true", help="强制同步 ghost_pool_balanced.jsonl（大文件 ~68MB）")
-    parser.add_argument("--skip-builtin-mods", action="store_true", help="跳过同步内置样例 Mod（mods/vanessa-anime-skin 等）")
+    parser.add_argument("--skip-builtin-mods", action="store_true", help="跳过同步内置样例 Mod（mods/mirror-world / clockwork-forge 等）")
+    parser.add_argument("--remove-retired-mod", action="append", default=[], help="可选：显式清理已退休的官方内置样例 Mod 目录名（仅删指定目录）")
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
@@ -147,7 +146,7 @@ def main() -> int:
     clean_legacy = bool(cfg.get("cleanLegacyJsonExports", True))
     extra_data_files = list(cfg.get(
         "syncDataFiles",
-        ["valid_card_ids.json", "translations/zh-CN.bytes", "translations/custom_zh_overlay.json"],
+        ["valid_card_ids.json", "translations/zh-CN.bytes", "translations/custom_zh_overlay.json", "historical_cards.pack"],
     ))
     # 防止旧版 ~/.bazaar-deploy.json 仅列 custom_zh_overlay.json 而漏同步基础词库 translations/zh-CN.bytes（~823KB，按 SHA-256 幂等跳过）
     if (
@@ -156,6 +155,13 @@ def main() -> int:
         and any(f.replace("\\", "/").lstrip("/").startswith("translations/") for f in extra_data_files)
     ):
         extra_data_files.insert(0, "translations/zh-CN.bytes")
+    # 历史博物馆数据包（~6.35MB，按 SHA-256 幂等跳过，并供远端客户端热更新载荷复用）
+    if (
+        not bool(cfg.get("skipHistoricalPack", False))
+        and "historical_cards.pack" not in extra_data_files
+        and (find_repo_root() / "dist" / "data" / "historical_cards.pack").is_file()
+    ):
+        extra_data_files.append("historical_cards.pack")
 
     root = find_repo_root()
     dist = root / "dist"
@@ -191,7 +197,7 @@ def main() -> int:
     # 1. Pre-check & backup remote state DB + ensure dirs
     print("[1/5] 备份远端数据库并准备目标目录...")
     backup_cmd = (
-        f"mkdir -p {q_root}/backups {q_root}/server {q_root}/data/translations {q_root}/mods {q_payload}/BepInEx/patchers && "
+        f"mkdir -p {q_root}/backups {q_root}/server {q_root}/data/translations {q_root}/mods {q_payload}/BepInEx/patchers {q_payload}/BepInEx/data && "
         f"if [ -f {q_root}/state/bazaar.db ]; then "
         f"cp -p {q_root}/state/bazaar.db {q_root}/backups/bazaar.db.pre{tag_part}-{stamp}; "
         f"echo 'Backed up state/bazaar.db'; "
@@ -235,7 +241,19 @@ def main() -> int:
         run_capture(scp_base + [str(local_f), f"{user}@{host}:{remote_f}"])
         print(f"  [SYNC] 已更新远端 {rel_posix}")
 
-    # 3.5 增量同步内置官方样例 Mod（vanessa-anime-skin / mirror-world / clockwork-forge 等）
+    # 3b. 将远端 data/historical_cards.pack 同步链接至客户端热更新 payload/BepInEx/data/，零重复上传
+    if (dist / "data" / "historical_cards.pack").is_file() and not bool(cfg.get("skipHistoricalPack", False)):
+        link_hist_cmd = (
+            f"if [ -f {q_root}/data/historical_cards.pack ]; then "
+            f"mkdir -p {q_payload}/BepInEx/data && "
+            f"(ln -f {q_root}/data/historical_cards.pack {q_payload}/BepInEx/data/historical_cards.pack 2>/dev/null "
+            f"|| cp -f {q_root}/data/historical_cards.pack {q_payload}/BepInEx/data/historical_cards.pack); "
+            f"echo 'Synced payload/BepInEx/data/historical_cards.pack'; "
+            f"fi"
+        )
+        run_capture(ssh_base + [link_hist_cmd])
+
+    # 3.5 增量同步内置官方样例 Mod（mirror-world / clockwork-forge 等）
     # 仅按目录原子更新白名单内样例，绝不触碰远端用户自建或社区导入的其他 Mod 目录。
     synced_builtin_mod_ids: list[str] = []
     if sync_builtin_mods:
@@ -285,6 +303,13 @@ def main() -> int:
             )
             run_capture(ssh_base + [install_mod_cmd])
             print(f"  [SYNC] 已更新远端内置样例 mods/{mod_name} ({local_mod_hash[:12]}...)")
+
+        for retired_name in (args.remove_retired_mod or []):
+            clean_retired = retired_name.strip().strip("/\\")
+            if not clean_retired or "/" in clean_retired or "\\" in clean_retired or ".." in clean_retired:
+                continue
+            q_retired = shlex.quote(f"{install_root}/mods/{clean_retired}")
+            run_capture(ssh_base + [f"if [ -d {q_retired} ]; then rm -rf {q_retired} && echo 'Removed retired builtin mod {clean_retired}'; fi"])
 
     # 4. Stop service, extract new server, clean legacy JSONs, restart
     print("[4/5] 停服替换服务端二进制、清理旧版废弃 JSON 并重启服务...")
@@ -339,15 +364,6 @@ def main() -> int:
         if got_h != exp_h:
             raise RuntimeError(f"远端 manifest 哈希不一致 {k}: got={got_h}, expected={exp_h}")
         print(f"  [PASS] manifest {k}: {got_h}")
-
-    if sync_builtin_mods and "vanessa-anime-skin" in synced_builtin_mod_ids:
-        vskins_url = health_url.rsplit("/healthz", 1)[0] + "/api/workshop/visual-skins"
-        raw_vs = run_capture(ssh_base + [f"curl -fsS {shlex.quote(vskins_url)}"]).strip()
-        vskins = json.loads(raw_vs)
-        pack_ids = [p.get("id") for p in vskins.get("packs", []) if isinstance(p, dict)]
-        if "vanessa-anime-skin" not in pack_ids:
-            raise RuntimeError(f"远端 /api/workshop/visual-skins 缺少 vanessa-anime-skin（当前={pack_ids}）")
-        print(f"  [PASS] visual-skins 可见性校验通过: {pack_ids}")
 
     print(f"[PASS] 远端服务更新并校验通过！serverVersion={manifest.get('serverVersion')}, hero8Items={health.get('hero8Items')}, leechesStartingTier={health.get('leechesStartingTier')}")
     return 0

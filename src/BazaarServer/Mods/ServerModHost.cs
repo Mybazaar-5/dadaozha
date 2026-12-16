@@ -70,11 +70,15 @@ public sealed class ServerModHost
     private volatile Dictionary<string, ModAssetEntry> _discoveredAssetsBySha256 = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _stateFilePath;
 
+    public const int IsolatedCacheCapacity = 32;
+
     private CardPool? _boundCardPool;
     private MonsterPoolStore? _boundMonsterStore;
     private CommunityModStore? _communityStore;
-    private readonly Dictionary<string, RunModContext> _runModContextCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, ModRegistry> _isolatedRegistryCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HistoricalCardCatalog _historicalCatalog;
+    private readonly HistoricalOverlayRepositoryBuilder _historicalOverlayBuilder;
+    private readonly BoundedLruCache<string, RunModContext> _runModContextLru = new(IsolatedCacheCapacity, StringComparer.OrdinalIgnoreCase);
+    private readonly BoundedLruCache<string, ModRegistry> _isolatedRegistryLru = new(IsolatedCacheCapacity, StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _effectiveModSetHashCache = new(StringComparer.OrdinalIgnoreCase);
     private string _cachedDefaultEffectiveModSetHash = string.Empty;
     private volatile string _allKnownModContentFingerprint = string.Empty;
@@ -170,7 +174,8 @@ public sealed class ServerModHost
         string stateDir,
         IReadOnlySet<string>? validVisualWhitelist = null,
         string? modsRootOverride = null,
-        string? zhOverlayPathOverride = null)
+        string? zhOverlayPathOverride = null,
+        HistoricalCardCatalog? historicalCatalogOverride = null)
     {
         ArgumentNullException.ThrowIfNull(rawBaseRepo);
         _rawBaseRepo = rawBaseRepo;
@@ -187,6 +192,8 @@ public sealed class ServerModHost
         _dataRoot = dataRoot;
         _modsRootDir = ResolveModsDirectory(dataRoot, modsRootOverride);
         _stateFilePath = Path.Combine(stateDir, "mods_state.json");
+        _historicalCatalog = historicalCatalogOverride ?? HistoricalCardCatalog.LoadDefault(dataRoot);
+        _historicalOverlayBuilder = new HistoricalOverlayRepositoryBuilder(_baseRepoWithOverlay, _historicalCatalog, IsolatedCacheCapacity);
 
         LoadHextechIconAssets();
         LoadEnabledStateFromDisk();
@@ -208,6 +215,10 @@ public sealed class ServerModHost
     public IReadOnlyList<ModPackage> DiscoveredPackages => _discoveredPackages;
     public int EnabledModCount => _registry.LoadedPackages.Count;
     public CommunityModStore? CommunityStore => _communityStore;
+    /// <summary>1.0.0+ 历史版本卡库目录（只读内存查询与虚拟 ModPackage 构造；严禁注入动态 GameData.db.zip）。</summary>
+    public HistoricalCardCatalog HistoricalCatalog => _historicalCatalog;
+    /// <summary>32 槽有界 LRU 浅克隆历史叠加仓库构建器（仅克隆被覆写 K 张卡，未改 3,400+ 原版模板零拷贝共享）。</summary>
+    public HistoricalOverlayRepositoryBuilder HistoricalOverlayBuilder => _historicalOverlayBuilder;
     /// <summary>覆盖全部已发现本地 Mod + 社区 Mod + 93 枚海克斯的稳定内容指纹（供 DynamicGameDataOverlayBuilder 缓存键使用）。</summary>
     public string AllKnownModContentFingerprint => _allKnownModContentFingerprint;
 
@@ -253,8 +264,9 @@ public sealed class ServerModHost
         lock (_gate)
         {
             _communityStore = communityStore;
-            _runModContextCache.Clear();
-            _isolatedRegistryCache.Clear();
+            _runModContextLru.InvalidateAll();
+            _isolatedRegistryLru.InvalidateAll();
+            _historicalOverlayBuilder.Invalidate();
             _effectiveModSetHashCache.Clear();
             RefreshAllKnownModContentFingerprintLocked();
         }
@@ -266,8 +278,9 @@ public sealed class ServerModHost
     {
         lock (_gate)
         {
-            _runModContextCache.Clear();
-            _isolatedRegistryCache.Clear();
+            _runModContextLru.InvalidateAll();
+            _isolatedRegistryLru.InvalidateAll();
+            _historicalOverlayBuilder.Invalidate();
             _effectiveModSetHashCache.Clear();
             RefreshAllKnownModContentFingerprintLocked();
         }
@@ -370,8 +383,9 @@ public sealed class ServerModHost
             _modCustomMutators = ExtractModCustomMutators(_registry.LoadedPackages);
 
             // 5. 同步刷新运行期 CardPool 与野怪池，并清空按房隔离缓存、有效 Mod 哈希缓存与动态库指纹
-            _runModContextCache.Clear();
-            _isolatedRegistryCache.Clear();
+            _runModContextLru.InvalidateAll();
+            _isolatedRegistryLru.InvalidateAll();
+            _historicalOverlayBuilder.Invalidate();
             _effectiveModSetHashCache.Clear();
             Volatile.Write(ref _cachedDefaultEffectiveModSetHash, ComputeEffectiveModSetHashFromPackages(_registry.LoadedPackages));
             RefreshAllKnownModContentFingerprintLocked();
@@ -506,20 +520,22 @@ public sealed class ServerModHost
     }
 
     /// <summary>
-    /// 按单局或锦标赛房间选中的 Mod ID 列表解析独立运行上下文（P0-18）：
+    /// 按单局或锦标赛房间内容选择（Mod 列表 + 历史版本卡覆写）解析独立运行上下文（Layer 1 单点收口）：
     /// 递归展开所有选中 Mod 的依赖闭包（兼容全局已启用 + 社区仓库 + 本地目录），
-    /// 统一交由隔离 <see cref="ModRegistry"/> 导出合并仓库、合并视觉绑定、合成词典、自定义词条/模式与运行时钩子，绝不污染全局。
+    /// 并叠加内存中组装的轻量虚拟历史包（sys_historical_overlay，位于原版基线之上、普通玩法 Mod 之下），
+    /// 统一交由 32 槽有界 LRU 缓存的隔离 <see cref="ModRegistry"/> 导出合并仓库、视觉绑定、词典、自定义词条/模式与运行时钩子，绝不污染全局。
     /// </summary>
     public RunModContext ResolveRunModContext(
-        IReadOnlyList<string>? selectedModIds,
+        RunContentSelection? selection,
         CardPool defaultPool,
         List<Data.MonsterTemplate> defaultMonsters,
         CardArchetypeIndex defaultArchetypeIndex)
     {
+        var effSelection = selection ?? RunContentSelection.Empty;
         lock (_gate)
         {
-            var isoRegistry = ResolveEffectiveRegistryLocked(selectedModIds, out string cacheKey, out bool isDefaultGlobal);
-            string effHash = ComputeEffectiveModSetHashFromPackages(isoRegistry.LoadedPackages);
+            var isoRegistry = ResolveEffectiveRegistryLocked(effSelection, out string cacheKey, out bool isDefaultGlobal);
+            string effHash = ComputeEffectiveModSetHashFromRegistryLocked(effSelection, isoRegistry);
 
             if (isDefaultGlobal)
             {
@@ -536,7 +552,7 @@ public sealed class ServerModHost
                     EffectiveModSetHash: effHash);
             }
 
-            if (_runModContextCache.TryGetValue(cacheKey, out var cached))
+            if (_runModContextLru.TryGet(cacheKey, out var cached))
                 return cached;
 
             var isoRepo = isoRegistry.ActiveRepository;
@@ -556,50 +572,78 @@ public sealed class ServerModHost
                 RuntimeContext: isoRegistry.RuntimeContext,
                 EffectiveModSetHash: effHash);
 
-            if (_runModContextCache.Count >= 16)
-                _runModContextCache.Clear();
-            _runModContextCache[cacheKey] = ctx;
+            _runModContextLru.Set(cacheKey, ctx);
             return ctx;
         }
     }
 
+    /// <summary>向后兼容转发重载（旧单测与纯 Mod ID 场景）；服务端业务代码应统一使用 <see cref="RunContentSelection.FromRules"/>。</summary>
+    public RunModContext ResolveRunModContext(
+        IReadOnlyList<string>? selectedModIds,
+        CardPool defaultPool,
+        List<Data.MonsterTemplate> defaultMonsters,
+        CardArchetypeIndex defaultArchetypeIndex)
+        => ResolveRunModContext(RunContentSelection.FromModIds(selectedModIds), defaultPool, defaultMonsters, defaultArchetypeIndex);
+
     /// <summary>
-    /// P0-18：双作用域同构解析有效 ModRegistry（全局已启用 + 递归展开 selectedModIds 依赖闭包，按包哈希缓存隔离实例）。
+    /// 双作用域同构解析有效 ModRegistry（全局已启用 + 递归展开 selectedModIds 依赖闭包 + 虚拟历史覆写包，32 槽有界 LRU 缓存）。
     /// </summary>
-    public ModRegistry ResolveEffectiveRegistryForMods(IReadOnlyList<string>? selectedModIds)
+    public ModRegistry ResolveEffectiveRegistryForMods(RunContentSelection? selection)
     {
         lock (_gate)
         {
-            return ResolveEffectiveRegistryLocked(selectedModIds, out _, out _);
+            return ResolveEffectiveRegistryLocked(selection ?? RunContentSelection.Empty, out _, out _);
         }
     }
 
+    /// <summary>向后兼容转发重载（纯 Mod ID 列表）。</summary>
+    public ModRegistry ResolveEffectiveRegistryForMods(IReadOnlyList<string>? selectedModIds)
+        => ResolveEffectiveRegistryForMods(RunContentSelection.FromModIds(selectedModIds));
+
     /// <summary>
-    /// P0-26：供观战端点与 /api/mods/active-bindings 使用的轻量只读 Mod 视图解析（零重建 CardPool/MonsterPool 开销，
-    /// 优先复用已缓存 <see cref="RunModContext"/> 的瞬态绑定与修订版本号）。
+    /// 供观战端点与 /api/mods/active-bindings 使用的轻量只读 Mod/历史视图解析（零重建 CardPool/MonsterPool 开销，
+    /// 优先复用已缓存 <see cref="RunModContext"/> 的瞬态绑定与修订版本号，EffectiveModSetHash 同步并入历史版本指纹）。
     /// </summary>
     public (ModRegistry Registry, GameDataRepository Repository, RunModContext? CachedContext, int TransientRevision, string EffectiveModSetHash) ResolveReadOnlyModView(
-        IReadOnlyList<string>? selectedModIds)
+        RunContentSelection? selection)
     {
+        var effSelection = selection ?? RunContentSelection.Empty;
         lock (_gate)
         {
-            var isoRegistry = ResolveEffectiveRegistryLocked(selectedModIds, out string cacheKey, out bool isDefaultGlobal);
-            string effHash = ComputeEffectiveModSetHashFromPackages(isoRegistry.LoadedPackages);
+            var isoRegistry = ResolveEffectiveRegistryLocked(effSelection, out string cacheKey, out bool isDefaultGlobal);
+            string effHash = ComputeEffectiveModSetHashFromRegistryLocked(effSelection, isoRegistry);
             RunModContext? cachedCtx = null;
             if (!isDefaultGlobal)
-                _runModContextCache.TryGetValue(cacheKey, out cachedCtx);
+                _runModContextLru.TryGet(cacheKey, out cachedCtx);
             int transientRev = cachedCtx?.VisualBindingsRevision ?? 0;
             var repo = isDefaultGlobal ? ActiveRepository : isoRegistry.ActiveRepository;
             return (isoRegistry, repo, cachedCtx, transientRev, effHash);
         }
     }
 
+    /// <summary>向后兼容转发重载（纯 Mod ID 列表）。</summary>
+    public (ModRegistry Registry, GameDataRepository Repository, RunModContext? CachedContext, int TransientRevision, string EffectiveModSetHash) ResolveReadOnlyModView(
+        IReadOnlyList<string>? selectedModIds)
+        => ResolveReadOnlyModView(RunContentSelection.FromModIds(selectedModIds));
+
     private ModRegistry ResolveEffectiveRegistryLocked(
-        IReadOnlyList<string>? selectedModIds,
+        RunContentSelection selection,
         out string cacheKey,
         out bool isDefaultGlobal)
     {
-        if (selectedModIds == null || selectedModIds.Count == 0)
+        var selectedModIds = selection.SelectedModIds;
+        bool hasHistorical = selection.HasHistoricalOverrides;
+        ModPackage? histPkg = null;
+        if (hasHistorical)
+        {
+            histPkg = _historicalCatalog.BuildVirtualModPackage(selection.HistoricalCardOverrides, _baseRepoWithOverlay);
+            if (histPkg != null && histPkg.VisualBindingsByCustomId.Count == 0 && histPkg.Patches.Count > 0)
+            {
+                ModLoader.BuildVisualBindings(histPkg);
+            }
+        }
+
+        if ((selectedModIds == null || selectedModIds.Count == 0) && histPkg == null)
         {
             cacheKey = "default";
             isDefaultGlobal = true;
@@ -609,7 +653,7 @@ public sealed class ServerModHost
         var closure = ResolveDependencyClosurePackagesLocked(selectedModIds);
         var globalIds = new HashSet<string>(_registry.LoadedPackages.Select(p => p.Manifest.Id), StringComparer.OrdinalIgnoreCase);
         bool hasAnyExtra = closure.Any(p => !globalIds.Contains(p.Manifest.Id));
-        if (!hasAnyExtra)
+        if (!hasAnyExtra && histPkg == null)
         {
             cacheKey = "default";
             isDefaultGlobal = true;
@@ -617,25 +661,43 @@ public sealed class ServerModHost
         }
 
         isDefaultGlobal = false;
-        cacheKey = ModSetHash + "|" + string.Join(",",
+        string modClosureKey = string.Join(",",
             closure.OrderBy(p => p.Manifest.Id, StringComparer.OrdinalIgnoreCase)
                    .Select(p => $"{p.Manifest.Id}:{p.PackageHash}"));
+        string histKeyPart = histPkg != null
+            ? ("|hist:" + selection.HistoricalFingerprint)
+            : string.Empty;
+        cacheKey = ModSetHash + "|" + modClosureKey + histKeyPart;
 
-        if (_isolatedRegistryCache.TryGetValue(cacheKey, out var cachedIso))
+        if (_isolatedRegistryLru.TryGet(cacheKey, out var cachedIso))
             return cachedIso;
+
+        List<ModPackage> effectivePackages;
+        if (histPkg != null)
+        {
+            effectivePackages = new List<ModPackage>(closure.Count + 1) { histPkg };
+            for (int i = 0; i < closure.Count; i++)
+            {
+                var pkg = closure[i];
+                if (!string.Equals(pkg.Manifest.Id, HistoricalCardCatalog.SyntheticModId, StringComparison.OrdinalIgnoreCase))
+                    effectivePackages.Add(pkg);
+            }
+        }
+        else
+        {
+            effectivePackages = closure;
+        }
 
         // P0-17/P0-18：房间隔离注册表严禁触碰全局静态 ModRuntimeHooks，统一从隔离注册表导出绑定/词典/机制
         var isoRegistry = ModRegistry.CreateIsolated(_baseRepoWithOverlay, _validVisualWhitelist);
         isoRegistry.LoadPackages(
-            closure,
-            sourceLabel: "room-isolated",
+            effectivePackages,
+            sourceLabel: histPkg != null ? "run-isolated-with-history" : "room-isolated",
             baseRepositoryOverride: _baseRepoWithOverlay,
             validVisualWhitelistOverride: _validVisualWhitelist,
             keepPreviousOnError: false);
 
-        if (_isolatedRegistryCache.Count >= 16)
-            _isolatedRegistryCache.Clear();
-        _isolatedRegistryCache[cacheKey] = isoRegistry;
+        _isolatedRegistryLru.Set(cacheKey, isoRegistry);
         return isoRegistry;
     }
 
@@ -687,15 +749,15 @@ public sealed class ServerModHost
     }
 
     /// <summary>
-    /// P0-18：统一从目标对局的有效隔离 ModRegistry（含递归依赖与两阶段 Patch 合并）收集实例级视觉绑定，
-    /// 并对每一条绑定（含社区 Mod 与全局 Mod）一律调用 BindToInstance(instanceId)！
+    /// P0-18：统一从目标对局的有效隔离 ModRegistry（含递归依赖、历史版本卡覆写与两阶段 Patch 合并）收集实例级视觉绑定，
+    /// 并对每一条绑定（含社区 Mod、历史覆写与全局 Mod）一律调用 BindToInstance(instanceId)！
     /// </summary>
     public Dictionary<string, CustomCardVisualBinding> CollectActiveVisualBindings(RunState? run)
     {
         var result = new Dictionary<string, CustomCardVisualBinding>(StringComparer.Ordinal);
         if (run == null) return result;
 
-        var effRegistry = ResolveEffectiveRegistryForMods(run.CustomRules?.SelectedModIds);
+        var effRegistry = ResolveEffectiveRegistryForMods(RunContentSelection.FromRules(run.CustomRules));
         void TryAddInstanceBinding(string? instanceId, string? customId)
         {
             if (string.IsNullOrWhiteSpace(instanceId) || string.IsNullOrWhiteSpace(customId))
@@ -704,6 +766,27 @@ public sealed class ServerModHost
             {
                 result[instanceId] = hexBinding;
                 return;
+            }
+            if (customId.StartsWith("hist:", StringComparison.OrdinalIgnoreCase))
+            {
+                int atIdx = customId.IndexOf('@', 5);
+                if (atIdx > 5 && atIdx + 1 < customId.Length)
+                {
+                    string histTid = customId[5..atIdx].Trim();
+                    string histState = customId[(atIdx + 1)..].Trim();
+                    var singleMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [histTid] = histState };
+                    var singlePkg = _historicalCatalog.BuildVirtualModPackage(singleMap, _baseRepoWithOverlay);
+                    if (singlePkg != null)
+                    {
+                        if (singlePkg.VisualBindingsByCustomId.Count == 0 && singlePkg.Patches.Count > 0)
+                            ModLoader.BuildVisualBindings(singlePkg);
+                        if (singlePkg.VisualBindingsByCustomId.TryGetValue(histTid, out var histBinding) && histBinding != null)
+                        {
+                            result[instanceId] = histBinding.BindToInstance(instanceId);
+                            return;
+                        }
+                    }
+                }
             }
             if (effRegistry.TryResolveVisualBinding(customId, out var binding, instanceId) && binding != null)
             {
@@ -844,10 +927,10 @@ public sealed class ServerModHost
         return fallback;
     }
 
-    /// <summary>P0-18：返回指定对局有效的全量模板级视觉目录（统一从递归依赖后的隔离 ModRegistry 导出，并自动合入内置系统海克斯绑定）。</summary>
+    /// <summary>P0-18：返回指定对局有效的全量模板级视觉目录（统一从递归依赖与历史版本覆写后的隔离 ModRegistry 导出，并自动合入内置系统海克斯绑定）。</summary>
     public IReadOnlyDictionary<string, CustomCardVisualBinding> GetVisualCatalogForRun(RunState? run)
     {
-        var modBindings = ResolveEffectiveRegistryForMods(run?.CustomRules?.SelectedModIds).VisualBindingsByCustomId;
+        var modBindings = ResolveEffectiveRegistryForMods(RunContentSelection.FromRules(run?.CustomRules)).VisualBindingsByCustomId;
         var merged = new Dictionary<string, CustomCardVisualBinding>(
             modBindings.Count + HextechAugmentCatalog.AllVisualBindingsByCustomId.Count,
             StringComparer.OrdinalIgnoreCase);
@@ -858,18 +941,26 @@ public sealed class ServerModHost
         return merged;
     }
 
-    /// <summary>P0-18：按指定选中 Mod 集导出同构合并后的四层本地化词典（递归展开依赖）。</summary>
+    /// <summary>按指定内容选择（Mod + 历史覆写）导出同构合并后的四层本地化词典。</summary>
+    public MergedLocalizationExport ExportMergedLocalizationForMods(RunContentSelection? selection)
+        => ResolveEffectiveRegistryForMods(selection).ExportMergedLocalization();
+
+    /// <summary>向后兼容转发重载（纯 Mod ID 列表）。</summary>
     public MergedLocalizationExport ExportMergedLocalizationForMods(IReadOnlyList<string>? selectedModIds)
-        => ResolveEffectiveRegistryForMods(selectedModIds).ExportMergedLocalization();
+        => ExportMergedLocalizationForMods(RunContentSelection.FromModIds(selectedModIds));
 
     public MergedLocalizationExport ExportMergedLocalization() => _registry.ExportMergedLocalization();
 
-    /// <summary>P0-22：返回全局 + 指定自选 Mod 的全部可用自定义突变词条。</summary>
-    public IReadOnlyList<MutatorMetadata> GetAllAvailableMutators(IReadOnlyList<string>? selectedModIds = null)
+    /// <summary>返回全局 + 指定内容选择的全部可用自定义突变词条。</summary>
+    public IReadOnlyList<MutatorMetadata> GetAllAvailableMutators(RunContentSelection? selection)
     {
-        var reg = ResolveEffectiveRegistryForMods(selectedModIds);
+        var reg = ResolveEffectiveRegistryForMods(selection);
         return MutatorCatalog.GetAll(reg.CustomMutatorsById);
     }
+
+    /// <summary>向后兼容转发重载（纯 Mod ID 列表）。</summary>
+    public IReadOnlyList<MutatorMetadata> GetAllAvailableMutators(IReadOnlyList<string>? selectedModIds = null)
+        => GetAllAvailableMutators(RunContentSelection.FromModIds(selectedModIds));
 
     /// <summary>P0-22：根据规则或显式模式 ID 解析已注册的自定义游戏模式定义。</summary>
     public CustomModeDefinition? ResolveActiveCustomMode(string? modeId, RunModContext? ctx = null)
@@ -882,6 +973,52 @@ public sealed class ServerModHost
     }
 
     /// <summary>
+    /// 规范化历史大版本预设幽灵池分区令牌：官方大版本预设返回 "hist:&lt;presetId&gt;"，自由散选返回 "hist:custom"。
+    /// </summary>
+    public static string ResolveHistoricalGhostPartitionToken(string? historicalPresetId)
+    {
+        if (string.IsNullOrWhiteSpace(historicalPresetId))
+            return "hist:custom";
+
+        var sb = new StringBuilder(historicalPresetId.Length);
+        foreach (char ch in historicalPresetId.Trim().ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(ch) || ch == '.' || ch == '_' || ch == '-')
+                sb.Append(ch);
+        }
+        string clean = sb.ToString().Trim('.', '_', '-');
+        return string.IsNullOrEmpty(clean) ? "hist:custom" : $"hist:{clean}";
+    }
+
+    /// <summary>
+    /// P0-30 单一权威纯函数（内容选择便捷重载）：计算对局有效幽灵池分区键。
+    /// 任何非空历史覆写绝不进入 "standard"：官方预设进 "hist:&lt;presetId&gt;"，自由散选进 "hist:custom"。
+    /// </summary>
+    public static string ResolveEffectiveGhostPoolPartitionForSelection(
+        RunContentSelection? selection,
+        bool isCustomRule,
+        ServerModHost? modHost)
+    {
+        var effSelection = selection ?? RunContentSelection.Empty;
+        string rulePart = isCustomRule ? "custom" : "standard";
+        string pureModHash12 = ComputeEffectiveModSetHashForSelection(RunContentSelection.FromModIds(effSelection.SelectedModIds), modHost);
+
+        if (!effSelection.HasHistoricalOverrides)
+        {
+            if (string.IsNullOrEmpty(pureModHash12))
+                return rulePart;
+            return rulePart == "standard" ? $"mod:{pureModHash12}" : $"mod:{pureModHash12}+{rulePart}";
+        }
+
+        string histPart = ResolveHistoricalGhostPartitionToken(effSelection.HistoricalPresetId);
+        if (string.IsNullOrEmpty(pureModHash12))
+            return rulePart == "standard" ? histPart : $"{histPart}+{rulePart}";
+        return rulePart == "standard"
+            ? $"mod:{pureModHash12}+{histPart}"
+            : $"mod:{pureModHash12}+{histPart}+{rulePart}";
+    }
+
+    /// <summary>
     /// P0-30 单一权威纯函数（便捷重载）：计算对局有效幽灵池分区键。
     /// 标准无玩法 Mod 局返回 "standard"；纯玩法 Mod 返回 "mod:&lt;hash12&gt;"；自定义规则+玩法 Mod 返回 "mod:&lt;hash12&gt;+custom"。
     /// </summary>
@@ -889,38 +1026,37 @@ public sealed class ServerModHost
         IReadOnlyList<string>? selectedModIds,
         bool isCustomRule,
         ServerModHost? modHost)
-    {
-        string rulePart = isCustomRule ? "custom" : "standard";
-        string modHash12 = ComputeEffectiveModSetHash(selectedModIds, modHost);
-        if (string.IsNullOrEmpty(modHash12))
-            return rulePart;
-        return rulePart == "standard" ? $"mod:{modHash12}" : $"mod:{modHash12}+{rulePart}";
-    }
+        => ResolveEffectiveGhostPoolPartitionForSelection(RunContentSelection.FromModIds(selectedModIds), isCustomRule, modHost);
 
     /// <summary>
-    /// P0-30 单一权威纯函数（完整重载）：统一结合 CustomRunRuleSet.ResolveGhostPoolPartition()、有效玩法 Mod 集哈希与局内自建卡标记。
+    /// P0-30 单一权威纯函数（完整内容选择入口）：统一结合 CustomRunRuleSet.ResolveGhostPoolPartition()、历史版本分级隔离、有效玩法 Mod 集哈希与局内自建卡标记。
+    /// 任何非空历史覆写严禁入 "standard" 池：官方大版本预设入 "hist:&lt;presetId&gt;"，自由散选入 "hist:custom"。
     /// </summary>
-    public static string ResolveEffectiveGhostPoolPartition(
+    public static string ResolveEffectiveGhostPoolPartitionForSelection(
         CustomRunRuleSet? rules,
-        IReadOnlyList<string>? selectedModIds,
+        RunContentSelection? selection,
         bool hasCustomCardInRun,
         ServerModHost? modHost)
     {
-        var effIds = selectedModIds ?? rules?.SelectedModIds;
+        var effSelection = selection ?? RunContentSelection.FromRules(rules);
         string rulePart;
         if (rules == null)
         {
             rulePart = "standard";
         }
-        else if (rules.SelectedModIds is { Count: > 0 })
+        else if ((rules.SelectedModIds is { Count: > 0 })
+            || (rules.HistoricalCardOverrides is { Count: > 0 })
+            || !string.IsNullOrWhiteSpace(rules.HistoricalPresetId))
         {
-            // P0-30 × P0-22：剥离 SelectedModIds 判定纯规则分区时必须保留单局隔离自定义突变词条，
-            // 避免「玩法 Mod + 该 Mod 自定义词条」被无参 CloneNormalized() 洗空词条而误判为 "standard" 混入 "mod:<hash12>"
+            // P0-30 × P0-22：剥离 SelectedModIds 与历史覆写判定纯规则分区时必须保留单局隔离自定义突变词条，
+            // 避免「玩法 Mod + 该 Mod 自定义词条」被无参 CloneNormalized() 洗空词条而误判为 "standard"
             IReadOnlyDictionary<string, MutatorMetadata>? effMutators = modHost != null
-                ? modHost.ResolveEffectiveRegistryForMods(effIds).CustomMutatorsById
+                ? modHost.ResolveEffectiveRegistryForMods(effSelection).CustomMutatorsById
                 : null;
             var rulesWithoutMods = rules.CloneNormalized(effMutators, preserveUnregisteredMutators: true);
             rulesWithoutMods.SelectedModIds.Clear();
+            rulesWithoutMods.HistoricalCardOverrides = null;
+            rulesWithoutMods.HistoricalPresetId = null;
             rulePart = rulesWithoutMods.ResolveGhostPoolPartition();
         }
         else
@@ -930,61 +1066,125 @@ public sealed class ServerModHost
         if (string.Equals(rulePart, "none", StringComparison.OrdinalIgnoreCase))
             return "none";
 
-        string modHash12 = ComputeEffectiveModSetHash(effIds, modHost);
-        if (hasCustomCardInRun && string.IsNullOrEmpty(modHash12))
+        string pureModHash12 = ComputeEffectiveModSetHashForSelection(RunContentSelection.FromModIds(effSelection.SelectedModIds), modHost);
+        if (hasCustomCardInRun && string.IsNullOrEmpty(pureModHash12))
             return "none";
 
-        if (string.IsNullOrEmpty(modHash12))
-            return rulePart;
+        if (!effSelection.HasHistoricalOverrides)
+        {
+            if (string.IsNullOrEmpty(pureModHash12))
+                return rulePart;
+
+            return string.Equals(rulePart, "standard", StringComparison.OrdinalIgnoreCase)
+                ? $"mod:{pureModHash12}"
+                : $"mod:{pureModHash12}+{rulePart}";
+        }
+
+        string histPart = ResolveHistoricalGhostPartitionToken(effSelection.HistoricalPresetId);
+        if (string.IsNullOrEmpty(pureModHash12))
+        {
+            return string.Equals(rulePart, "standard", StringComparison.OrdinalIgnoreCase)
+                ? histPart
+                : $"{histPart}+{rulePart}";
+        }
 
         return string.Equals(rulePart, "standard", StringComparison.OrdinalIgnoreCase)
-            ? $"mod:{modHash12}"
-            : $"mod:{modHash12}+{rulePart}";
+            ? $"mod:{pureModHash12}+{histPart}"
+            : $"mod:{pureModHash12}+{histPart}+{rulePart}";
+    }
+
+    /// <summary>向后兼容重载（自动合并 rules 中的 HistoricalCardOverrides 与 HistoricalPresetId）。</summary>
+    public static string ResolveEffectiveGhostPoolPartition(
+        CustomRunRuleSet? rules,
+        IReadOnlyList<string>? selectedModIds,
+        bool hasCustomCardInRun,
+        ServerModHost? modHost)
+    {
+        var effSelection = new RunContentSelection(
+            SelectedModIds: selectedModIds ?? rules?.SelectedModIds,
+            HistoricalCardOverrides: rules?.HistoricalCardOverrides,
+            HistoricalPresetId: rules?.HistoricalPresetId);
+        return ResolveEffectiveGhostPoolPartitionForSelection(rules, effSelection, hasCustomCardInRun, modHost);
     }
 
     /// <summary>
-    /// D3-P1-12 / P0-30：展开递归依赖闭包后，过滤出所有非 cosmetic-only 玩法 Mod，
-    /// 按 Mod ID 升序拼装 {id}@{version}#{packageHash} 求 SHA-256 取前 12 位小写 hex；纯原版或仅 cosmetic 返回空串 ""。
+    /// D3-P1-12 / P0-30：展开递归依赖闭包并纳入历史版本覆写指纹，求 12 位小写 hex 联合哈希；
+    /// 无历史覆写时 100% 逐字节保持原版值（纯原版或仅 cosmetic 返回空串 ""）。
     /// </summary>
-    public static string ComputeEffectiveModSetHash(
-        IReadOnlyList<string>? selectedModIds,
+    public static string ComputeEffectiveModSetHashForSelection(
+        RunContentSelection? selection,
         ServerModHost? modHost)
     {
+        var effSelection = selection ?? RunContentSelection.Empty;
+        var selectedModIds = effSelection.SelectedModIds;
+        bool hasHistorical = effSelection.HasHistoricalOverrides;
+        string histFp = hasHistorical ? effSelection.HistoricalFingerprint : string.Empty;
+
         if (modHost == null)
         {
-            if (selectedModIds == null || selectedModIds.Count == 0)
+            if ((selectedModIds == null || selectedModIds.Count == 0) && !hasHistorical)
                 return string.Empty;
-            var fallbackIds = selectedModIds
+
+            var fallbackIds = (selectedModIds ?? Array.Empty<string>())
                 .Where(s => !string.IsNullOrWhiteSpace(s))
                 .Select(s => s.Trim().ToLowerInvariant())
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(s => s, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            if (fallbackIds.Length == 0) return string.Empty;
+                .ToList();
+            if (hasHistorical)
+                fallbackIds.Add($"hist:{histFp}");
+            if (fallbackIds.Count == 0) return string.Empty;
             byte[] fbHash = SHA256.HashData(Encoding.UTF8.GetBytes("bazaar-modset-ids:" + string.Join("|", fallbackIds)));
             return Convert.ToHexString(fbHash).ToLowerInvariant()[..12];
         }
 
-        if (selectedModIds == null || selectedModIds.Count == 0)
+        if ((selectedModIds == null || selectedModIds.Count == 0) && !hasHistorical)
             return Volatile.Read(ref modHost._cachedDefaultEffectiveModSetHash);
 
-        string cacheKey = selectedModIds.Count == 1
-            ? (selectedModIds[0] ?? string.Empty)
-            : string.Join("|", selectedModIds);
+        string modPart = (selectedModIds == null || selectedModIds.Count == 0)
+            ? string.Empty
+            : (selectedModIds.Count == 1 ? (selectedModIds[0] ?? string.Empty) : string.Join("|", selectedModIds));
+        string cacheKey = hasHistorical ? $"{modPart}|hist:{histFp}" : modPart;
         if (modHost._effectiveModSetHashCache.TryGetValue(cacheKey, out var cachedHash))
             return cachedHash;
 
-        IReadOnlyList<ModPackage> effectivePackages;
+        string computed;
         lock (modHost._gate)
         {
-            var isoReg = modHost.ResolveEffectiveRegistryLocked(selectedModIds, out _, out _);
-            effectivePackages = isoReg.LoadedPackages;
+            var isoReg = modHost.ResolveEffectiveRegistryLocked(effSelection, out _, out _);
+            computed = ComputeEffectiveModSetHashFromRegistryLocked(effSelection, isoReg);
         }
-        string computed = ComputeEffectiveModSetHashFromPackages(effectivePackages);
         if (modHost._effectiveModSetHashCache.Count >= 256)
             modHost._effectiveModSetHashCache.Clear();
         modHost._effectiveModSetHashCache[cacheKey] = computed;
         return computed;
+    }
+
+    /// <summary>向后兼容转发重载（纯 Mod ID 列表；不与 RunContentSelection 产生 null 字面量二义性）。</summary>
+    public static string ComputeEffectiveModSetHash(
+        IReadOnlyList<string>? selectedModIds,
+        ServerModHost? modHost)
+        => ComputeEffectiveModSetHashForSelection(RunContentSelection.FromModIds(selectedModIds), modHost);
+
+    private static string ComputeEffectiveModSetHashFromRegistryLocked(
+        RunContentSelection selection,
+        ModRegistry isoRegistry)
+    {
+        string pkgHash = ComputeEffectiveModSetHashFromPackages(isoRegistry.LoadedPackages);
+        if (!selection.HasHistoricalOverrides)
+            return pkgHash;
+
+        bool loadedHasHistPkg = isoRegistry.LoadedPackages.Any(p =>
+            string.Equals(p.Manifest.Id, HistoricalCardCatalog.SyntheticModId, StringComparison.OrdinalIgnoreCase));
+        if (loadedHasHistPkg)
+            return pkgHash;
+
+        // 兜底：若规则携带历史覆写但历史包未就绪（例如精简测试环境），仍把历史指纹并入联合哈希防止误判空串
+        string raw = string.IsNullOrEmpty(pkgHash)
+            ? $"hist:{selection.HistoricalFingerprint}"
+            : $"{pkgHash}|hist:{selection.HistoricalFingerprint}";
+        byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
+        return Convert.ToHexString(hash).ToLowerInvariant()[..12];
     }
 
     internal static bool IsGameplayAffectingPackage(ModPackage pkg)

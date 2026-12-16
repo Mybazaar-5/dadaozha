@@ -160,15 +160,96 @@ public static class GameModeCatalog
     public static readonly IReadOnlyList<ModeDescriptor> Layer1PrimaryModes =
         All.Where(d => !d.IsLegacyAlias).ToArray();
 
-    /// <summary>已实装且展示在第 1 层单选栏的 6 个核心主模式。</summary>
+    /// <summary>已实装且展示在第 1 层单选栏的全部 10 个核心主模式。</summary>
     public static readonly IReadOnlyList<ModeDescriptor> ImplementedLayer1Modes =
         All.Where(d => !d.IsLegacyAlias && d.IsImplementedInGameplay).ToArray();
+
+    /// <summary>
+    /// 面向玩家界面（PC F8 / 安卓控制台）区块 1「核心玩法（单选）」的权威 10 选 1 展示顺序（2 行 × 5 列平铺，绝不折叠隐藏，不含历史别名，不含镜像开关）。
+    /// </summary>
+    private static readonly ESpecialModeId[] SelectablePrimaryModeOrder =
+    {
+        // 第一行：高频核心玩法
+        ESpecialModeId.Standard,
+        ESpecialModeId.HextechAugments,
+        ESpecialModeId.CrossHeroMayhem,
+        ESpecialModeId.BossRush,
+        ESpecialModeId.SandboxLab,
+        // 第二行：特色娱乐与挑战玩法
+        ESpecialModeId.AllMini,
+        ESpecialModeId.MultiEnchant,
+        ESpecialModeId.RandomTags,
+        ESpecialModeId.RandomSize,
+        ESpecialModeId.DailyChallenge,
+    };
+
+    /// <summary>双端 UI 区块 1「核心玩法（单选）」10 个可选项权威列表（按 2×5 平铺顺序排列）。</summary>
+    public static readonly IReadOnlyList<ModeDescriptor> SelectablePrimaryModes =
+        SelectablePrimaryModeOrder.Select(id => ById[id]).ToArray();
+
+    /// <summary>主大厅快捷直达栏精选 5 个高频核心玩法。</summary>
+    public static readonly IReadOnlyList<ModeDescriptor> FeaturedLobbyModes =
+        SelectablePrimaryModeOrder.Take(5).Select(id => ById[id]).ToArray();
+
+    /// <summary>3D 技能盘舒适清晰可视上限（保持原版 4×5 原寸清晰，不压缩成蚂蚁点；超出部分由 +N 总览面板查看）。</summary>
+    public const int SkillBoardVisibleCap = 40;
+
+    /// <summary>局内显示「全部技能」快捷入口按钮的技能数阈值（>= 12 显示紧凑入口，> 40 升级为醒目 +N 徽章）。</summary>
+    public const int SkillOverviewQuickEntryThreshold = 12;
 
     public static ModeDescriptor Get(ESpecialModeId modeId)
         => ById.TryGetValue(modeId, out var d) ? d : ById[ESpecialModeId.Standard];
 
     public static ESpecialModeId ToCanonicalPrimaryMode(ESpecialModeId modeId)
         => modeId == ESpecialModeId.EndlessTower ? ESpecialModeId.Standard : modeId;
+
+    /// <summary>
+    /// 映射到 UI 区块 1「核心玩法（10 选 1）」对应的主模式 ID（将历史别名 EndlessTower 与 MutatorChallenge 统一归位至 Standard）。
+    /// </summary>
+    public static ESpecialModeId ToUiPrimaryMode(ESpecialModeId modeId)
+        => modeId is ESpecialModeId.EndlessTower or ESpecialModeId.MutatorChallenge
+            ? ESpecialModeId.Standard
+            : modeId;
+
+    /// <summary>指定核心玩法是否支持叠加第 2 层「无尽模式」。</summary>
+    public static bool ModeAllowsEndless(ESpecialModeId modeId)
+        => Get(ToCanonicalPrimaryMode(modeId)).AllowsEndless;
+
+    /// <summary>按字符串 ID 查询核心玩法是否支持叠加第 2 层「无尽模式」。</summary>
+    public static bool ModeAllowsEndless(string? rawModeId)
+        => TryParseModeId(rawModeId, out var parsed) ? ModeAllowsEndless(parsed) : true;
+
+    /// <summary>指定核心玩法是否支持叠加第 3 层「自由爽玩调节」（玩法词条与自由微调；每日同种子锁死官方配方不支持）。</summary>
+    public static bool ModeAllowsFlavorAdjustments(ESpecialModeId modeId)
+        => ToCanonicalPrimaryMode(modeId) != ESpecialModeId.DailyChallenge;
+
+    /// <summary>按字符串 ID 查询核心玩法是否支持叠加第 3 层「自由爽玩调节」。</summary>
+    public static bool ModeAllowsFlavorAdjustments(string? rawModeId)
+        => TryParseModeId(rawModeId, out var parsed) ? ModeAllowsFlavorAdjustments(parsed) : true;
+
+    /// <summary>
+    /// 指定核心玩法是否适用「原版平衡 / 爽玩增强 / 极限肉鸽」三档开局资源节奏预设。
+    /// 每日同种子使用固定官方配方，沙盒实验室自带 999 金/无限刷新基础，两者均不套用普通资源节奏预设。
+    /// </summary>
+    public static bool ModeAllowsResourcePresets(ESpecialModeId modeId)
+    {
+        var canonical = ToCanonicalPrimaryMode(modeId);
+        return canonical != ESpecialModeId.DailyChallenge && canonical != ESpecialModeId.SandboxLab;
+    }
+
+    /// <summary>按字符串 ID 查询核心玩法是否适用快捷资源节奏预设。</summary>
+    public static bool ModeAllowsResourcePresets(string? rawModeId)
+        => TryParseModeId(rawModeId, out var parsed) ? ModeAllowsResourcePresets(parsed) : true;
+
+    /// <summary>返回预设档位的玩家直白中文名。</summary>
+    public static string GetPresetNameZh(EGameModePreset preset)
+        => preset switch
+        {
+            EGameModePreset.EnhancedFun => "爽玩增强",
+            EGameModePreset.ExtremeRoguelike => "极限肉鸽",
+            EGameModePreset.Custom => "自定义调节",
+            _ => "原版平衡"
+        };
 
     public static bool TryParseModeId(string? raw, out ESpecialModeId modeId)
     {
@@ -596,6 +677,37 @@ public static class GameModeCatalog
             ? "全员迷你（1 格）"
             : desc.NameZh;
         return endless ? $"{name} · 无尽" : name;
+    }
+
+    /// <summary>
+    /// 返回三区块完整组合中文摘要（如「海克斯强化 · 无尽 · 爽玩增强 · 2 词条」），供 PC 与安卓顶部摘要栏统一显示。
+    /// </summary>
+    public static string ResolveModeFlavorDisplaySummaryZh(CustomRunRuleSet? rules)
+    {
+        if (rules == null) return "标准经典 · 原版平衡";
+        string baseName = GetDisplayNameZh(rules);
+        var parts = new List<string>(4) { baseName };
+        var primary = ToCanonicalPrimaryMode(rules.SpecialModeId);
+
+        if (ModeAllowsResourcePresets(primary))
+        {
+            if (rules.PresetId != EGameModePreset.PureOfficial)
+            {
+                parts.Add(GetPresetNameZh(rules.PresetId));
+            }
+            else if (primary == ESpecialModeId.Standard && !rules.IsEndlessEnabled && (rules.MutatorIds == null || rules.MutatorIds.Count == 0))
+            {
+                parts.Add("原版平衡");
+            }
+        }
+
+        int mutCount = rules.MutatorIds?.Count ?? 0;
+        if (mutCount > 0 && primary != ESpecialModeId.DailyChallenge)
+        {
+            parts.Add($"{mutCount} 条词条");
+        }
+
+        return string.Join(" · ", parts);
     }
 
     /// <summary>解析自定义预设/隔离跳过原因（用于黑匣子 LEADERBOARD_SKIPPED_REASON 审计）。</summary>

@@ -119,6 +119,10 @@ public sealed class RunState
     [System.Text.Json.Serialization.JsonIgnore]
     public int VisualBindingsRevision { get; set; }
 
+    /// <summary>本局触发 W8b 出口附魔修订号兜底补救的累计次数（生产保底并发出大声告警，测试契约断言恒为 0）。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int WireW8bFallbackCount { get; set; }
+
     private long _stateVersion = 1;
 
     /// <summary>
@@ -142,8 +146,8 @@ public sealed class RunState
     [System.Text.Json.Serialization.JsonIgnore]
     public bool SnapshotDirty { get; set; }
 
-    /// <summary>分页怪物战利品模式下的单条持久化条目。</summary>
-    public sealed record MonsterLootPageItemState(string TemplateId, string Tier, string? Enchantment, int SlotCost);
+    /// <summary>分页怪物战利品模式下的单条持久化条目（完整透传 IsTiny 防八臂达维弯刀等缩格战利品丢失 Tiny）。</summary>
+    public sealed record MonsterLootPageItemState(string TemplateId, string Tier, string? Enchantment, int SlotCost, bool IsTiny = false);
 
     /// <summary>分页怪物战利品缓存页（支持断点重连恢复 Loot 翻页状态）。</summary>
     public List<List<MonsterLootPageItemState>> MonsterLootPages { get; } = new();
@@ -2852,7 +2856,7 @@ public sealed class RunState
             }
             else if (attrType == ECardAttributeType.SellPrice)
             {
-                newVal = ResolveAuthoritativeSellPrice(entry, core, prices, customRules);
+                newVal = ResolveAuthoritativeSellPrice(entry, core, prices, customRules, run?.ActiveHextechIds);
             }
             else if (key.StartsWith("Quest_", StringComparison.OrdinalIgnoreCase) &&
                      !key.Equals("QuestCompletedCount", StringComparison.OrdinalIgnoreCase))
@@ -2998,22 +3002,39 @@ public sealed class RunState
             : Math.Clamp(computed, 0, buyCap);
     }
 
+    /// <summary>判定当前局是否激活了白银海克斯「全额退货（hex_s_full_refund）」。</summary>
+    public static bool HasFullRefundHextech(IReadOnlyCollection<string>? activeHextechIds)
+    {
+        if (activeHextechIds is not { Count: > 0 })
+            return false;
+        foreach (string id in activeHextechIds)
+        {
+            if (string.Equals(id, "hex_s_full_refund", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>
     /// 单一权威卖价计算函数（供卡面下发、OnSell、ApplyWillAutoSellOnExitIfNeeded 三处共用）：
-    /// 统一汇总基础/标准卖价 + CoreCard.GetAttribute("Value") 经济价值增益 + DoubleEconomy 词条翻倍，
+    /// 统一汇总基础/标准卖价 + CoreCard.GetAttribute("Value") 经济价值增益 + DoubleEconomy 词条翻倍 +
+    /// 白银海克斯「全额退货（hex_s_full_refund）」100% 购买价值返还（防 0 买价衍生物与折扣/DoubleEconomy 无限刷钱漏洞），
     /// 彻底消除三端卖价口径分裂。
     /// </summary>
     public int ResolveAuthoritativeSellPrice(CardEntry entry, StandardPricesSettings? prices = null)
-        => ResolveAuthoritativeSellPrice(entry, entry.CoreCard, prices, CustomRules);
+        => ResolveAuthoritativeSellPrice(entry, entry.CoreCard, prices, CustomRules, ActiveHextechIds);
 
     public static int ResolveAuthoritativeSellPrice(
         CardEntry entry,
         CardInstance? core,
         StandardPricesSettings? prices,
-        CustomRunRuleSet? rules)
+        CustomRunRuleSet? rules,
+        IReadOnlyCollection<string>? activeHextechIds = null)
     {
         ArgumentNullException.ThrowIfNull(entry);
 
+        bool hasFullRefund = entry.Type == ECardType.Item && HasFullRefundHextech(activeHextechIds);
+        double valueBonus = 0.0;
         int baseSellPrice;
         if (core != null)
         {
@@ -3026,7 +3047,7 @@ public sealed class RunState
                             || core.DayMult.ContainsKey("Value")
                             || core.AuraAdd.ContainsKey("Value")
                             || core.AuraMult.ContainsKey("Value");
-            double valueBonus = hasValueKey ? core.GetAttribute("Value") : 0.0;
+            valueBonus = hasValueKey ? core.GetAttribute("Value") : 0.0;
 
             if (core.BaseAttributes.ContainsKey("SellPrice"))
             {
@@ -3043,7 +3064,7 @@ public sealed class RunState
             else
             {
                 bool hasSellMod = HasAnyAttributeModifier(core, "SellPrice");
-                if (!hasSellMod && !hasValueKey &&
+                if (!hasFullRefund && !hasSellMod && !hasValueKey &&
                     entry.Attributes.TryGetValue(ECardAttributeType.SellPrice, out int existingSell) &&
                     existingSell > 0)
                 {
@@ -3070,20 +3091,63 @@ public sealed class RunState
         else
         {
             // 无 CoreCard 兜底：若卡面已有 SellPrice 直接采用（不再重复叠加 DoubleEconomy，避免二次翻倍）
-            if (entry.Attributes.TryGetValue(ECardAttributeType.SellPrice, out int attrSell) && attrSell >= 0)
+            if (!hasFullRefund && entry.Attributes.TryGetValue(ECardAttributeType.SellPrice, out int attrSell) && attrSell >= 0)
                 return Math.Clamp(attrSell, 0, SafeMath.CardAttributeCap);
-            baseSellPrice = entry.Type == ECardType.Item
-                ? ShopEngine.PriceFor(entry.Size, entry.Tier, prices).Sell
-                : (entry.Type == ECardType.Skill ? (prices ?? new StandardPricesSettings()).GetSkillSellPrice(ShopEngine.ToCoreTier(entry.Tier)) : 0);
+            if (entry.Attributes.TryGetValue(ECardAttributeType.SellPrice, out int fallbackAttrSell) && fallbackAttrSell >= 0)
+                baseSellPrice = Math.Clamp(fallbackAttrSell, 0, SafeMath.CardAttributeCap);
+            else
+                baseSellPrice = entry.Type == ECardType.Item
+                    ? ShopEngine.PriceFor(entry.Size, entry.Tier, prices).Sell
+                    : (entry.Type == ECardType.Skill ? (prices ?? new StandardPricesSettings()).GetSkillSellPrice(ShopEngine.ToCoreTier(entry.Tier)) : 0);
         }
 
-        if (baseSellPrice > 0 &&
+        int finalSell = baseSellPrice;
+        if (finalSell > 0 &&
             entry.Type is ECardType.Item or ECardType.Skill &&
             rules?.HasMutator(MutatorCatalog.DoubleEconomy) == true)
         {
-            baseSellPrice = SafeMath.SaturatingAddInt(baseSellPrice, baseSellPrice, 0, SafeMath.CardAttributeCap);
+            finalSell = SafeMath.SaturatingAddInt(finalSell, finalSell, 0, SafeMath.CardAttributeCap);
         }
-        return Math.Clamp(baseSellPrice, 0, SafeMath.CardAttributeCap);
+
+        if (hasFullRefund)
+        {
+            // 白银海克斯「全额退货（hex_s_full_refund）」：出售任意物品返还 100% 购买价值（+ 正向 Value 价值成长）。
+            // 反刷钱不变量：
+            // 1) 原生 0 买价 & 0 卖价衍生物（Cookies / Piggles / Nanobot / Mysterious Gift 等）严禁拉升至标准买价；
+            // 2) ComputeCardBuyPrice 自动吸收 ShopHalfOff / 25% 折扣 / SandboxZeroShopPrice(0) / PartnerPortal 乘区，买几金最多退几金；
+            // 3) 严禁再叠加 DoubleEconomy 翻倍（仅与 DoubleEconomy 正常卖价取 Max），彻底消灭“买 4 卖 8”无限刷钱漏洞。
+            int effectiveBuyValue = 0;
+            if (core != null)
+            {
+                bool isExplicitZeroValueToken =
+                    core.BaseAttributes.TryGetValue("BuyPrice", out double rawBaseBuy) && rawBaseBuy <= 0
+                    && baseSellPrice <= 0
+                    && valueBonus <= 0;
+                if (!isExplicitZeroValueToken)
+                {
+                    effectiveBuyValue = ComputeCardBuyPrice(entry, core, prices);
+                }
+            }
+            else if (entry.Attributes.TryGetValue(ECardAttributeType.BuyPrice, out int attrBuy))
+            {
+                effectiveBuyValue = Math.Max(0, attrBuy);
+            }
+            else if (baseSellPrice > 0)
+            {
+                effectiveBuyValue = ShopEngine.PriceFor(entry.Size, entry.Tier, prices).Buy;
+            }
+
+            if (effectiveBuyValue > 0)
+            {
+                int fullRefundSell = SafeMath.ToSafeInt(
+                    effectiveBuyValue + Math.Max(0.0, valueBonus),
+                    0,
+                    SafeMath.CardAttributeCap);
+                finalSell = Math.Max(finalSell, fullRefundSell);
+            }
+        }
+
+        return Math.Clamp(finalSell, 0, SafeMath.CardAttributeCap);
     }
 
     private static (int GroupIdx, int EntryIdx) ResolveQuestIndices(CardInstance core, string questAttr)

@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 using BazaarCore.Data;
+using BazaarCore.Mods;
 using BazaarServer.Accounts;
 using BazaarServer.Advisor;
 using BazaarServer.Arena;
@@ -148,13 +149,15 @@ var rawCoreRepo = GameDatabaseLoader.Load(
     File.Exists(zhPath) ? zhPath : null);
 var validVisualWhitelist = TryLoadValidAssetWhitelist(dataRoot);
 
-// 2. 启动服务端 Mod 热加载主机、社区 Mod 仓库、动态 /GameData.db.zip 构建器与四层 OverlayLocalizationStore
-var modHost = new ServerModHost(rawCoreRepo, dataRoot, stateDir, validVisualWhitelist);
+// 2. 启动服务端 Mod 热加载主机、1.0.0+ 历史版本卡库目录、社区 Mod 仓库、动态 /GameData.db.zip 构建器与四层 OverlayLocalizationStore
+var historicalCardCatalog = HistoricalCardCatalog.LoadDefault(dataRoot);
+var modHost = new ServerModHost(rawCoreRepo, dataRoot, stateDir, validVisualWhitelist, historicalCatalogOverride: historicalCardCatalog);
 var communityModStore = new CommunityModStore(modHost, stateDir);
 string overlayBaseGameDataDbPath = !string.IsNullOrWhiteSpace(resolvedGameDataPath) && File.Exists(resolvedGameDataPath)
     ? resolvedGameDataPath
     : dbPath;
 var dynamicGameDataOverlay = new DynamicGameDataOverlayBuilder(overlayBaseGameDataDbPath, stateDir, modHost);
+builder.Services.AddSingleton(historicalCardCatalog);
 builder.Services.AddSingleton(modHost);
 builder.Services.AddSingleton(communityModStore);
 builder.Services.AddSingleton(dynamicGameDataOverlay);
@@ -242,7 +245,8 @@ builder.Services.AddSingleton<ArenaDuelService>(sp => new ArenaDuelService(
 
 Console.WriteLine(
     $"[CoreEngine] 单次共享加载完成：卡牌={modHost.ActiveRepository.CardsById.Count}（有效资产={cardPool.TotalCards}），" +
-    $"野怪={monsterPoolStore.Count}，已启Mod={modHost.EnabledModCount}，词典条数={modHost.ActiveLocalization.EntryCount}，" +
+    $"野怪={monsterPoolStore.Count}，已启Mod={modHost.EnabledModCount}，历史卡库={(historicalCardCatalog.IsLoaded ? $"{historicalCardCatalog.CardCount}卡/{historicalCardCatalog.PlayableStateCount}可玩态" : "未加载")}，" +
+    $"词典条数={modHost.ActiveLocalization.EntryCount}，" +
     $"未知规则类型={modHost.ActiveRepository.UnknownRuleTypes.Count}，" +
     $"GameDataHash={(string.IsNullOrEmpty(gameDataHash) ? "<empty>" : gameDataHash)}");
 
@@ -251,7 +255,8 @@ builder.Services.AddSingleton<ChallengeService>(sp => new ChallengeService(
     sp.GetRequiredService<BazaarServer.Storage.Persistence>(),
     sp.GetRequiredService<GameDataRepository>(),
     sp.GetRequiredService<AccountStore>()));
-builder.Services.AddSingleton<ISandboxEngineBridge, SandboxEngineService>();
+builder.Services.AddSingleton<SandboxEngineService>();
+builder.Services.AddSingleton<ISandboxEngineBridge>(sp => sp.GetRequiredService<SandboxEngineService>());
 MultiplayerEndpointModule.RegisterServices(builder.Services);
 
 // 端口与监听地址：BAZAAR_BIND（默认 0.0.0.0，伴侣纯单机模式可设 127.0.0.1）、BAZAAR_PORT（默认 8080）

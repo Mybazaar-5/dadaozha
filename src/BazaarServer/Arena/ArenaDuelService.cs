@@ -376,7 +376,10 @@ public sealed class ArenaDuelService
                 .Where(m => m != null && !string.IsNullOrWhiteSpace(m.ModId))
                 .Select(m => m.ModId.Trim())
                 .ToList();
-            var lineupRepo = ResolveRepositoryForMods(lineupModIds ?? rules.SelectedModIds);
+            var lineupSelection = lineupModIds != null
+                ? new BazaarCore.Mods.RunContentSelection(lineupModIds, rules.HistoricalCardOverrides, rules.HistoricalPresetId)
+                : BazaarCore.Mods.RunContentSelection.FromRules(rules);
+            var lineupRepo = ResolveRepositoryForSelection(lineupSelection);
 
             var dayNodes = new List<ArenaDayBoardSourceDto>(full.Days.Count);
             foreach (var (day, ghost) in full.Days.OrderBy(kv => kv.Key))
@@ -434,8 +437,9 @@ public sealed class ArenaDuelService
                     if (handle != null && !Persistence.IsTerminalState(handle.Run.State))
                     {
                         var run = handle.Run;
-                        var modIds = run.CustomRules?.SelectedModIds;
-                        var repo = ResolveRepositoryForMods(modIds);
+                        var runSelection = BazaarCore.Mods.RunContentSelection.FromRules(run.CustomRules);
+                        var modIds = runSelection.SelectedModIds?.ToList();
+                        var repo = ResolveRepositoryForSelection(runSelection);
                         var ghost = PvpGhostPool.SnapshotBoardFromRun(
                             run,
                             repo,
@@ -1860,7 +1864,9 @@ public sealed class ArenaDuelService
         CollectBoardTemplateIds(sideARes.Data, allTemplateIds);
         foreach (var o in resolvedOpps) CollectBoardTemplateIds(o, allTemplateIds);
 
-        var modCtx = ResolveEffectiveModContextForTemplates(modIdsHint, allTemplateIds);
+        var modCtx = ResolveEffectiveModContextForTemplates(
+            BazaarCore.Mods.RunContentSelection.FromRules(rules),
+            allTemplateIds);
         var repo = modCtx.Repository;
 
         // 校验双方至少各含 1 张存在于有效仓库中的卡牌
@@ -2691,14 +2697,17 @@ public sealed class ArenaDuelService
         if (board.SocketEffects != null) foreach (var se in board.SocketEffects) Check(se != null ? ResolveSocketEffectTemplateId(se) : null);
     }
 
+    private ServerModHost.RunModContext ResolveModContextForSelection(BazaarCore.Mods.RunContentSelection selection)
+        => _modHost.ResolveRunModContext(selection, _basePool, _monstersProvider(), _archetypesProvider());
+
     private ServerModHost.RunModContext ResolveModContextForIds(IReadOnlyList<string>? modIds)
-        => _modHost.ResolveRunModContext(modIds, _basePool, _monstersProvider(), _archetypesProvider());
+        => ResolveModContextForSelection(BazaarCore.Mods.RunContentSelection.FromModIds(modIds));
 
     private ServerModHost.RunModContext ResolveEffectiveModContextForTemplates(
-        IReadOnlyList<string>? selectedModIds,
+        BazaarCore.Mods.RunContentSelection selection,
         HashSet<string> referencedTemplateIds)
     {
-        var baseCtx = ResolveModContextForIds(selectedModIds);
+        var baseCtx = ResolveModContextForSelection(selection);
         if (referencedTemplateIds.Count == 0)
             return baseCtx;
 
@@ -2717,14 +2726,24 @@ public sealed class ArenaDuelService
 
         var merged = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (selectedModIds != null)
-            foreach (var m in selectedModIds)
+        if (selection.SelectedModIds != null)
+            foreach (var m in selection.SelectedModIds)
                 if (!string.IsNullOrWhiteSpace(m) && seen.Add(m.Trim())) merged.Add(m.Trim());
         foreach (var m in extraMods)
             if (seen.Add(m)) merged.Add(m);
 
-        return ResolveModContextForIds(merged);
+        return ResolveModContextForSelection(new BazaarCore.Mods.RunContentSelection(
+            SelectedModIds: merged,
+            HistoricalCardOverrides: selection.HistoricalCardOverrides,
+            HistoricalPresetId: selection.HistoricalPresetId));
     }
+
+    private ServerModHost.RunModContext ResolveEffectiveModContextForTemplates(
+        IReadOnlyList<string>? selectedModIds,
+        HashSet<string> referencedTemplateIds)
+        => ResolveEffectiveModContextForTemplates(
+            BazaarCore.Mods.RunContentSelection.FromModIds(selectedModIds),
+            referencedTemplateIds);
 
     private List<string> FindInstalledCommunityModIdsDefiningCards(HashSet<string> missingTemplateIds)
     {
@@ -2758,19 +2777,22 @@ public sealed class ArenaDuelService
         return found;
     }
 
-    private GameDataRepository ResolveRepositoryForMods(IReadOnlyList<string>? modIds)
+    private GameDataRepository ResolveRepositoryForSelection(BazaarCore.Mods.RunContentSelection selection)
     {
-        if (modIds == null || modIds.Count == 0)
+        if ((selection.SelectedModIds == null || selection.SelectedModIds.Count == 0) && !selection.HasHistoricalOverrides)
             return _modHost.ActiveRepository;
         try
         {
-            return _modHost.ResolveEffectiveRegistryForMods(modIds).ActiveRepository;
+            return _modHost.ResolveEffectiveRegistryForMods(selection).ActiveRepository;
         }
         catch
         {
             return _modHost.ActiveRepository;
         }
     }
+
+    private GameDataRepository ResolveRepositoryForMods(IReadOnlyList<string>? modIds)
+        => ResolveRepositoryForSelection(BazaarCore.Mods.RunContentSelection.FromModIds(modIds));
 
     private RunState? TryDeserializeRunSnapshot(
         string snapshotJson,
@@ -2786,8 +2808,9 @@ public sealed class ArenaDuelService
         try
         {
             RunSnapshotSerializer.TryReadHeader(snapshotJson, rulesJson, out var header);
-            modIds = header?.CustomRules?.SelectedModIds;
-            var effRegistry = _modHost.ResolveEffectiveRegistryForMods(modIds);
+            var headerSelection = BazaarCore.Mods.RunContentSelection.FromRules(header?.CustomRules);
+            modIds = headerSelection.SelectedModIds?.ToList();
+            var effRegistry = _modHost.ResolveEffectiveRegistryForMods(headerSelection);
             repo = effRegistry.ActiveRepository;
             if (RunSnapshotSerializer.TryDeserialize(
                     snapshotJson,

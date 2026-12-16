@@ -163,6 +163,8 @@ public sealed class HubPreferences
     public string CustomServerUrl { get; set; } = "http://127.0.0.1:8080";
     public List<string> SavedCustomServers { get; set; } = new();
     public bool AutoSyncBeforeLaunch { get; set; } = true;
+    /// <summary>是否在启动游戏前自动拉取云端新档、退出游戏后自动上传本机最新进度（默认关闭，含严格冲突拦截与自动快照保护）。</summary>
+    public bool AutoSyncCloudSave { get; set; } = false;
     /// <summary>用户在自建服模式下的「脱离 Steam 启动依赖」偏好（切入纯净官方原版置灰锁定为 false，切回自建服时自动恢复）。</summary>
     public bool RememberedSelfHostedBypassSteam { get; set; } = true;
     public PerformanceTuningOptions PerformanceOptions { get; set; } = PerformanceTuningOptions.CreateRecommended();
@@ -192,7 +194,7 @@ public sealed class ServerProbeResult
 /// </summary>
 public static class LauncherConstants
 {
-    private const string FallbackHubVersion = "17.2";
+    private const string FallbackHubVersion = "17.3";
 
     /// <summary>
     /// 启动器版本号（D7-P1-01：动态读取根级 Directory.Build.props 注入的 AssemblyInformationalVersion）。

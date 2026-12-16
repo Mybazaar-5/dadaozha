@@ -782,6 +782,8 @@ internal static partial class CompatAuditPatch
     // ── 3.5 SkillPresentationManager：重复 TemplateId/InstanceId 幂等判重 + 40+ 技能动态扩容防越界死锁 + 超时解冻 + 贴图备份保护 (P1-44 / P1-11 / Endless40+) ──
 
     private const int SkillBoardMaxDynamicCapacity = 200;
+    /// <summary>Wave173 海量技能栏 3D 清晰可视封顶（对齐 GameModeCatalog.SkillBoardVisibleCap = 40）；第 41+ 槽隐藏 3D 展示，完整保留逻辑列表供 +N 总览面板读取。</summary>
+    internal const int SkillBoardVisibleCap = 40;
     private const int SkillAddTimeoutWatchdogMs = 4500;
 
     private struct SkillAnchorBaselineSlot
@@ -976,6 +978,7 @@ internal static partial class CompatAuditPatch
                     patcher.TryPatchMethod(
                         initMethod,
                         prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationInitializePrefix)),
+                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationInitializePostfix)),
                         optional: true,
                         label: "Compat.GameSim.SkillPresentationManager.Initialize");
                 }
@@ -1052,6 +1055,7 @@ internal static partial class CompatAuditPatch
                 patcher.TryPatchMethod(
                     boardUpdateHandler,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationEnsureCapacityCurrentPrefix)),
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(SkillPresentationBoardUpdateHandlerPostfix)),
                     optional: true,
                     label: "Compat.GameSim.SkillPresentationManager.SkillBoardUpdateHandler");
             }
@@ -1291,14 +1295,81 @@ internal static partial class CompatAuditPatch
                 {
                     if (skillList[k] is Component skComp && skComp != null && markers[k] != null)
                     {
+                        bool isOverflow = k >= SkillBoardVisibleCap;
                         try { skComp.transform.DOKill(); } catch { }
                         skComp.transform.SetParent(markers[k].transform, worldPositionStays: false);
                         skComp.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
-                        skComp.transform.localScale = Vector3.one;
+                        skComp.transform.localScale = isOverflow ? Vector3.zero : Vector3.one;
+                        if (skComp.gameObject != null && skComp.gameObject.activeSelf == isOverflow)
+                        {
+                            skComp.gameObject.SetActive(!isOverflow);
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// 同步当前 Entry 下活锚点与 <c>_skillList</c> 的 40 格可视封顶状态：
+    /// 前 40 个技能保持原版 4×5 清晰可见；第 41+ 个溢出技能隐藏 3D 展示（锚点与代理均隐藏且缩 0），但完整保留逻辑数据供 +N 总览面板读取。
+    /// </summary>
+    private static void ApplySkillOverflowVisibility(object spm)
+    {
+        if (spm == null || (spm is UnityEngine.Object uo && uo == null)) return;
+        try
+        {
+            if (_spmEntriesField?.GetValue(spm) is IList entries && entries.Count > 0)
+            {
+                int curEntryIdx = _spmCurrentSkillEntryIndexField?.GetValue(spm) is int cei ? cei : (entries.Count - 1);
+                curEntryIdx = Math.Clamp(curEntryIdx, 0, entries.Count - 1);
+                var entry = entries[curEntryIdx];
+                if (entry != null && _spmEntrySkillMarkersField?.GetValue(entry) is List<GameObject> markers)
+                {
+                    for (int i = 0; i < markers.Count; i++)
+                    {
+                        var marker = markers[i];
+                        if (marker == null) continue;
+                        bool isOverflow = i >= SkillBoardVisibleCap;
+                        if (isOverflow)
+                        {
+                            if (marker.transform.localScale != Vector3.zero)
+                                marker.transform.localScale = Vector3.zero;
+                            if (marker.activeSelf)
+                                marker.SetActive(false);
+                        }
+                        else if (!marker.activeSelf)
+                        {
+                            marker.SetActive(true);
+                        }
+                    }
+                }
+            }
+
+            if (_spmSkillListField?.GetValue(spm) is IList skillList)
+            {
+                for (int i = 0; i < skillList.Count; i++)
+                {
+                    if (skillList[i] is not Component comp || comp == null || comp.gameObject == null) continue;
+                    bool isOverflow = i >= SkillBoardVisibleCap;
+                    if (isOverflow)
+                    {
+                        if (comp.transform.localScale != Vector3.zero)
+                            comp.transform.localScale = Vector3.zero;
+                        if (comp.gameObject.activeSelf)
+                            comp.gameObject.SetActive(false);
+                    }
+                    else
+                    {
+                        if (!comp.gameObject.activeSelf)
+                            comp.gameObject.SetActive(true);
+                        if (comp.transform.localScale == Vector3.zero)
+                            comp.transform.localScale = Vector3.one;
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     /// <summary>
@@ -1448,40 +1519,34 @@ internal static partial class CompatAuditPatch
                 return true;
             }
 
-            ComputeExpandedSkillGrid(
-                Math.Max(effectiveRequired, curMax),
-                baseline.BaseMaxSkills,
-                baseline.BaseAnchorScale,
-                out int rows,
-                out int cols,
-                out int targetCap,
-                out float newScale);
+            // Wave173 海量技能栏可视上限改造（对齐 GameModeCatalog.SkillBoardVisibleCap = 40）：
+            // 前 40 槽 100% 沿用原版 4×5 清晰坐标与原寸 BaseAnchorScale（严禁再压缩至 0.16f 蚂蚁点）；
+            // 第 41+ 槽作为隐藏逻辑占位锚点（Scale = Vector3.zero + SetActive(false)），防原版索引越界并完整保留 _skillList 供「+N · 全部技能」总览读取。
+            int visibleCap = Math.Min(Math.Max(1, baseline.BaseMaxSkills), SkillBoardVisibleCap);
+            int targetCap = Math.Min(SkillBoardMaxDynamicCapacity, Math.Max(effectiveRequired, curMax));
+            if (targetCap < visibleCap) targetCap = visibleCap;
 
             var newSlots = new List<SkillAnchorBaselineSlot>(targetCap);
-            var scaleVec = new Vector3(newScale, 1f, newScale);
             for (int idx = 0; idx < targetCap; idx++)
             {
-                int r = idx / (2 * cols);
-                int rem = idx % (2 * cols);
-                bool isRight = rem >= cols;
-                int c = isRight ? (rem - cols) : rem;
-                var b = isRight ? baseline.RightBounds : baseline.LeftBounds;
-
-                float tx = cols > 1 ? (float)c / (cols - 1) : 0.5f;
-                float tz = rows > 1 ? (float)r / (rows - 1) : 0.5f;
-                float px = Mathf.Lerp(b.MinX, b.MaxX, tx);
-                float pz = Mathf.Lerp(b.MaxZ, b.MinZ, tz);
-                newSlots.Add(new SkillAnchorBaselineSlot
+                if (idx < visibleCap && idx < baseline.BaseSlots.Count)
                 {
-                    BoardSide = isRight ? 1 : 0,
-                    Position = new Vector3(px, b.Y, pz),
-                    Scale = scaleVec,
-                });
+                    newSlots.Add(baseline.BaseSlots[idx]);
+                }
+                else
+                {
+                    newSlots.Add(new SkillAnchorBaselineSlot
+                    {
+                        BoardSide = 0,
+                        Position = new Vector3(0f, -50f, 0f),
+                        Scale = Vector3.zero,
+                    });
+                }
             }
 
             _spmEntryMaxSkillsField.SetValue(lastEntry, targetCap);
-            _spmEntryNumColsField?.SetValue(lastEntry, cols);
-            _spmEntryAnchorScaleField?.SetValue(lastEntry, newScale);
+            _spmEntryNumColsField?.SetValue(lastEntry, baseline.BaseColumns);
+            _spmEntryAnchorScaleField?.SetValue(lastEntry, baseline.BaseAnchorScale);
 
             transformSettings.Clear();
             for (int i = 0; i < newSlots.Count; i++)
@@ -1491,7 +1556,7 @@ internal static partial class CompatAuditPatch
                 if (item != null) transformSettings.Add(item);
             }
 
-            // 若当前已有活锚点（局内 40→41+ 动态增量场景），原地补齐/裁剪并按新行列重新排布全部锚点，严格保证 markers.Count == transformSettings.Count
+            // 若当前已有活锚点（局内 40→41+ 动态增量场景），原地补齐/裁剪并保持前 40 原寸可见、41+ 隐藏占位，严格保证 markers.Count == transformSettings.Count
             if (markers.Count > 0)
             {
                 for (int i = 0; i < markers.Count; i++)
@@ -1519,11 +1584,16 @@ internal static partial class CompatAuditPatch
                 {
                     var go = markers[i];
                     var s = newSlots[i];
+                    bool isOverflow = i >= visibleCap;
                     ParentSkillMarkerAnchor(spm, s.BoardSide, go.transform, lastIdx);
                     go.transform.localPosition = s.Position;
                     go.transform.localRotation = Quaternion.identity;
-                    go.transform.localScale = s.Scale;
+                    go.transform.localScale = isOverflow ? Vector3.zero : s.Scale;
                     go.transform.SetSiblingIndex(i);
+                    if (go.activeSelf == isOverflow)
+                    {
+                        go.SetActive(!isOverflow);
+                    }
                 }
 
                 ReattachSkillListToMarkers(spm, markers, lastIdx);
@@ -1534,7 +1604,7 @@ internal static partial class CompatAuditPatch
                 baseline.CurrentCapacity = targetCap;
                 int expCnt = Interlocked.Increment(ref _skillBoardExpandedCount);
                 BazaarLauncherPlugin.Log?.LogInfo(
-                    $"CompatAuditPatch[EndlessSkillGuard]: 技能展示栏自动动态扩容 {baseline.BaseMaxSkills} -> {targetCap} ({rows}x{cols}x2, scale={newScale:F3}, req={requiredCount}, liveMarkers={markers.Count}, count={expCnt})");
+                    $"CompatAuditPatch[EndlessSkillGuard]: 技能展示栏扩容逻辑槽位 {baseline.BaseMaxSkills} -> {targetCap} (visibleCap={visibleCap}, baseScale={baseline.BaseAnchorScale:F3}, req={requiredCount}, liveMarkers={markers.Count}, count={expCnt})");
             }
 
             return true;
@@ -1551,25 +1621,25 @@ internal static partial class CompatAuditPatch
         if (spm == null || (spm is UnityEngine.Object uo && uo == null)) return;
         try
         {
-            if (_spmSkillListField?.GetValue(spm) is IList skillList)
-            {
-                for (int i = 0; i < skillList.Count; i++)
-                {
-                    if (skillList[i] is Component comp && comp != null)
-                    {
-                        if (!comp.gameObject.activeSelf)
-                            comp.gameObject.SetActive(true);
-                        if (comp.transform.localScale == Vector3.zero)
-                            comp.transform.localScale = Vector3.one;
-                    }
-                }
-            }
+            ApplySkillOverflowVisibility(spm);
             if (_spmCurrentSkillField?.GetValue(spm) is Component curComp && curComp != null)
             {
-                if (!curComp.gameObject.activeSelf)
-                    curComp.gameObject.SetActive(true);
-                if (curComp.transform.localScale == Vector3.zero)
-                    curComp.transform.localScale = Vector3.one;
+                int targetIdx = _spmTargetIndexField?.GetValue(spm) is int ti ? ti : 0;
+                bool isOverflow = targetIdx >= SkillBoardVisibleCap;
+                if (isOverflow)
+                {
+                    if (curComp.transform.localScale != Vector3.zero)
+                        curComp.transform.localScale = Vector3.zero;
+                    if (curComp.gameObject.activeSelf)
+                        curComp.gameObject.SetActive(false);
+                }
+                else
+                {
+                    if (!curComp.gameObject.activeSelf)
+                        curComp.gameObject.SetActive(true);
+                    if (curComp.transform.localScale == Vector3.zero)
+                        curComp.transform.localScale = Vector3.one;
+                }
             }
         }
         catch { }
@@ -1689,15 +1759,16 @@ internal static partial class CompatAuditPatch
                         {
                             if (skillList[i] is Component sc && sc != null)
                             {
+                                bool isOverflow = i >= SkillBoardVisibleCap;
                                 var markerGo = markers[Math.Min(i, markers.Count - 1)];
                                 if (markerGo != null)
                                 {
                                     sc.transform.SetParent(markerGo.transform, worldPositionStays: false);
                                     sc.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
-                                    sc.transform.localScale = Vector3.one;
+                                    sc.transform.localScale = isOverflow ? Vector3.zero : Vector3.one;
                                 }
-                                if (!sc.gameObject.activeSelf)
-                                    sc.gameObject.SetActive(true);
+                                if (sc.gameObject.activeSelf == isOverflow)
+                                    sc.gameObject.SetActive(!isOverflow);
                             }
                         }
                     }
@@ -1855,6 +1926,13 @@ internal static partial class CompatAuditPatch
                 if (skillList[i] is not Component skComp || skComp == null) continue;
                 int destIdx = ComputeOverflowShiftDestinationIndex(i, targetIndex);
                 if (destIdx < 0 || destIdx >= markers.Count) continue;
+                if (destIdx >= SkillBoardVisibleCap)
+                {
+                    try { ShortcutExtensions.DOKill(skComp.transform); } catch { }
+                    skComp.transform.localScale = Vector3.zero;
+                    if (skComp.gameObject.activeSelf) skComp.gameObject.SetActive(false);
+                    continue;
+                }
                 var destMarker = markers[destIdx];
                 if (destMarker == null) continue;
 
@@ -1966,14 +2044,19 @@ internal static partial class CompatAuditPatch
             if (__instance != null && !(__instance is UnityEngine.Object uo && uo == null)
                 && _spmSkillListField?.GetValue(__instance) is IList skillList)
             {
-                // B004 收尾对齐：终止残留补间并补齐原版 AddSkillTimeline_stopped 遗漏的 localScale = Vector3.one 复位
+                // B004 & Wave173 收尾对齐：终止残留补间，前 40 槽复位 localScale = Vector3.one，第 41+ 槽隐藏
                 for (int i = 0; i < skillList.Count; i++)
                 {
                     if (skillList[i] is Component comp && comp != null)
                     {
+                        bool isOverflow = i >= SkillBoardVisibleCap;
                         try { comp.transform.DOKill(); } catch { }
                         comp.transform.SetLocalPositionAndRotation(Vector3.zero, Quaternion.identity);
-                        comp.transform.localScale = Vector3.one;
+                        comp.transform.localScale = isOverflow ? Vector3.zero : Vector3.one;
+                        if (comp.gameObject != null && comp.gameObject.activeSelf == isOverflow)
+                        {
+                            comp.gameObject.SetActive(!isOverflow);
+                        }
                     }
                 }
             }
@@ -2437,6 +2520,26 @@ internal static partial class CompatAuditPatch
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.SkillPresentationInitializePrefix: " + ex.Message);
         }
+    }
+
+    private static void SkillPresentationInitializePostfix(object __instance, ref Task __result)
+    {
+        if (__instance == null || __result == null) return;
+        __result = ContinueSyncSkillOverflowAfterInitializeAsync(__result, __instance);
+    }
+
+    private static async Task ContinueSyncSkillOverflowAfterInitializeAsync(Task innerTask, object spm)
+    {
+        await innerTask;
+        ApplySkillOverflowVisibility(spm);
+    }
+
+    private static void SkillPresentationBoardUpdateHandlerPostfix(object __instance)
+    {
+        if (__instance == null) return;
+        ApplySkillOverflowVisibility(__instance);
+        var captured = __instance;
+        MainThreadDispatcher.Enqueue(() => ApplySkillOverflowVisibility(captured));
     }
 
     private static void SkillPresentationRemoveSkillsPostfix(object __instance)

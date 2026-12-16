@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BazaarLauncher.Core;
 using Xunit;
 
@@ -779,5 +780,311 @@ public sealed class ClientLifecycleDecisionMathTests
             isExitAlreadyRequested);
 
         Assert.Equal(expectedAction, actual);
+    }
+
+    private static string ResolveRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "Bazaar.sln"))
+                && Directory.Exists(Path.Combine(dir.FullName, "tools")))
+            {
+                return dir.FullName;
+            }
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("未能向上定位 Bazaar.sln 仓库根目录。");
+    }
+
+    [Fact]
+    public void SharedLifecycleTruthCasesJson_AllSuitesMatchClientLifecycleDecisionMath()
+    {
+        string jsonPath = Path.Combine(ResolveRepoRoot(), "tools", "shared_lifecycle_truth_cases.json");
+        Assert.True(File.Exists(jsonPath), $"缺少双端共享真值用例矩阵: {jsonPath}");
+
+        using var doc = JsonDocument.Parse(File.ReadAllText(jsonPath));
+        var suites = doc.RootElement.GetProperty("suites");
+        int executedCases = 0;
+
+        foreach (var c in suites.GetProperty("two_step_tap_reconcile").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var exp = c.GetProperty("expected");
+            var r = ClientLifecycleDecisionMath.EvaluateTwoStepTapReconcile(
+                inp.GetProperty("currentState").GetInt32(),
+                inp.GetProperty("hasTooltipData").GetBoolean(),
+                inp.GetProperty("isAlreadyDisplayed").GetBoolean(),
+                inp.GetProperty("isTransitionLocked").GetBoolean());
+            Assert.Equal(exp.GetProperty("nextCardState").GetInt32(), r.NextCardState);
+            Assert.Equal(exp.GetProperty("shouldResetToPreview").GetBoolean(), r.ShouldResetToPreview);
+            Assert.Equal(exp.GetProperty("allowProceedPurchase").GetBoolean(), r.AllowProceedPurchase);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("two_step_tap_exit_or_disable").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var exp = c.GetProperty("expected");
+            var r = ClientLifecycleDecisionMath.EvaluateTwoStepTapExitOrDisable(
+                inp.GetProperty("currentState").GetInt32(),
+                inp.GetProperty("forceReset").GetBoolean(),
+                inp.GetProperty("hoveredTooltipLocked").GetBoolean(),
+                inp.GetProperty("isAlreadyDisplayed").GetBoolean());
+            Assert.Equal(exp.GetProperty("nextCardState").GetInt32(), r.NextCardState);
+            Assert.Equal(exp.GetProperty("shouldReset").GetBoolean(), r.ShouldReset);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("post_combat_buttons").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var exp = c.GetProperty("expected");
+            var r = ClientLifecycleDecisionMath.EvaluatePostCombatButtons(
+                inp.GetProperty("isInReplayState").GetBoolean(),
+                inp.GetProperty("isReplaySpawningCombatCards").GetBoolean(),
+                inp.GetProperty("isReplayExitRequested").GetBoolean(),
+                inp.GetProperty("isSceneOrDayTransitioning").GetBoolean(),
+                inp.GetProperty("isRecapPanelOpen").GetBoolean());
+            Assert.Equal(exp.GetProperty("allowReplay").GetBoolean(), r.AllowReplay);
+            Assert.Equal(exp.GetProperty("allowRecap").GetBoolean(), r.AllowRecap);
+            Assert.Equal(exp.GetProperty("allowBack").GetBoolean(), r.AllowBack);
+            Assert.Equal(exp.GetProperty("allowContinue").GetBoolean(), r.AllowContinue);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("carpet_fitted_shelf_padding").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            float actual = ClientLifecycleDecisionMath.ComputeCarpetFittedShelfPadding(
+                (float)inp.GetProperty("carpetLength").GetDouble(),
+                (float)inp.GetProperty("combinedWidth").GetDouble(),
+                inp.GetProperty("count").GetInt32(),
+                (float)inp.GetProperty("desiredPadding").GetDouble());
+            Assert.Equal((float)c.GetProperty("expected").GetDouble(), actual, precision: 4);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("opponent_carpet_blocking_reveal").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            bool actual = ClientLifecycleDecisionMath.EvaluateOpponentCarpetBlockingReveal(
+                inp.GetProperty("isCarpetUnrolling").GetBoolean(),
+                inp.GetProperty("isPvpCombatAppState").GetBoolean(),
+                inp.GetProperty("isCombatOrEncounterOrLootRunState").GetBoolean(),
+                inp.GetProperty("doesOpponentHaveCarpet").GetBoolean(),
+                inp.GetProperty("isOpponentCarpetActive").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), actual);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("stuck_card_tooltips_block_release").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            bool actual = ClientLifecycleDecisionMath.ShouldReleaseStuckCardTooltipsBlock(
+                inp.GetProperty("isCombatRunState").GetBoolean(),
+                inp.GetProperty("isCombatAppState").GetBoolean(),
+                inp.GetProperty("isSearchOpponentTransitioning").GetBoolean(),
+                inp.GetProperty("isCardTooltipsBlocked").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), actual);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("presentation_busy").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            bool actual = ClientLifecycleDecisionMath.EvaluatePresentationBusy(
+                inp.GetProperty("isSceneTransitioning").GetBoolean(),
+                inp.GetProperty("isNewDayTransitioning").GetBoolean(),
+                inp.GetProperty("isSimHandlerBusy").GetBoolean(),
+                inp.GetProperty("isTransitionInProcessing").GetBoolean(),
+                inp.GetProperty("isTransitionOutProcessing").GetBoolean(),
+                inp.GetProperty("isBoardAlive").GetBoolean(),
+                inp.GetProperty("isBoardCoreMutationBusy").GetBoolean(),
+                inp.GetProperty("isCarpetUnrolling").GetBoolean(),
+                inp.GetProperty("requireOpponentCarpetReady").GetBoolean(),
+                inp.GetProperty("isOpponentCarpetBlocking").GetBoolean(),
+                inp.GetProperty("requireRevealQueueIdle").GetBoolean(),
+                inp.GetProperty("isRevealQueueBusy").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), actual);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("exit_blocked").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            bool actual = ClientLifecycleDecisionMath.EvaluateExitBlocked(
+                inp.GetProperty("hasSelectionContextRules").GetBoolean(),
+                inp.GetProperty("selectionContextCanExit").GetBoolean(),
+                inp.GetProperty("isPresentationBusy").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), actual);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("pending_experience_storage_guard").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var exp = c.GetProperty("expected");
+            bool blk = ClientLifecycleDecisionMath.ShouldBlockOpeningStorageForPendingExperience(
+                inp.GetProperty("hasPendingXp").GetBoolean(),
+                inp.GetProperty("isExpModelQueuedInSequenceProcessor").GetBoolean(),
+                inp.GetProperty("stuckElapsedSec").GetDouble(),
+                inp.GetProperty("maxBlockSec").GetDouble());
+            bool sync = ClientLifecycleDecisionMath.ShouldAutoSyncStaleExperienceBar(
+                inp.GetProperty("hasPendingXp").GetBoolean(),
+                inp.GetProperty("isExpModelQueuedInSequenceProcessor").GetBoolean(),
+                inp.GetProperty("stuckElapsedSec").GetDouble(),
+                inp.GetProperty("maxBlockSec").GetDouble());
+            Assert.Equal(exp.GetProperty("shouldBlock").GetBoolean(), blk);
+            Assert.Equal(exp.GetProperty("shouldAutoSync").GetBoolean(), sync);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("pending_day_changed_deadman_gate").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            bool actual = ClientLifecycleDecisionMath.ShouldBypassStuckPendingDayChangedGate(
+                inp.GetProperty("isNewDayActive").GetBoolean(),
+                inp.GetProperty("hasPendingDayChanged").GetBoolean(),
+                inp.GetProperty("hasPreNewDayBlocker").GetBoolean(),
+                inp.GetProperty("pendingWithoutActiveElapsedSec").GetDouble(),
+                inp.GetProperty("maxPendingBlockSec").GetDouble(),
+                inp.GetProperty("maxOrphanPendingSec").GetDouble());
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), actual);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("dynamic_card_vfx_root_direct_child").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            bool actual = ClientLifecycleDecisionMath.IsDynamicCardVfxRootDirectChild(
+                inp.GetProperty("childName").GetString(),
+                inp.GetProperty("hasPoolableComponent").GetBoolean(),
+                inp.GetProperty("onlyUpgradeOrTiered").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), actual);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("encounter_picker_hide_fast_path").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var exp = c.GetProperty("expected");
+            var d = ClientLifecycleDecisionMath.EvaluateEncounterPickerHideFastPath(
+                inp.GetProperty("isDirectorAlive").GetBoolean(),
+                inp.GetProperty("isDirectorPlaying").GetBoolean(),
+                inp.GetProperty("isPickerHidden").GetBoolean(),
+                inp.GetProperty("jumpToEnd").GetBoolean(),
+                inp.GetProperty("currentTime").GetDouble(),
+                inp.GetProperty("endLoopTime").GetDouble(),
+                inp.GetProperty("skipBoardRevealEffect").GetBoolean(),
+                inp.GetProperty("requestedSpeed").GetDouble(),
+                inp.GetProperty("outOfCombatSpeedMultiplier").GetInt32(),
+                inp.GetProperty("minFloorSpeed").GetDouble(),
+                inp.GetProperty("oocScale").GetDouble());
+            Assert.Equal(exp.GetProperty("shouldCompleteImmediately").GetBoolean(), d.ShouldCompleteImmediately);
+            Assert.Equal(exp.GetProperty("acceleratedSpeed").GetDouble(), d.AcceleratedSpeed, precision: 4);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("upper_area_layer4_locks").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var exp = c.GetProperty("expected");
+            var d = ClientLifecycleDecisionMath.EvaluateUpperAreaLayer4Locks(
+                inp.GetProperty("isChoiceRunState").GetBoolean(),
+                inp.GetProperty("isTransitionOutStuck").GetBoolean(),
+                inp.GetProperty("isTransitionInStuck").GetBoolean(),
+                inp.GetProperty("isPickerExiting").GetBoolean(),
+                inp.GetProperty("isStashLockStuck").GetBoolean(),
+                inp.GetProperty("isGateReadyToProceed").GetBoolean());
+            Assert.Equal(exp.GetProperty("hasStuckLocks").GetBoolean(), d.HasStuckLocks);
+            Assert.Equal(exp.GetProperty("shouldClearVisualSequenceGate").GetBoolean(), d.ShouldClearVisualSequenceGate);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("encounter_picker_l1_reset").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var exp = c.GetProperty("expected");
+            bool isChoice = inp.GetProperty("isChoiceRunState").GetBoolean();
+            var actualAction = ClientLifecycleDecisionMath.EvaluateEncounterPickerL1ResetAction(
+                isChoice,
+                inp.GetProperty("isBoundToActiveSequenceModel").GetBoolean(),
+                inp.GetProperty("isInObjectPool").GetBoolean());
+            Assert.Equal(exp.GetProperty("action").GetString(), actualAction.ToString());
+            Assert.Equal(
+                exp.GetProperty("allowPurgeSequenceNodes").GetBoolean(),
+                ClientLifecycleDecisionMath.ShouldPurgeActivePickerSequenceNodes(isChoice));
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("primary_tooltip_visibility_reconcile").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var actual = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
+                inp.GetProperty("isBeforeShowEntry").GetBoolean(),
+                inp.GetProperty("isCardToCardTransitionActive").GetBoolean(),
+                inp.GetProperty("isLocked").GetBoolean(),
+                inp.GetProperty("isLegendTrayOnlyMode").GetBoolean(),
+                inp.GetProperty("isFadeOutActive").GetBoolean(),
+                inp.GetProperty("isFadeInActive").GetBoolean(),
+                inp.GetProperty("hasCurrentCardOrData").GetBoolean(),
+                inp.GetProperty("isNodeActiveInProcessor").GetBoolean(),
+                inp.GetProperty("hasSpawnedNodeComponent").GetBoolean(),
+                inp.GetProperty("isNodeCompleted").GetBoolean(),
+                inp.GetProperty("isControllerInPool").GetBoolean(),
+                inp.GetProperty("pastShowGraceWindow").GetBoolean(),
+                inp.GetProperty("isCanvasHiderVisible").GetBoolean(),
+                inp.GetProperty("isRootCanvasEnabled").GetBoolean(),
+                (float)inp.GetProperty("canvasGroupAlpha").GetDouble(),
+                inp.GetProperty("isMobilePlatformMode").GetBoolean(),
+                (float)inp.GetProperty("mobileScrollRectWidth").GetDouble(),
+                (float)inp.GetProperty("mobileScrollRectAnchoredX").GetDouble());
+            Assert.Equal(c.GetProperty("expected").GetString(), actual.ToString());
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("stale_primary_tooltip_fadeout_block").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            bool actual = ClientLifecycleDecisionMath.ShouldBlockStalePrimaryTooltipFadeOutComplete(
+                inp.GetProperty("isSamePrimaryController").GetBoolean(),
+                inp.GetProperty("hasCurrentCard").GetBoolean(),
+                inp.GetProperty("isFadeInActive").GetBoolean(),
+                inp.GetProperty("hasCurrentTooltipData").GetBoolean(),
+                inp.GetProperty("isNodeActiveInProcessor").GetBoolean(),
+                inp.GetProperty("isNodeCompleted").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), actual);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("levelup_banner_exit_cleanup").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var actual = ClientLifecycleDecisionMath.EvaluateLevelUpBannerExitCleanup(
+                inp.GetProperty("isInLevelUpState").GetBoolean(),
+                inp.GetProperty("isAnyBannerActive").GetBoolean(),
+                inp.GetProperty("isCombatOrReplayState").GetBoolean(),
+                inp.GetProperty("isWithinExitGraceWindow").GetBoolean(),
+                inp.GetProperty("shouldLoop").GetBoolean(),
+                inp.GetProperty("isTimelinePlaying").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetString(), actual.ToString());
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("pvp_transition_enter").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            var actual = ClientLifecycleDecisionMath.EvaluatePvpTransitionEnter(
+                inp.GetProperty("skipPvpVsIntro").GetBoolean(),
+                inp.GetProperty("hasAllSkipHandles").GetBoolean(),
+                inp.GetProperty("isInTransition").GetBoolean(),
+                inp.GetProperty("isAlreadyInPvpCombatState").GetBoolean(),
+                inp.GetProperty("isExitAlreadyRequested").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetString(), actual.ToString());
+            executedCases++;
+        }
+
+        Assert.True(executedCases >= 70, $"双端共享真值用例矩阵应至少执行 70 组核心用例，实际={executedCases}");
     }
 }

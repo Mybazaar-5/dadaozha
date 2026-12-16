@@ -489,6 +489,327 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         }
     }
 
+    /// <summary>
+    /// 沙盒实验室专属热切换：在 session.Gate 锁内原子更新本局历史版本卡覆写、重建隔离 RunModContext、
+    /// 就地重绑已有实例 CoreCard（保留 InstanceId/Slot/附魔/永久数值/标签，处理跨尺寸如 Eagle Sigil 重排或退背包，
+    /// 清空无任务历史版的幽灵任务）并强制触发 VisualBindingsRevision++ + PendingExternalForceStateSync + SyncAfterExternalMutation。
+    /// </summary>
+    public async Task<SandboxOpResult> ApplyHistoricalOverridesAsync(
+        string accountId,
+        IReadOnlyDictionary<string, string>? overrides,
+        string? presetId,
+        CancellationToken ct)
+    {
+        var (ok, err, session, handle) = await TryEnterSandboxSessionAsync(accountId, ct);
+        if (!ok || session == null || handle == null)
+            return new SandboxOpResult(false, err ?? "当前未处于沙盒实验室对局中");
+
+        bool mutated = false;
+        try
+        {
+            var run = handle.Run;
+            run.CustomRules ??= new CustomRunRuleSet();
+
+            Dictionary<string, string>? normalizedOverrides = null;
+            if (overrides is { Count: > 0 })
+            {
+                normalizedOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in overrides)
+                {
+                    string k = kv.Key?.Trim() ?? string.Empty;
+                    string v = kv.Value?.Trim() ?? string.Empty;
+                    if (k.Length > 0 && v.Length > 0)
+                        normalizedOverrides[k] = v;
+                }
+                if (normalizedOverrides.Count == 0)
+                    normalizedOverrides = null;
+            }
+
+            run.CustomRules.HistoricalCardOverrides = normalizedOverrides;
+            run.CustomRules.HistoricalPresetId = normalizedOverrides != null && !string.IsNullOrWhiteSpace(presetId)
+                ? presetId.Trim()
+                : null;
+
+            var selection = RunContentSelection.FromRules(run.CustomRules);
+            var newCtx = _modHost.ResolveRunModContext(
+                selection,
+                _pool,
+                handle.Engine.ActiveMonsters,
+                handle.Engine.ActiveArchetypeIndex ?? CardArchetypeIndex.Build(_pool, _modHost.ActiveRepository));
+
+            handle.Engine.ApplySandboxContentContext(newCtx);
+
+            int reboundCount = RebindExistingCardsInSandboxRun(run, newCtx.Repository);
+            run.VisualBindingsRevision++;
+            run.PendingExternalForceStateSync = true;
+            handle.Engine.SyncAfterExternalMutation(run.PendingExternalSyncEvents);
+            string sessionAccountId = !string.IsNullOrWhiteSpace(session.AccountId) ? session.AccountId : accountId;
+            PersistSandboxRun(run, sessionAccountId);
+            mutated = true;
+
+            int enabledCount = normalizedOverrides?.Count ?? 0;
+            string msg = enabledCount == 0
+                ? $"已恢复当前版本并刷新沙盒对局（重绑 {reboundCount} 张卡牌）"
+                : $"已即时生效 {enabledCount} 张历史版本卡（重绑 {reboundCount} 张卡牌）";
+
+            return new SandboxOpResult(
+                true,
+                msg,
+                BuildBoardSnapshotDto(run, newCtx.Repository));
+        }
+        finally
+        {
+            session.Gate.Release();
+            if (mutated)
+            {
+                string notifyAccountId = !string.IsNullOrWhiteSpace(session.AccountId) ? session.AccountId : accountId;
+                NotifyAdvisorAfterRelease(notifyAccountId);
+            }
+        }
+    }
+
+    private static int RebindExistingCardsInSandboxRun(RunState run, GameDataRepository newRepo)
+    {
+        int maxSlots = run.GetMaxEnchantmentSlots();
+        int reboundCount = 0;
+
+        // 暂存需要按新尺寸重放的物品，先统一移除旧网格占位再按原槽位/同区/背包依次重放
+        var resizedHandItems = new List<(RunState.CardEntry Entry, int PreferredSlot)>();
+        var resizedStashItems = new List<(RunState.CardEntry Entry, int PreferredSlot)>();
+
+        foreach (var entry in run.Cards.Values)
+        {
+            if (entry.CoreCard == null)
+                continue;
+            if (entry.Type != ECardType.Item && entry.Type != ECardType.Skill)
+                continue;
+
+            string coreTplId = RunState.ResolveCoreTemplateId(entry);
+            var newTpl = newRepo.GetCard(coreTplId);
+            if (newTpl == null)
+                continue;
+
+            var oldCore = entry.CoreCard;
+            var oldSize = entry.Size;
+            var clampedTier = SpawnQueryEngine.ClampToSupportedTier(newTpl, oldCore.Tier);
+
+            var rebound = new CardInstance(newTpl, clampedTier, enchantment: null, instanceId: entry.InstanceId);
+
+            // 严守 Rule I：全部附魔恢复均走 CardInstance.TryApplyEnchantmentUnified
+            if (entry.Type == ECardType.Item)
+            {
+                for (int i = oldCore.PermanentExtraEnchantments.Count - 1; i >= 0; i--)
+                {
+                    string extraEnch = oldCore.PermanentExtraEnchantments[i];
+                    if (!string.IsNullOrWhiteSpace(extraEnch))
+                        rebound.TryApplyEnchantmentUnified(extraEnch, DurationTarget.Permanent, maxSlots, preventOverride: false);
+                }
+                if (!string.IsNullOrWhiteSpace(oldCore.PermanentEnchantment))
+                    rebound.TryApplyEnchantmentUnified(oldCore.PermanentEnchantment, DurationTarget.Permanent, maxSlots, preventOverride: false);
+
+                for (int i = oldCore.DayExtraEnchantments.Count - 1; i >= 0; i--)
+                {
+                    string dayEnch = oldCore.DayExtraEnchantments[i];
+                    if (!string.IsNullOrWhiteSpace(dayEnch))
+                        rebound.TryApplyEnchantmentUnified(dayEnch, DurationTarget.Day, maxSlots, preventOverride: false);
+                }
+                if (!string.IsNullOrWhiteSpace(oldCore.DayEnchantment))
+                    rebound.TryApplyEnchantmentUnified(oldCore.DayEnchantment, DurationTarget.Day, maxSlots, preventOverride: false);
+
+                for (int i = oldCore.HourExtraEnchantments.Count - 1; i >= 0; i--)
+                {
+                    string hourEnch = oldCore.HourExtraEnchantments[i];
+                    if (!string.IsNullOrWhiteSpace(hourEnch))
+                        rebound.TryApplyEnchantmentUnified(hourEnch, DurationTarget.Hour, maxSlots, preventOverride: false);
+                }
+                if (!string.IsNullOrWhiteSpace(oldCore.HourEnchantment))
+                    rebound.TryApplyEnchantmentUnified(oldCore.HourEnchantment, DurationTarget.Hour, maxSlots, preventOverride: false);
+            }
+
+            // 恢复永久/日/小时属性修正（防原版 Small 历史态残留 Tiny 属性）
+            foreach (var kv in oldCore.PermanentAdd)
+            {
+                if (string.Equals(kv.Key, "Tiny", StringComparison.OrdinalIgnoreCase) && newTpl.CardSize == CardSize.Small)
+                    continue;
+                rebound.PermanentAdd[kv.Key] = kv.Value;
+            }
+            foreach (var kv in oldCore.PermanentMult) rebound.PermanentMult[kv.Key] = kv.Value;
+            foreach (var kv in oldCore.PermanentAdditiveMult) rebound.PermanentAdditiveMult[kv.Key] = kv.Value;
+            foreach (var kv in oldCore.DayAdd)
+            {
+                if (string.Equals(kv.Key, "Tiny", StringComparison.OrdinalIgnoreCase) && newTpl.CardSize == CardSize.Small)
+                    continue;
+                rebound.DayAdd[kv.Key] = kv.Value;
+            }
+            foreach (var kv in oldCore.DayMult) rebound.DayMult[kv.Key] = kv.Value;
+            foreach (var kv in oldCore.DayAdditiveMult) rebound.DayAdditiveMult[kv.Key] = kv.Value;
+            foreach (var kv in oldCore.HourAdd)
+            {
+                if (string.Equals(kv.Key, "Tiny", StringComparison.OrdinalIgnoreCase) && newTpl.CardSize == CardSize.Small)
+                    continue;
+                rebound.HourAdd[kv.Key] = kv.Value;
+            }
+            foreach (var kv in oldCore.HourMult) rebound.HourMult[kv.Key] = kv.Value;
+            foreach (var kv in oldCore.HourAdditiveMult) rebound.HourAdditiveMult[kv.Key] = kv.Value;
+
+            // 严守 Layer 1 标签防火墙：仅保留合法可见标签，禁写 Tiny
+            foreach (string tag in oldCore.ExtraTags)
+            {
+                if (CardTagContract.TryAcceptVisibleTag(tag))
+                    rebound.ExtraTags.Add(tag.Trim());
+            }
+            foreach (string tag in oldCore.PermanentRemovedTags) rebound.PermanentRemovedTags.Add(tag);
+            foreach (string tag in oldCore.DayTags)
+            {
+                if (CardTagContract.TryAcceptVisibleTag(tag))
+                    rebound.DayTags.Add(tag.Trim());
+            }
+            foreach (string tag in oldCore.DayRemovedTags) rebound.DayRemovedTags.Add(tag);
+            foreach (string tag in oldCore.HourTags)
+            {
+                if (CardTagContract.TryAcceptVisibleTag(tag))
+                    rebound.HourTags.Add(tag.Trim());
+            }
+            foreach (string tag in oldCore.HourRemovedTags) rebound.HourRemovedTags.Add(tag);
+
+            rebound.IsDirectionReversed = oldCore.IsDirectionReversed;
+
+            // 仅当新模板仍具备 Quests 定义时才保留已完成的同名任务，无任务历史版彻底清除幽灵任务
+            if (newTpl.Quests is { Count: > 0 })
+            {
+                var validQuestKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int qi = 0; qi < newTpl.Quests.Count; qi++)
+                {
+                    var q = newTpl.Quests[qi];
+                    if (q?.Entries == null) continue;
+                    for (int ei = 0; ei < q.Entries.Count; ei++)
+                    {
+                        string attrType = q.Entries[ei]?.AttributeType?.Trim() ?? string.Empty;
+                        if (!string.IsNullOrEmpty(attrType))
+                            validQuestKeys.Add(attrType);
+                    }
+                }
+                bool anyCompleted = false;
+                foreach (string qid in oldCore.CompletedQuests)
+                {
+                    if (validQuestKeys.Contains(qid))
+                    {
+                        rebound.CompletedQuests.Add(qid);
+                        anyCompleted = true;
+                    }
+                }
+                foreach (var kv in oldCore.QuestProgress)
+                {
+                    if (validQuestKeys.Contains(kv.Key))
+                        rebound.QuestProgress[kv.Key] = kv.Value;
+                }
+                if (anyCompleted)
+                    rebound.RebuildTierAndEnchantmentData();
+            }
+            else
+            {
+                entry.SyncedCompletedQuests.Clear();
+            }
+
+            rebound.MarkAttributeDirty();
+            rebound.StartSlot = oldCore.StartSlot;
+
+            var newSize = entry.Type == ECardType.Skill
+                ? ShopEngine.ParseSize(newTpl.Size)
+                : ToEntryCardSize(rebound.EffectiveSize);
+            entry.Tier = ShopEngine.ParseTier(rebound.Tier.ToString());
+            entry.Size = newSize;
+            entry.BindAlignedCoreCard(rebound);
+            EnchantmentConvergenceHub.RegisterEntryEnchantmentState(run, entry, bumpRevisionIfMultiEnchant: false);
+
+            if (entry.Type == ECardType.Item && entry.Owner == ECombatantId.Player)
+            {
+                int prefSlot = entry.Socket.HasValue ? Math.Clamp((int)entry.Socket.Value, 0, 9) : Math.Clamp(oldCore.StartSlot, 0, 9);
+                if (entry.Section == EInventorySection.Hand)
+                {
+                    run.HandGrid.Remove(oldCore);
+                    if (newSize == oldSize && run.HandGrid.TryPlaceOrShift(rebound, prefSlot))
+                    {
+                        entry.Socket = (EContainerSocketId)Math.Clamp(rebound.StartSlot, 0, 9);
+                    }
+                    else
+                    {
+                        resizedHandItems.Add((entry, prefSlot));
+                    }
+                }
+                else if (entry.Section == EInventorySection.Stash)
+                {
+                    run.StashGrid.Remove(oldCore);
+                    if (newSize == oldSize && run.StashGrid.TryPlaceOrShift(rebound, prefSlot))
+                    {
+                        entry.Socket = (EContainerSocketId)Math.Clamp(rebound.StartSlot, 0, 9);
+                    }
+                    else
+                    {
+                        resizedStashItems.Add((entry, prefSlot));
+                    }
+                }
+            }
+
+            reboundCount++;
+        }
+
+        // 处理跨尺寸变动（如 Eagle Sigil Small <-> Medium）：优先原位/挤位重排，放不下则退储藏箱
+        foreach (var (entry, prefSlot) in resizedHandItems)
+        {
+            var card = entry.CoreCard!;
+            if (run.HandGrid.TryPlaceOrShift(card, prefSlot)
+                || run.HandGrid.TryPlaceWithDisplaceOrSwap(card, prefSlot)
+                || run.HandGrid.TryAddAuto(card))
+            {
+                entry.Section = EInventorySection.Hand;
+                entry.Socket = (EContainerSocketId)Math.Clamp(card.StartSlot, 0, 9);
+            }
+            else if (run.StashGrid.TryAddAuto(card))
+            {
+                entry.Section = EInventorySection.Stash;
+                entry.Socket = (EContainerSocketId)Math.Clamp(card.StartSlot, 0, 9);
+            }
+        }
+
+        foreach (var (entry, prefSlot) in resizedStashItems)
+        {
+            var card = entry.CoreCard!;
+            if (run.StashGrid.TryPlaceOrShift(card, prefSlot)
+                || run.StashGrid.TryPlaceWithDisplaceOrSwap(card, prefSlot)
+                || run.StashGrid.TryAddAuto(card))
+            {
+                entry.Section = EInventorySection.Stash;
+                entry.Socket = (EContainerSocketId)Math.Clamp(card.StartSlot, 0, 9);
+            }
+            else if (run.HandGrid.TryAddAuto(card))
+            {
+                entry.Section = EInventorySection.Hand;
+                entry.Socket = (EContainerSocketId)Math.Clamp(card.StartSlot, 0, 9);
+            }
+        }
+
+        // 同步因挤位发生槽位偏移的网格内所有条目
+        foreach (var c in run.HandGrid.Cards)
+        {
+            if (run.Cards.TryGetValue(c.InstanceId, out var ce))
+            {
+                ce.Section = EInventorySection.Hand;
+                ce.Socket = (EContainerSocketId)Math.Clamp(c.StartSlot, 0, 9);
+            }
+        }
+        foreach (var c in run.StashGrid.Cards)
+        {
+            if (run.Cards.TryGetValue(c.InstanceId, out var ce))
+            {
+                ce.Section = EInventorySection.Stash;
+                ce.Socket = (EContainerSocketId)Math.Clamp(c.StartSlot, 0, 9);
+            }
+        }
+
+        return reboundCount;
+    }
+
     // ── 内部辅助实现 ────────────────────────────────────────────────────────
 
     private async Task<(bool Ok, string? Error, Session? Session, SessionRegistry.Handle? Handle)> TryEnterSandboxSessionAsync(
@@ -498,7 +819,14 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
         if (string.IsNullOrWhiteSpace(accountId))
             return (false, "玩家账号未认证", null, null);
 
-        var session = _sessions.GetByAccount(accountId);
+        string cleanAccountId = accountId.Trim();
+        var session = _sessions.GetByAccount(cleanAccountId);
+        if (session == null && Guid.TryParse(cleanAccountId, out var parsedAccountGuid))
+        {
+            // 兼容调用方传入 "D"（带连字符）或 "N"（无连字符）两种 GUID 账号键，避免会话索引查空
+            session = _sessions.GetByAccount(parsedAccountGuid.ToString("N"))
+                      ?? _sessions.GetByAccount(parsedAccountGuid.ToString("D"));
+        }
         if (session == null)
             return (false, "当前账号尚未进入游戏对局，请先以沙盒实验室模式开局", null, null);
 
@@ -528,11 +856,11 @@ public sealed class SandboxEngineService : ISandboxEngineBridge
     private (GameDataRepository Repo, CardPool Pool, ModRuntimeContext RuntimeContext) ResolveSandboxContextWithRuntime(SessionRegistry.Handle handle)
     {
         var run = handle.Run;
-        var selected = run.CustomRules?.SelectedModIds;
-        if (selected is { Count: > 0 })
+        var selection = RunContentSelection.FromRules(run.CustomRules);
+        if (selection.HasHistoricalOverrides || selection.SelectedModIds is { Count: > 0 })
         {
             var ctx = _modHost.ResolveRunModContext(
-                selected,
+                selection,
                 _pool,
                 handle.Engine.ActiveMonsters,
                 handle.Engine.ActiveArchetypeIndex ?? CardArchetypeIndex.Build(_pool, _modHost.ActiveRepository));

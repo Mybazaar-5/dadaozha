@@ -47,12 +47,13 @@ public sealed class ShopEngine
     public const int MaxMonsterLootSlotsPerPage = 10;
     public const int MaxShelfSlotWidth = 10;
 
-    /// <summary>分页怪物战利品自选模式下的单张候选战利品元数据。</summary>
+    /// <summary>分页怪物战利品自选模式下的单张候选战利品元数据（完整透传 IsTiny）。</summary>
     public sealed record MonsterLootCandidate(
         CardPool.CardTemplate Template,
         ETier Tier,
         string? Enchantment,
-        int SlotCost);
+        int SlotCost,
+        bool IsTiny = false);
 
     /// <summary>商人货架单卡 25% 折扣绿标元信息（与 BuyPrice 协同生效，Reroll 时随货架清空重掷）。</summary>
     public sealed record MerchantDiscountInfo(
@@ -532,11 +533,18 @@ public sealed class ShopEngine
             {
                 var tpl = _pool.Get(item.TemplateId);
                 if (tpl == null) continue;
+                bool isTiny = item.IsTiny
+                    && string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                    && ParseSize(tpl.Size) != ECardSize.Small;
+                int slotCost = item.SlotCost > 0
+                    ? item.SlotCost
+                    : GetMonsterLootSlotCost(tpl, isTiny);
                 restoredPage.Add(new MonsterLootCandidate(
                     tpl,
                     ParseTier(item.Tier),
                     item.Enchantment,
-                    Math.Max(1, item.SlotCost)));
+                    Math.Max(1, slotCost),
+                    isTiny));
             }
             if (restoredPage.Count > 0)
                 _monsterLootPages.Add(restoredPage);
@@ -557,7 +565,8 @@ public sealed class ShopEngine
                     c.Template.Id,
                     c.Tier.ToString(),
                     c.Enchantment,
-                    c.SlotCost))
+                    c.SlotCost,
+                    c.IsTiny))
                 .ToList());
         }
         _run.MonsterLootPageIndex = CurrentMonsterLootPageIndex;
@@ -902,16 +911,18 @@ public sealed class ShopEngine
             }
         }
 
-        var effectiveRules = rules ?? ActiveRules;
+        var effectiveRules = rules ?? ActiveRules ?? _run.CustomRules;
         HashSet<string>? bannedIds = effectiveRules?.BannedEncounterIds is { Count: > 0 }
             ? new HashSet<string>(effectiveRules.BannedEncounterIds, StringComparer.OrdinalIgnoreCase)
             : null;
         bool IsBanned(string id) => bannedIds != null && bannedIds.Contains(id);
 
+        bool hasEndlessLateWeights = effectiveRules?.IsEndlessEnabled == true && day >= EndlessLateEncounterWeightStartDay;
         var hexSummary = ResolveActiveHextechSummary();
         bool hasMultipliers = (effectiveRules?.EncounterCategoryMultipliers is { Count: > 0 })
                            || (effectiveRules?.HasMutator(MutatorCatalog.EventCarnival) == true)
-                           || Math.Abs(hexSummary.EventAndPedestalWeightMultiplier - 1.0) > 1e-6;
+                           || Math.Abs(hexSummary.EventAndPedestalWeightMultiplier - 1.0) > 1e-6
+                           || hasEndlessLateWeights;
         var effectiveIndex = hasMultipliers ? (archetypeIndex ?? GetOrBuildArchetypeIndex()) : archetypeIndex;
 
         double GetCategoryMultiplier(EEncounterWeightCategory category)
@@ -952,6 +963,10 @@ public sealed class ShopEngine
                     ? c
                     : CardArchetypeIndex.ClassifyEncounter(tpl, _repo.GetCard(tpl.Id));
                 mult = GetCategoryMultiplier(cat);
+                if (hasEndlessLateWeights && mult > 0.0)
+                {
+                    mult *= ComputeEndlessLateEncounterWeightMultiplier(tpl, cat, Math.Max(1, day), effectiveRules);
+                }
             }
             if (tpl.ModSpawnWeight.HasValue && double.IsFinite(tpl.ModSpawnWeight.Value))
             {
@@ -1050,6 +1065,29 @@ public sealed class ShopEngine
             double travelAgentMult = GetCategoryMultiplier(EEncounterWeightCategory.EventExpeditionAgent);
             bool allowAmplifiedTravelAgent = travelAgentMult > 1.0;
 
+            // 无尽模式 Day 13+：附魔祭坛（The Artist / 12 座野外定向附魔祭坛）、Tok's Clocks 与常驻高价值特殊事件不再被单局唯一永久锁死，
+            // 仍严格遵守同日不重复（dailyVisited）、同小时不重复（pickedIds）与官方天数窗，根治无尽几十天后彻底刷不到词条点/特殊事件（Bug-09）。
+            HashSet<string>? effectiveVisitedSingleSpawn = _run.VisitedSingleSpawnEncounterIds;
+            if (hasEndlessLateWeights && _run.VisitedSingleSpawnEncounterIds.Count > 0)
+            {
+                HashSet<string>? filteredSingleSpawn = null;
+                foreach (string vid in _run.VisitedSingleSpawnEncounterIds)
+                {
+                    var vTpl = _pool.Get(vid);
+                    if (!IsEndlessRepeatableLateEncounter(vTpl, actualDay, effectiveRules))
+                    {
+                        filteredSingleSpawn ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        filteredSingleSpawn.Add(vid);
+                    }
+                }
+                effectiveVisitedSingleSpawn = filteredSingleSpawn ?? EmptySingleSpawnSet;
+            }
+            bool IsBlockedBySingleSpawn(CardPool.CardTemplate? enc)
+                => enc != null
+                   && effectiveVisitedSingleSpawn != null
+                   && IsEffectiveSingleSpawnEncounter(enc)
+                   && effectiveVisitedSingleSpawn.Contains(enc.Id);
+
             bool IsExcludedInRun(string encId)
             {
                 if (string.IsNullOrWhiteSpace(encId)) return false;
@@ -1063,7 +1101,7 @@ public sealed class ShopEngine
                 if (IsExcludedInRun(enc.Id) || IsBanned(enc.Id)) return false;
                 if (!IsWithinOfficialDayWindow(enc, actualDay, (int)hour, hero, allowAmplifiedTravelAgent))
                     return false;
-                if (IsEffectiveSingleSpawnEncounter(enc) && _run.VisitedSingleSpawnEncounterIds.Contains(enc.Id))
+                if (IsBlockedBySingleSpawn(enc))
                     return false;
                 if (CardPool.IsExcludedDevOrStoryTemplate(enc) ||
                     string.Equals(enc.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase))
@@ -1159,7 +1197,8 @@ public sealed class ShopEngine
                     allHourlyEvents,
                     includedEventIds,
                     CardArchetypeIndex.TheCultEncounterId,
-                    IsEligibleEncounter))
+                    IsEligibleEncounter,
+                    effectiveVisitedSingleSpawn))
                 {
                     tierExemptIds.Add(CardArchetypeIndex.TheCultEncounterId);
                 }
@@ -1252,9 +1291,9 @@ public sealed class ShopEngine
             CardPool.CardTemplate? m1 = null;
             if (leftMerchants.Count > 0)
             {
-                m1 = RollEmpiricalSlotEncounterWithDailyDedup(leftMerchants, maxMerchantDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
-                  ?? RollEmpiricalSlotEncounterWithDailyDedup(leftMerchants, maxMerchantDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
-                  ?? RollEmpiricalSlotEncounterWithDailyDedup(leftMerchants, maxMerchantDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
+                m1 = RollEmpiricalSlotEncounterWithDailyDedup(leftMerchants, maxMerchantDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
+                  ?? RollEmpiricalSlotEncounterWithDailyDedup(leftMerchants, maxMerchantDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
+                  ?? RollEmpiricalSlotEncounterWithDailyDedup(leftMerchants, maxMerchantDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
                   ?? RollEmpiricalSlotEncounterWithDailyDedup(leftMerchants, maxMerchantDayTier, pickedIds, visitedSingleSpawn: null, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng);
             }
             else if (!hasMultipliers)
@@ -1262,15 +1301,15 @@ public sealed class ShopEngine
                 var allMerchants = allHourlyEvents
                     .Where(e => OfficialEncounterSchedule.ClassifySlot(e, IsMerchantEncounter(e)) == EOfficialEncounterSlot.LeftMerchant)
                     .ToList();
-                m1 = RollEmpiricalSlotEncounterWithDailyDedup(allMerchants, maxMerchantDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: false, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
-                  ?? RollEmpiricalSlotEncounterWithDailyDedup(allMerchants, maxMerchantDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
+                m1 = RollEmpiricalSlotEncounterWithDailyDedup(allMerchants, maxMerchantDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: false, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
+                  ?? RollEmpiricalSlotEncounterWithDailyDedup(allMerchants, maxMerchantDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng)
                   ?? RollEmpiricalSlotEncounterWithDailyDedup(allMerchants, maxMerchantDayTier, pickedIds, visitedSingleSpawn: null, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: true, streamRng);
             }
 
             if (m1 == null)
             {
-                m1 = RollEmpiricalSlotEncounterWithDailyDedup(middleEvents, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: false, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
-                  ?? RollEmpiricalSlotEncounterWithDailyDedup(activeEventPool, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, activeWeightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                m1 = RollEmpiricalSlotEncounterWithDailyDedup(middleEvents, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: false, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                  ?? RollEmpiricalSlotEncounterWithDailyDedup(activeEventPool, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, activeWeightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
                   ?? RollEmpiricalSlotEncounterWithDailyDedup(activeEventPool, maxDayTier, pickedIds, visitedSingleSpawn: null, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, activeWeightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng);
             }
             if (m1 != null)
@@ -1305,7 +1344,7 @@ public sealed class ShopEngine
             // 不被自然发牌去重集 OfferedDayEncounterIds 阻塞，确保玩家再次消耗徽章/道具时可正常重召
             var prioritizedUnlocked = nonMerchants
                 .Where(e => unlockedExclusionIds.Contains(e.Id) &&
-                            !_run.VisitedSingleSpawnEncounterIds.Contains(e.Id) &&
+                            !IsBlockedBySingleSpawn(e) &&
                             (visitedTodayIds == null || !visitedTodayIds.Contains(e.Id)))
                 .ToList();
 
@@ -1316,7 +1355,7 @@ public sealed class ShopEngine
                 _ => new HashSet<string>(visitedTodayIds, StringComparer.OrdinalIgnoreCase),
             };
             CardPool.CardTemplate? midPick = prioritizedUnlocked.Count > 0
-                ? RollEmpiricalSlotEncounterWithDailyDedup(prioritizedUnlocked, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, visitedTodaySet, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                ? RollEmpiricalSlotEncounterWithDailyDedup(prioritizedUnlocked, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, visitedTodaySet, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
                 : null;
             ECardType midPickType = ECardType.EventEncounter;
 
@@ -1346,7 +1385,7 @@ public sealed class ShopEngine
                         return false;
                     if (actualDay < 10 && CardPool.NonHourlyMilestoneEnchantPedestalIds.Contains(p.Id))
                         return false;
-                    if (enforceSingleSpawn && IsEffectiveSingleSpawnEncounter(p) && _run.VisitedSingleSpawnEncounterIds.Contains(p.Id))
+                    if (enforceSingleSpawn && IsBlockedBySingleSpawn(p))
                         return false;
                     if (enforceMinDay)
                         return IsWithinOfficialDayWindow(p, actualDay, (int)hour, hero, allowAmplifiedTravelAgent);
@@ -1458,7 +1497,7 @@ public sealed class ShopEngine
                             unvisitedPedestals,
                             maxDayTier,
                             pickedIds,
-                            relaxedSingleSpawnForGuaranteed ? null : _run.VisitedSingleSpawnEncounterIds,
+                            relaxedSingleSpawnForGuaranteed ? null : effectiveVisitedSingleSpawn,
                             dailyVisited,
                             allowExceedDayCap: true,
                             allowDailyFallback: guaranteedPedestalHour,
@@ -1480,14 +1519,14 @@ public sealed class ShopEngine
             if (midPick == null)
             {
                 // P2-28：回退链优先放宽 allowDailyFallback 与 allowExceedDayCap，严格保留 visitedSingleSpawn，仅整池为空时再放宽
-                midPick = RollEmpiricalSlotEncounterWithDailyDedup(effectiveMiddlePool, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
-                       ?? RollEmpiricalSlotEncounterWithDailyDedup(effectiveMiddlePool, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: false, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
-                       ?? RollEmpiricalSlotEncounterWithDailyDedup(GetNonMerchantFallbackPool(), maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                midPick = RollEmpiricalSlotEncounterWithDailyDedup(effectiveMiddlePool, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                       ?? RollEmpiricalSlotEncounterWithDailyDedup(effectiveMiddlePool, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: false, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                       ?? RollEmpiricalSlotEncounterWithDailyDedup(GetNonMerchantFallbackPool(), maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
                        ?? RollEmpiricalSlotEncounterWithDailyDedup(GetNonMerchantFallbackPool(), maxDayTier, pickedIds, visitedSingleSpawn: null, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng);
             }
             if (midPick == null && GetNonMerchantFallbackPool().Count == 0)
             {
-                midPick = RollEmpiricalSlotEncounterWithDailyDedup(activeEventPool, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                midPick = RollEmpiricalSlotEncounterWithDailyDedup(activeEventPool, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
                        ?? RollEmpiricalSlotEncounterWithDailyDedup(activeEventPool, maxDayTier, pickedIds, visitedSingleSpawn: null, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng);
             }
             if (midPick != null && _run.SelectionSet.Count < targetChoiceCount)
@@ -1502,8 +1541,8 @@ public sealed class ShopEngine
             // ── 槽位 2（右槽 / Right Slot）：37 组四阶免费物品遭遇（Right Side Options）+ 10 组保底恢复/经济成长选项 ──
             if (_run.SelectionSet.Count < targetChoiceCount && rightEvents.Count > 0)
             {
-                var rightEv = RollEmpiricalSlotEncounterWithDailyDedup(rightEvents, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
-                           ?? RollEmpiricalSlotEncounterWithDailyDedup(rightEvents, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: false, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng);
+                var rightEv = RollEmpiricalSlotEncounterWithDailyDedup(rightEvents, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                           ?? RollEmpiricalSlotEncounterWithDailyDedup(rightEvents, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: false, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng);
                 if (rightEv != null)
                 {
                     var entry = CreateEncounterCandidate(rightEv, ECardType.EventEncounter, "enc");
@@ -1516,13 +1555,13 @@ public sealed class ShopEngine
             // 兜底补齐至 targetChoiceCount（例如玩家自定义规则把右槽所有类别倍率设为 0，或启用了 >3 槽特殊规则）
             while (_run.SelectionSet.Count < targetChoiceCount)
             {
-                var ev = RollEmpiricalSlotEncounterWithDailyDedup(effectiveMiddlePool, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
-                      ?? RollEmpiricalSlotEncounterWithDailyDedup(effectiveMiddlePool, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: false, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
-                      ?? RollEmpiricalSlotEncounterWithDailyDedup(GetNonMerchantFallbackPool(), maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                var ev = RollEmpiricalSlotEncounterWithDailyDedup(effectiveMiddlePool, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: false, allowDailyFallback: false, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                      ?? RollEmpiricalSlotEncounterWithDailyDedup(effectiveMiddlePool, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: false, allowDailyFallback: true, weightFn, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                      ?? RollEmpiricalSlotEncounterWithDailyDedup(GetNonMerchantFallbackPool(), maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
                       ?? RollEmpiricalSlotEncounterWithDailyDedup(GetNonMerchantFallbackPool(), maxDayTier, pickedIds, visitedSingleSpawn: null, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng);
                 if (ev == null && GetNonMerchantFallbackPool().Count == 0)
                 {
-                    ev = RollEmpiricalSlotEncounterWithDailyDedup(allHourlyEvents, maxDayTier, pickedIds, _run.VisitedSingleSpawnEncounterIds, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
+                    ev = RollEmpiricalSlotEncounterWithDailyDedup(allHourlyEvents, maxDayTier, pickedIds, effectiveVisitedSingleSpawn, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng)
                       ?? RollEmpiricalSlotEncounterWithDailyDedup(allHourlyEvents, maxDayTier, pickedIds, visitedSingleSpawn: null, dailyVisited, allowExceedDayCap: true, allowDailyFallback: true, weightMultiplier: null, bannedIds, tierExemptIds, actualDay, isMerchantPool: false, streamRng);
                 }
                 if (ev == null) break;
@@ -1532,26 +1571,33 @@ public sealed class ShopEngine
                 events.Add(new GameSimEventCardDealt(entry.InstanceId, entry.TemplateId.ToString(), ECardType.EventEncounter));
             }
 
-            // 第 4 张探险入口卡（Day 6 / 9 / 10 Hour 1）：持有当天对应门票且尚未进入该探险房时，额外下发免费传奇探险入口供自选
-            if (hour == 1 &&
-                EncounterStepEngine.TryResolveScheduledExpeditionRoomForDay(day, out string? scheduledExpRoomId) &&
-                !string.IsNullOrEmpty(scheduledExpRoomId) &&
-                !IsBanned(scheduledExpRoomId) &&
-                !pickedIds.Contains(scheduledExpRoomId) &&
-                !_run.VisitedSingleSpawnEncounterIds.Contains(scheduledExpRoomId) &&
-                !(dailyVisited?.Contains(scheduledExpRoomId) ?? false))
+            // 探险入口卡（Hour 1）：统一消费 EncounterStepEngine.BuildDayStartExpeditionPlan 单一真源，
+            // 只要玩家持有满足次日可进条件的探险门票（一票只进一次、再获新票次日可再进，不再被 VisitedSingleSpawnEncounterIds 永久锁死），
+            // 即为全部合法候选探险房间额外下发免费传奇探险入口供自选（仍受禁用表、同小时与同日去重约束）。
+            if (hour == 1)
             {
-                bool hasMatchingTicket = EncounterStepEngine.FindHeldExpeditionTickets(_run)
-                    .Any(t => string.Equals(t.RoomEncounterId, scheduledExpRoomId, StringComparison.OrdinalIgnoreCase));
-                var expTpl = hasMatchingTicket ? _pool.GetIfAssetValid(scheduledExpRoomId) : null;
-                if (expTpl != null)
+                var expPlan = EncounterStepEngine.BuildDayStartExpeditionPlan(_run, _pool, _repo);
+                if (expPlan.ShouldTrigger && expPlan.CandidateRoomEncounterIds.Count > 0)
                 {
-                    pickedIds.Add(expTpl.Id);
-                    var expEntry = CreateEncounterCandidate(expTpl, ECardType.EventEncounter, "exp");
-                    expEntry.Attributes[ECardAttributeType.BuyPrice] = 0;
-                    _run.Cards[expEntry.InstanceId] = expEntry;
-                    _run.SelectionSet.Add(expEntry.InstanceId);
-                    events.Add(new GameSimEventCardDealt(expEntry.InstanceId, expEntry.TemplateId.ToString(), ECardType.EventEncounter));
+                    foreach (string expRoomId in expPlan.CandidateRoomEncounterIds)
+                    {
+                        if (string.IsNullOrWhiteSpace(expRoomId) ||
+                            IsBanned(expRoomId) ||
+                            pickedIds.Contains(expRoomId) ||
+                            (dailyVisited?.Contains(expRoomId) ?? false))
+                        {
+                            continue;
+                        }
+                        var expTpl = _pool.GetIfAssetValid(expRoomId);
+                        if (expTpl == null) continue;
+
+                        pickedIds.Add(expTpl.Id);
+                        var expEntry = CreateEncounterCandidate(expTpl, ECardType.EventEncounter, "exp");
+                        expEntry.Attributes[ECardAttributeType.BuyPrice] = 0;
+                        _run.Cards[expEntry.InstanceId] = expEntry;
+                        _run.SelectionSet.Add(expEntry.InstanceId);
+                        events.Add(new GameSimEventCardDealt(expEntry.InstanceId, expEntry.TemplateId.ToString(), ECardType.EventEncounter));
+                    }
                 }
             }
 
@@ -2075,18 +2121,161 @@ public sealed class ShopEngine
         return EnforceArtificialSingleSpawnPedestals && ArtificialSingleSpawnPedestalIds.Contains(id);
     }
 
+    private static readonly HashSet<string> EmptySingleSpawnSet = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>无尽模式后期特殊事件与高阶词条店权重倾斜、单局唯一放宽的起始天数（严格不影响标准模式 Day 1–10 分布）。</summary>
+    public const int EndlessLateEncounterWeightStartDay = 13;
+
+    private static readonly HashSet<string> EndlessLowCeilingMiddleFillerKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "gumballmachine",
+        "julescafe",
+        "mandala",
+        "finnsbigbite",
+        "eatingcontest",
+    };
+
+    private static readonly HashSet<string> EndlessKeywordOrEnchantMerchantKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "luxe",
+        "serafina",
+        "chronos",
+        "cobweb",
+        "flex",
+        "freiya",
+        "hef",
+        "knightshade",
+        "toksclocks",
+        "aimbot",
+        "gaseo",
+        "goldie",
+        "pinfeather",
+        "privatepitchfork",
+        "stickybeans",
+        "tatiana",
+        "theantiquarian",
+    };
+
+    /// <summary>
+    /// 判断指定遭遇在无尽后期（Day 13+）是否应解除“单局唯一（IsSingleSpawn）”永久锁死，
+    /// 允许跨天反复刷新（仍严格受当日去重 <c>dailyVisited</c>、同小时去重、禁用表与官方天数窗约束）。
+    /// 覆盖：The Artist / 12 座野外附魔祭坛、Tok's Clocks、以及常驻高价值中槽特殊事件（The Cult / Aldric / Form / Haddy / Wink 等）；
+    /// 严禁放行已过期的早期限时事件（Bex / Likit / Travel Agent / B1&amp;B2 / Sterling）与远征房间。
+    /// </summary>
+    public static bool IsEndlessRepeatableLateEncounter(
+        CardPool.CardTemplate? tpl,
+        int actualDay,
+        CustomRunRuleSet? rules)
+    {
+        if (tpl == null || rules?.IsEndlessEnabled != true || actualDay < EndlessLateEncounterWeightStartDay)
+            return false;
+        if (CardPool.IsExpeditionRoomTemplate(tpl.Id))
+            return false;
+        if (IsExpiredByOfficialMaxDay(tpl, actualDay))
+            return false;
+
+        if (string.Equals(tpl.Type, "PedestalEncounter", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (OfficialEncounterSchedule.TryGetRule(tpl, out var rule) && rule != null)
+        {
+            if (rule.MaxDay != int.MaxValue || rule.Slot == EOfficialEncounterSlot.ExpeditionOrMilestone)
+                return false;
+            return rule.Slot is EOfficialEncounterSlot.LeftMerchant
+                or EOfficialEncounterSlot.MiddleEvent
+                or EOfficialEncounterSlot.MiddlePedestal;
+        }
+
+        // 未收录于官方表的常驻事件/商人（如自定义 Mod 事件）若未过 MaxDay 亦允许无尽后期复刷
+        return string.Equals(tpl.Type, "EventEncounter", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 无尽模式后期（Day 13+）遭遇权重调节曲线：
+    /// 显著抬升附魔祭坛、高阶词条/附魔/跨英雄商店与高价值特殊事件占比，温和压低普通青铜杂货店与中槽重复水事件占比，
+    /// 并随天数从 Day 13 平滑过渡至 Day 25+；对非无尽模式或 Day 1–12 恒返回 1.0（零扰动官方实测分布）。
+    /// </summary>
+    public static double ComputeEndlessLateEncounterWeightMultiplier(
+        CardPool.CardTemplate? tpl,
+        EEncounterWeightCategory category,
+        int actualDay,
+        CustomRunRuleSet? rules)
+    {
+        if (tpl == null || rules?.IsEndlessEnabled != true || actualDay < EndlessLateEncounterWeightStartDay)
+            return 1.0;
+
+        static double Lerp(double start, double end, double alpha) => start + (end - start) * alpha;
+        double t = Math.Clamp((actualDay - EndlessLateEncounterWeightStartDay) / 12.0, 0.0, 1.0);
+        string key = OfficialEncounterSchedule.NormalizeKey(tpl.InternalName);
+        ETier tier = ParseTier(tpl.StartingTier);
+        bool isMerchant = category is EEncounterWeightCategory.MerchantItems or EEncounterWeightCategory.MerchantSkillsRare;
+
+        if (isMerchant)
+        {
+            // 左槽商店：压低普通青铜/白银基础杂货店，显著抬升钻石附魔/词条/跨英雄商与黄金词条商
+            if (tier >= ETier.Diamond
+                || category == EEncounterWeightCategory.MerchantSkillsRare
+                || key.Equals("luxe", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("serafina", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("toksclocks", StringComparison.OrdinalIgnoreCase))
+            {
+                return Lerp(4.5, 7.0, t);
+            }
+            if (tier == ETier.Gold || EndlessKeywordOrEnchantMerchantKeys.Contains(key))
+            {
+                return Lerp(2.4, 3.6, t);
+            }
+            if (tier == ETier.Bronze)
+            {
+                return Lerp(0.32, 0.16, t);
+            }
+            return Lerp(0.65, 0.42, t);
+        }
+
+        // 附魔祭坛（The Artist + 12 座野外定向附魔祭坛）：无尽后期大幅拉高
+        if (category is EEncounterWeightCategory.PedestalEnchant or EEncounterWeightCategory.PedestalEnchantRandom)
+        {
+            return Lerp(3.0, 4.5, t);
+        }
+
+        // 中槽高价值神秘/异教/稀缺特殊事件（The Cult / Mysterious Portal / Shrouded Figure / Monster Ranch / BazaarCON 等）
+        if (category == EEncounterWeightCategory.EventCultAndMystery)
+        {
+            return Lerp(3.5, 5.5, t);
+        }
+
+        // 中槽低上限重复水事件（糖果机 / 咖啡馆 / 曼陀罗等）：压低占比腾出空间给特殊事件
+        if (EndlessLowCeilingMiddleFillerKeys.Contains(key))
+        {
+            return Lerp(0.35, 0.20, t);
+        }
+
+        // 其余中槽高阶特殊事件（Epic Battle / Form / Haddy / Wink / Aldric / Aurora Dome / Nufu / Zurphin's Safari / Advanced Training 等）
+        if (OfficialEncounterSchedule.TryGetRule(tpl, out var rule) && rule?.Slot == EOfficialEncounterSlot.MiddleEvent)
+        {
+            if (tier >= ETier.Diamond)
+                return Lerp(3.0, 4.8, t);
+            if (tier == ETier.Gold)
+                return Lerp(2.2, 3.4, t);
+        }
+
+        return 1.0;
+    }
+
     private bool TryIncludeGuidOnlyEvent(
         List<CardPool.CardTemplate> targetPool,
         HashSet<string> includedIds,
         string templateId,
-        Func<CardPool.CardTemplate, bool> isEligible)
+        Func<CardPool.CardTemplate, bool> isEligible,
+        HashSet<string>? visitedSingleSpawnOverride = null)
     {
         if (includedIds.Contains(templateId)) return true;
 
         var tpl = _pool.GetIfAssetValid(templateId);
         if (tpl == null || !_pool.IsPlayerSpawnable(tpl, allowGuidOnly: true)) return false;
         if (!MatchesHeroOrCommon(tpl, _run.Hero.ToString())) return false;
-        if (tpl.IsSingleSpawn && _run.VisitedSingleSpawnEncounterIds.Contains(tpl.Id)) return false;
+        var singleSpawnSet = visitedSingleSpawnOverride ?? _run.VisitedSingleSpawnEncounterIds;
+        if (tpl.IsSingleSpawn && singleSpawnSet != null && singleSpawnSet.Contains(tpl.Id)) return false;
         if (!isEligible(tpl)) return false;
 
         includedIds.Add(tpl.Id);
@@ -4366,10 +4555,10 @@ public sealed class ShopEngine
             return events;
         }
 
-        // 2. 从野怪完整战利品池（专属装备 + 专属圆形 Skill + 背包消耗品）抽取（D6-P1-10 + D6-P1-14：统一流 RNG + 升阶/附魔/多件配置）
+        // 2. 从野怪完整战利品池（专属装备 + 专属圆形 Skill + 背包消耗品）抽取（D6-P1-10 + D6-P1-14 + Bug-01 透传实例 Tiny 属性）
         if (dealtList.Count == 0 && monster != null)
         {
-            var monsterCandidates = new List<(CardPool.CardTemplate Tpl, ETier Tier, string? Enchantment)>();
+            var monsterCandidates = new List<(CardPool.CardTemplate Tpl, ETier Tier, string? Enchantment, bool IsTiny)>();
             foreach (var cand in monster.AllLootCandidates())
             {
                 var tpl = _pool.GetIfAssetValid(cand.TemplateId);
@@ -4377,13 +4566,14 @@ public sealed class ShopEngine
                 if (tpl.Type != "Item" && tpl.Type != "Skill") continue;
                 var tier = ParseTier(!string.IsNullOrEmpty(cand.Tier) ? cand.Tier : tpl.StartingTier);
                 if (tpl.Type == "Skill" && !CanOfferOwnedSkill(tpl.Id, tier, ownedSkills)) continue;
-                monsterCandidates.Add((tpl, tier, cand.EnchantmentType));
+                bool isTiny = IsMonsterLootCandidateTiny(cand, tpl);
+                monsterCandidates.Add((tpl, tier, cand.EnchantmentType, isTiny));
             }
 
             if (monsterCandidates.Count > 0)
             {
                 int desiredCount = Math.Min(ResolveConfiguredMonsterLootMaxSelections(), monsterCandidates.Count);
-                var poolCopy = new List<(CardPool.CardTemplate Tpl, ETier Tier, string? Enchantment)>(monsterCandidates);
+                var poolCopy = new List<(CardPool.CardTemplate Tpl, ETier Tier, string? Enchantment, bool IsTiny)>(monsterCandidates);
                 for (int k = 0; k < desiredCount && poolCopy.Count > 0; k++)
                 {
                     int idx = lootRng.Next(poolCopy.Count);
@@ -4400,8 +4590,10 @@ public sealed class ShopEngine
                     {
                         entry = CreateItemCandidate(rawPick.Tpl, finalTier, isFree: _run.SelectionRules.SelectionIsFree);
                         ApplyOptionalEnchantment(entry, finalEnch);
+                        if (rawPick.IsTiny)
+                            ApplyPermanentTinyToLootEntry(entry);
                     }
-                    int slotWidth = GetMonsterLootSlotCost(rawPick.Tpl);
+                    int slotWidth = GetMonsterLootSlotCost(rawPick.Tpl, rawPick.IsTiny);
                     if (dealtList.Count > 0 && usedWidth + slotWidth > MaxShelfSlotWidth) break;
                     dealtList.Add(entry);
                     usedWidth += slotWidth;
@@ -4735,6 +4927,8 @@ public sealed class ShopEngine
 
         string targetTplId = RunState.ResolveCoreTemplateId(selectedCard);
         string? targetEnch = selectedCard.Enchantment?.ToString();
+        bool targetIsTiny = selectedCard.CoreCard?.IsTiny
+            ?? (selectedCard.Attributes.GetValueOrDefault(ECardAttributeType.Tiny, 0) > 0);
 
         bool TryRemoveFromPage(int pageIdx)
         {
@@ -4743,7 +4937,15 @@ public sealed class ShopEngine
             int idx = page.FindIndex(c =>
                 string.Equals(c.Template.Id, targetTplId, StringComparison.OrdinalIgnoreCase) &&
                 c.Tier == selectedCard.Tier &&
+                c.IsTiny == targetIsTiny &&
                 string.Equals(c.Enchantment ?? "", targetEnch ?? "", StringComparison.OrdinalIgnoreCase));
+            if (idx < 0)
+            {
+                idx = page.FindIndex(c =>
+                    string.Equals(c.Template.Id, targetTplId, StringComparison.OrdinalIgnoreCase) &&
+                    c.Tier == selectedCard.Tier &&
+                    string.Equals(c.Enchantment ?? "", targetEnch ?? "", StringComparison.OrdinalIgnoreCase));
+            }
             if (idx < 0)
             {
                 idx = page.FindIndex(c =>
@@ -4855,6 +5057,23 @@ public sealed class ShopEngine
         return true;
     }
 
+    /// <summary>
+    /// Bug-01 统一判定野怪盘面物品是否携带有效实例级 <c>Tiny</c>（如八臂达维 8 把中型金色弯刀 <c>Attributes["Tiny"]=1</c>）：
+    /// 严格遵守 <see cref="CardTagContract"/>，仅允许 Medium/Large 物品继承 Tiny，绝不对原版 Small 物品或技能写入 Tiny。
+    /// </summary>
+    public static bool IsMonsterLootCandidateTiny(BazaarServer.Data.MonsterTemplate.MonsterItem cand, CardPool.CardTemplate tpl)
+    {
+        if (cand == null || tpl == null)
+            return false;
+        if (!string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (ParseSize(tpl.Size) == ECardSize.Small)
+            return false;
+        if (cand.Attributes != null && cand.Attributes.TryGetValue("Tiny", out int tinyVal) && tinyVal > 0)
+            return true;
+        return string.Equals(cand.EnchantmentType, "Tiny", StringComparison.OrdinalIgnoreCase);
+    }
+
     private List<MonsterLootCandidate> CollectPaginatedMonsterLootCandidates(
         BazaarServer.Data.MonsterTemplate? monster,
         PlayerState? p1Core = null,
@@ -4865,7 +5084,7 @@ public sealed class ShopEngine
 
         var ownedSkills = BuildOwnedSkillMaxTiers(p1Core);
         int tierBonus = Math.Max(0, (effectiveRules?.MonsterLootTierBonus ?? 0) + ResolveActiveHextechSummary().MonsterLootTierBonus);
-        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenIndexById = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var cand in monster.AllLootCandidates())
         {
             var tpl = _pool.GetIfAssetValid(cand.TemplateId);
@@ -4878,20 +5097,32 @@ public sealed class ShopEngine
                 ? ClampTierForTemplate(tpl, coreTpl, (ETier)Math.Min((int)ResolveMaxUpgradeableTier(tpl, coreTpl, tier), (int)tier + tierBonus))
                 : tier;
             if (tpl.Type == "Skill" && !CanOfferOwnedSkill(tpl.Id, effectiveOfferTier, ownedSkills)) continue;
-            if (!seenIds.Add(tpl.Id)) continue;
 
-            int slotCost = GetMonsterLootSlotCost(tpl);
-            result.Add(new MonsterLootCandidate(tpl, tier, cand.EnchantmentType, slotCost));
+            bool isTiny = IsMonsterLootCandidateTiny(cand, tpl);
+            int slotCost = GetMonsterLootSlotCost(tpl, isTiny);
+            var built = new MonsterLootCandidate(tpl, tier, cand.EnchantmentType, slotCost, isTiny);
+
+            if (seenIndexById.TryGetValue(tpl.Id, out int existingIdx))
+            {
+                // 同模板若后续条目携带 Tiny 而前条目未携带，优先保留缩格变体（不产生重复卡）
+                if (isTiny && !result[existingIdx].IsTiny)
+                    result[existingIdx] = built;
+                continue;
+            }
+
+            seenIndexById[tpl.Id] = result.Count;
+            result.Add(built);
         }
 
         return result;
     }
 
-    private static int GetMonsterLootSlotCost(CardPool.CardTemplate tpl)
+    private static int GetMonsterLootSlotCost(CardPool.CardTemplate tpl, bool isTiny = false)
     {
         if (string.Equals(tpl.Type, "Skill", StringComparison.OrdinalIgnoreCase))
             return 2;
-        return Math.Max(1, (int)ParseSize(tpl.Size));
+        int baseCost = Math.Max(1, (int)ParseSize(tpl.Size));
+        return isTiny ? Math.Max(1, baseCost - 1) : baseCost;
     }
 
     private static void PackMonsterLootPages(
@@ -4935,6 +5166,8 @@ public sealed class ShopEngine
             {
                 entry = CreateItemCandidate(cand.Template, cand.Tier, isFree: true);
                 ApplyOptionalEnchantment(entry, cand.Enchantment);
+                if (cand.IsTiny)
+                    ApplyPermanentTinyToLootEntry(entry);
             }
 
             _run.Cards[entry.InstanceId] = entry;
@@ -5471,6 +5704,25 @@ public sealed class ShopEngine
         return preview;
     }
 
+    private void ApplyPermanentTinyToLootEntry(RunState.CardEntry entry)
+    {
+        if (entry == null || entry.Type != ECardType.Item)
+            return;
+        // 严守 CardTagContract：统一经 Layer 1B EnchantmentConvergenceHub -> CardInstance.TryApplyEnchantmentUnified("Tiny")
+        // 写入永久属性层 Tiny=1（自动拦截原版 Small 物品、绝不写 ExtraTags["Tiny"]、不覆盖既有普通附魔）
+        var mut = EnchantmentConvergenceHub.ApplyToEntry(
+            _run,
+            entry,
+            "Tiny",
+            DurationTarget.Permanent,
+            preventOverride: false);
+        if (mut.Applied && entry.CoreCard != null)
+        {
+            bool isFree = entry.IsFreeCandidate || (entry.Attributes.TryGetValue(ECardAttributeType.BuyPrice, out int bp) && bp == 0);
+            ApplyLocalShelfAuraAndSync(entry, entry.CoreCard, isFree);
+        }
+    }
+
     private void ApplyOptionalEnchantment(RunState.CardEntry entry, string? enchantmentName)
     {
         if (string.IsNullOrWhiteSpace(enchantmentName)) return;
@@ -5541,13 +5793,13 @@ public sealed class ShopEngine
             int buy = isFree ? 0 : RunState.ComputeCardBuyPrice(entry, inst, prices);
             entry.Attributes[ECardAttributeType.BuyPrice] = buy;
             entry.Attributes[ECardAttributeType.SellPrice] =
-                RunState.ResolveAuthoritativeSellPrice(entry, inst, prices, effectiveRules);
+                RunState.ResolveAuthoritativeSellPrice(entry, inst, prices, effectiveRules, _run.ActiveHextechIds);
         }
         else if (entry.Type == ECardType.Skill)
         {
             entry.Attributes[ECardAttributeType.BuyPrice] = isFree ? 0 : RunState.ComputeCardBuyPrice(entry, inst, prices);
             entry.Attributes[ECardAttributeType.SellPrice] =
-                RunState.ResolveAuthoritativeSellPrice(entry, inst, prices, effectiveRules);
+                RunState.ResolveAuthoritativeSellPrice(entry, inst, prices, effectiveRules, _run.ActiveHextechIds);
         }
         else
         {
@@ -6617,7 +6869,24 @@ public sealed class ShopEngine
         foreach (var it in monster.Items)
         {
             var tpl = _repo.GetCard(it.TemplateId);
-            if (tpl != null) ps.Hand.TryAddAuto(new CardInstance(tpl, TierHelper.ParseTier(it.Tier ?? "Bronze"), it.EnchantmentType));
+            if (tpl == null) continue;
+            var ci = new CardInstance(tpl, TierHelper.ParseTier(it.Tier ?? "Bronze"), it.EnchantmentType);
+            if (it.Attributes != null)
+            {
+                foreach (var (ak, av) in it.Attributes)
+                {
+                    if (string.Equals(ak, "Tiny", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (av > 0)
+                            ci.TryApplyEnchantmentUnified("Tiny", DurationTarget.Permanent, 1, preventOverride: false);
+                    }
+                    else
+                    {
+                        ci.PermanentAdd[ak] = av - ci.BaseAttributes.GetValueOrDefault(ak, 0);
+                    }
+                }
+            }
+            ps.Hand.TryAddAuto(ci);
         }
         foreach (var sk in monster.Skills)
         {
@@ -6627,7 +6896,24 @@ public sealed class ShopEngine
         foreach (var st in monster.StashItems)
         {
             var tpl = _repo.GetCard(st.TemplateId);
-            if (tpl != null) ps.Stash.TryAddAuto(new CardInstance(tpl, TierHelper.ParseTier(st.Tier ?? "Bronze"), st.EnchantmentType));
+            if (tpl == null) continue;
+            var ci = new CardInstance(tpl, TierHelper.ParseTier(st.Tier ?? "Bronze"), st.EnchantmentType);
+            if (st.Attributes != null)
+            {
+                foreach (var (ak, av) in st.Attributes)
+                {
+                    if (string.Equals(ak, "Tiny", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (av > 0)
+                            ci.TryApplyEnchantmentUnified("Tiny", DurationTarget.Permanent, 1, preventOverride: false);
+                    }
+                    else
+                    {
+                        ci.PermanentAdd[ak] = av - ci.BaseAttributes.GetValueOrDefault(ak, 0);
+                    }
+                }
+            }
+            ps.Stash.TryAddAuto(ci);
         }
         return ps;
     }

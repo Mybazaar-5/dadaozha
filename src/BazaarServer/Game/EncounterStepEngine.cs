@@ -390,7 +390,7 @@ public sealed class EncounterStepEngine
                     CoreCard = overflowCore,
                 };
                 int autoSellGold = RunState.ResolveAuthoritativeSellPrice(
-                    tempEntry, overflowCore, _repo.GameMode.StandardPrices, _run.CustomRules);
+                    tempEntry, overflowCore, _repo.GameMode.StandardPrices, _run.CustomRules, _run.ActiveHextechIds);
                 if (autoSellGold > 0)
                 {
                     totalAutoSellGold += autoSellGold;
@@ -1227,6 +1227,7 @@ public sealed class EncounterStepEngine
             initialGold: gold,
             levelOverride: level,
             fatesUsedOverride: _run.HasVisitedFates,
+            metadataOverrides: _run.MetadataOverrides,
             copyExclusionSet: true,
             applyLayeredPlayerState: true,
             unlockedSlotsMask: _run.UnlockedSlots,
@@ -1318,6 +1319,11 @@ public sealed class EncounterStepEngine
             }
             var rebuiltCore = new CardInstance(coreTpl, ShopEngine.ToCoreTier(entry.Tier), entry.Enchantment?.ToString(), entry.InstanceId);
             EnchantmentConvergenceHub.RestoreCoreEnchantmentsFromEntry(rebuiltCore, entry);
+            if (entry.Type == ECardType.Item)
+            {
+                _run.MetadataOverrides?.ApplyToCard(rebuiltCore);
+                entry.Size = ResolveEffectiveCardSize(rebuiltCore, entry.Type);
+            }
             entry.BindAlignedCoreCard(rebuiltCore);
         }
 
@@ -1910,6 +1916,10 @@ public sealed class EncounterStepEngine
         bool isTransform)
     {
         var cardType = ShopEngine.ParseCardType(core.Template.Type);
+        if (cardType == ECardType.Item)
+        {
+            _run.MetadataOverrides?.ApplyToCard(core);
+        }
         string prefix = cardType switch
         {
             ECardType.Skill => "skl",
@@ -1993,7 +2003,7 @@ public sealed class EncounterStepEngine
                     Tier = ShopEngine.ParseTier(core.Tier.ToString()),
                     CoreCard = core,
                 };
-                int autoSellGold = RunState.ResolveAuthoritativeSellPrice(tempEntry, core, _repo.GameMode.StandardPrices, _run.CustomRules);
+                int autoSellGold = RunState.ResolveAuthoritativeSellPrice(tempEntry, core, _repo.GameMode.StandardPrices, _run.CustomRules, _run.ActiveHextechIds);
                 if (autoSellGold > 0)
                 {
                     _run.AddPlayerGold(autoSellGold);
@@ -2248,7 +2258,7 @@ public sealed class EncounterStepEngine
             presentKeys.Contains("Value") ||
             entry.Attributes.ContainsKey(ECardAttributeType.SellPrice))
         {
-            int newSell = RunState.ResolveAuthoritativeSellPrice(entry, core, prices, _run.CustomRules);
+            int newSell = RunState.ResolveAuthoritativeSellPrice(entry, core, prices, _run.CustomRules, _run.ActiveHextechIds);
             ApplyAttrValue(ECardAttributeType.SellPrice, newSell);
         }
 
@@ -2363,9 +2373,11 @@ public sealed class EncounterStepEngine
     }
 
     /// <summary>
-    /// 基于当前天数（仅 Day 6 / 9 / 10 Hour 1）、玩家持有对应门票与未访问状态构建 Expedition 计划：
-    ///   · 非 Day 6/9/10 或非 Hour 1、无当天匹配门票或该探险房已访问时 ShouldTrigger=false；
-    ///   · 满足条件时返回当天唯一对应的探险房间 ID 与匹配门票列表（供 Choice 下发第 4 张入口卡或直接进入）。
+    /// v17.3 全部门票事件一票进一次：
+    ///   · 任意一天 Hour 1（即携带门票进入下一天起），只要玩家持有对应探险门票（Hand 或 Stash），
+    ///     且该探险房间当日尚未进入过（仅受 <c>VisitedDayEncounterIds</c> 同日防重约束，不再受 <c>VisitedSingleSpawnEncounterIds</c> 或 Day 6/9/10 固定日锁死），
+    ///     即返回全部对应的合法探险房间入口（支持再次打到新票后次日重进）；
+    ///   · 持有 1 种门票时返回单入口（<c>DirectRoomEncounterId</c>），持有多种门票时返回全部去重候选入口（<c>CandidateRoomEncounterIds</c>）。
     /// </summary>
     public static ExpeditionTransitionPlan BuildDayStartExpeditionPlan(
         RunState run,
@@ -2374,34 +2386,48 @@ public sealed class EncounterStepEngine
         int maxRoomChoices = 3)
     {
         var held = FindHeldExpeditionTickets(run);
-        if (held.Count == 0 ||
-            run.Hour != 1 ||
-            !TryResolveScheduledExpeditionRoomForDay((int)run.Day, out string? scheduledRoomId) ||
-            string.IsNullOrEmpty(scheduledRoomId))
+        if (held.Count == 0 || run.Hour != 1)
         {
             return new ExpeditionTransitionPlan(false, false, null, held, Array.Empty<string>());
         }
 
-        if (run.VisitedSingleSpawnEncounterIds.Contains(scheduledRoomId) ||
-            run.VisitedDayEncounterIds.Contains(scheduledRoomId) ||
-            !pool.IsAssetValid(scheduledRoomId) ||
-            (pool.Get(scheduledRoomId) == null && repo.GetCard(scheduledRoomId) == null))
+        int cap = Math.Max(1, maxRoomChoices);
+        var seenRooms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var candidateRooms = new List<string>(Math.Min(cap, held.Count));
+        var eligibleTickets = new List<HeldExpeditionTicket>(held.Count);
+
+        foreach (var ticket in held)
         {
-            return new ExpeditionTransitionPlan(false, false, null, held, Array.Empty<string>());
+            string roomId = ticket.RoomEncounterId;
+            if (string.IsNullOrWhiteSpace(roomId))
+                continue;
+            if (run.VisitedDayEncounterIds.Contains(roomId))
+                continue;
+            if (!pool.IsAssetValid(roomId) || (pool.Get(roomId) == null && repo.GetCard(roomId) == null))
+                continue;
+
+            if (seenRooms.Add(roomId))
+            {
+                if (candidateRooms.Count >= cap)
+                    continue;
+                candidateRooms.Add(roomId);
+            }
+            if (candidateRooms.Contains(roomId, StringComparer.OrdinalIgnoreCase))
+            {
+                eligibleTickets.Add(ticket);
+            }
         }
 
-        var matchingTickets = held
-            .Where(t => string.Equals(t.RoomEncounterId, scheduledRoomId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        if (matchingTickets.Count == 0)
+        if (candidateRooms.Count == 0)
             return new ExpeditionTransitionPlan(false, false, null, held, Array.Empty<string>());
 
+        bool requiresChoice = candidateRooms.Count > 1;
         return new ExpeditionTransitionPlan(
             ShouldTrigger: true,
-            RequiresChoice: false,
-            DirectRoomEncounterId: scheduledRoomId,
-            HeldTickets: matchingTickets,
-            CandidateRoomEncounterIds: new[] { scheduledRoomId });
+            RequiresChoice: requiresChoice,
+            DirectRoomEncounterId: requiresChoice ? null : candidateRooms[0],
+            HeldTickets: eligibleTickets,
+            CandidateRoomEncounterIds: candidateRooms);
     }
 
     public ExpeditionTransitionPlan BuildDayStartExpeditionPlan(int maxRoomChoices = 3)
@@ -2488,7 +2514,7 @@ public sealed class EncounterStepEngine
     /// </summary>
     public EncounterStepResult EnterExpeditionRoom(string roomEncounterId, bool consumeMatchingTicket = true)
     {
-        if (!CanEnterExpeditionRoom(roomEncounterId, requireMatchingTicket: false, out string? err))
+        if (!CanEnterExpeditionRoom(roomEncounterId, requireMatchingTicket: consumeMatchingTicket, out string? err))
             return EncounterStepResult.Fail(err ?? $"进入探险房间 {roomEncounterId} 失败");
 
         var result = new EncounterStepResult
@@ -2500,8 +2526,10 @@ public sealed class EncounterStepEngine
             TransitionsToSubEncounter = true,
         };
 
-        if (consumeMatchingTicket && ConsumeExpeditionTicketForRoom(roomEncounterId, result.Events))
+        if (consumeMatchingTicket)
         {
+            if (!ConsumeExpeditionTicketForRoom(roomEncounterId, result.Events))
+                return EncounterStepResult.Fail("未持有进入该探险房间所需的门票");
             result.ChangeLogs.Add($"ConsumeTicket:{roomEncounterId}");
         }
 

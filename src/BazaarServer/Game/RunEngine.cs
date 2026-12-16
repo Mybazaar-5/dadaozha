@@ -38,15 +38,15 @@ namespace BazaarServer.Game;
 public sealed class RunEngine
 {
     private readonly RunState _run;
-    private readonly CardPool _pool;
-    private readonly ShopEngine _shop;
-    private readonly EncounterStepEngine _stepEngine;
-    private readonly List<Data.MonsterTemplate> _monsters;
+    private CardPool _pool;
+    private ShopEngine _shop;
+    private EncounterStepEngine _stepEngine;
+    private List<Data.MonsterTemplate> _monsters;
     private readonly LevelUpTable _levelUps;
     private readonly GameModeConfig _mode;
-    private readonly GameDataRepository _repo;
+    private GameDataRepository _repo;
     private readonly PvpGhostPool _ghosts;
-    private readonly CardArchetypeIndex? _archetypeIndex;
+    private CardArchetypeIndex? _archetypeIndex;
     private readonly PlayerRuleStore? _playerRules;
     private readonly LobbyStore? _lobbies;
     private readonly SessionStore? _sessions;
@@ -56,11 +56,11 @@ public sealed class RunEngine
     private readonly ChallengeService? _challenges;
     private readonly Persistence? _db;
     /// <summary>W1-A P0-17 接缝：局级不可变 Mod 运行时上下文（非 null 时透传至 CombatSimulator 彻底隔离全局静态 ModRuntimeHooks）。</summary>
-    private readonly BazaarCore.Mods.ModRuntimeContext? _modRuntimeContext;
+    private BazaarCore.Mods.ModRuntimeContext? _modRuntimeContext;
     /// <summary>P0-26 / P0-30 / P0-22：可选的服务端 Mod 宿主、单局 Mod 上下文与局级视觉绑定映射（保持全量历史单测构造零破损）。</summary>
     private readonly BazaarServer.Mods.ServerModHost? _modHost;
-    private readonly BazaarServer.Mods.ServerModHost.RunModContext? _runModContext;
-    private readonly IReadOnlyDictionary<string, BazaarCore.Mods.CustomCardVisualBinding>? _runVisualBindings;
+    private BazaarServer.Mods.ServerModHost.RunModContext? _runModContext;
+    private IReadOnlyDictionary<string, BazaarCore.Mods.CustomCardVisualBinding>? _runVisualBindings;
     private readonly DateTimeOffset _engineAttachedAtUtc = DateTimeOffset.UtcNow;
     private readonly RunRandom _rr;
     private Random _rng => _rr.Main;
@@ -114,6 +114,35 @@ public sealed class RunEngine
     public List<Data.MonsterTemplate> ActiveMonsters => _monsters;
     /// <summary>本局活跃的流派索引。</summary>
     public CardArchetypeIndex? ActiveArchetypeIndex => _archetypeIndex;
+
+    /// <summary>
+    /// 沙盒实验室专属：在 session.Gate 锁内原子切换本局活动仓库/卡池/野怪/视觉上下文（如沙盒局即时生效历史版本卡覆写）。
+    /// 严禁对非沙盒正式局调用（正式局内容在开局冻结）。
+    /// </summary>
+    public void ApplySandboxContentContext(BazaarServer.Mods.ServerModHost.RunModContext newContext)
+    {
+        ArgumentNullException.ThrowIfNull(newContext);
+        if (!_run.IsSandboxRun)
+            throw new InvalidOperationException("仅沙盒实验室对局允许局中热切换历史版本与内容上下文。");
+
+        _runModContext = newContext;
+        _repo = newContext.Repository;
+        _pool = newContext.Pool;
+        _monsters = newContext.Monsters ?? new List<Data.MonsterTemplate>();
+        _archetypeIndex = newContext.ArchetypeIndex;
+        _modRuntimeContext = newContext.RuntimeContext;
+        _runVisualBindings = newContext.VisualBindingsByCustomId;
+
+        _shop = new ShopEngine(_run, _pool, _repo, _run.CustomRules, _archetypeIndex)
+        {
+            ModRuntimeContext = _modRuntimeContext,
+            RunModContext = _runModContext,
+            Rng = _rr,
+        };
+        if (_runModContext.ReplacementSetsById is { Count: > 0 } modRepSets)
+            _shop.ConfigureModReplacementSets(modRepSets.Values.ToList());
+        _stepEngine = new EncounterStepEngine(_run, _pool, _repo, _shop, _rr);
+    }
     /// <summary>P1-13：记录本局最近一次完赛通行证 XP 实际落盘的赛季 ID（用于隔离并发环境变量波动）。</summary>
     public int LastAwardedPassSeasonId { get; private set; } = 1;
 
@@ -1493,6 +1522,19 @@ public sealed class RunEngine
         else if (string.Equals(aug.Id, "hex_s_full_refund", StringComparison.OrdinalIgnoreCase))
         {
             _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Income, -1, minBase: 0);
+            // Bug-04：拾取「全额退货」后立即重算全部已持有物品的权威卖价并强制同步至客户端卡面
+            foreach (var ownedItem in _run.Cards.Values)
+            {
+                if (ownedItem.Owner != ECombatantId.Player || ownedItem.Type != ECardType.Item)
+                    continue;
+                int updatedSell = _run.ResolveAuthoritativeSellPrice(ownedItem, _repo.GameMode.StandardPrices);
+                if (!ownedItem.Attributes.TryGetValue(ECardAttributeType.SellPrice, out int curSell) || curSell != updatedSell)
+                {
+                    ownedItem.Attributes[ECardAttributeType.SellPrice] = updatedSell;
+                    ownedItem.PendingForceSyncAttributes[ECardAttributeType.SellPrice] = updatedSell;
+                    dirtyCardIds.Add(ownedItem.InstanceId);
+                }
+            }
         }
 
         RecalculateAurasAndSyncBoard(events, dirtyCardIds);
@@ -1697,7 +1739,8 @@ public sealed class RunEngine
                     overflowEntry,
                     ci,
                     _repo.GameMode.StandardPrices,
-                    _run.CustomRules);
+                    _run.CustomRules,
+                    _run.ActiveHextechIds);
                 if (autoSellGold > 0)
                 {
                     MutatePlayerGold(autoSellGold, events, trackCustom3OnGain: true);
@@ -1983,6 +2026,7 @@ public sealed class RunEngine
         card.Section = targetSection;
         card.State = ECardState.Alive;
         coreCard.StartSlot = card.Socket.HasValue ? (int)card.Socket.Value : coreCard.StartSlot;
+        EnchantmentConvergenceHub.NotifyOwnedEnchantmentOwnershipChanged(_run, card);
         _run.SelectionSet.Remove(id);
         if (_run.State == ERunState.Loot)
             _shop.ConsumeMonsterLootSelection(card);
@@ -3348,14 +3392,20 @@ public sealed class RunEngine
             }
         }
 
-        // D2-P1-07：探险房前置只读校验必须位于 OnHourStarted/OnEncounterSelected/OnCardSelected、修改 Visited* 与 ActivateEncounterCard 摘卡之前，
-        // 既避免无票时产生副作用或误摘卡，又避免官方探险入口卡在 OnCardSelected 先消耗门票导致后置复检误报无票
-        if (CardPool.IsExpeditionRoomTemplate(encId))
+        // D2-P1-07 & v17.3 一票进一次：探险房前置只读校验必须位于 OnHourStarted/OnEncounterSelected/OnCardSelected、修改 Visited* 与 ActivateEncounterCard 摘卡之前，
+        // 既避免无票时产生副作用或误摘卡，又记录入房前持有的匹配门票列表，确保每次进入严格消耗且仅消耗 1 张门票。
+        bool isExpeditionRoom = CardPool.IsExpeditionRoomTemplate(encId);
+        List<string>? heldMatchingTicketIdsBefore = null;
+        if (isExpeditionRoom)
         {
             bool requireMatchingTicket = card.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0) > 0
                 || (card.InstanceId?.StartsWith("exp_", StringComparison.Ordinal) == true);
             if (!_stepEngine.CanEnterExpeditionRoom(encId, requireMatchingTicket, out string? preCheckErr))
                 return NotAllowed(preCheckErr ?? $"进入探险房间 {encId} 失败");
+            heldMatchingTicketIdsBefore = EncounterStepEngine.FindHeldExpeditionTickets(_run)
+                .Where(t => string.Equals(t.RoomEncounterId, encId, StringComparison.OrdinalIgnoreCase))
+                .Select(t => t.InstanceId)
+                .ToList();
         }
 
         var encCore = CreateEncounterCoreCard(encId, card.InstanceId);
@@ -3380,9 +3430,20 @@ public sealed class RunEngine
         }
 
         // 1. 先派发 TTriggerOnEncounterSelected，若该遭遇卡自带 TTriggerOnCardSelected（例如 Pip / Bronze Loot +2 Gold）也同步触发
+        int ticketsConsumedByTrigger = 0;
         if (encCore != null)
         {
             var p1Sel = BuildCorePlayerFromRun();
+            if (isExpeditionRoom && heldMatchingTicketIdsBefore is { Count: > 1 })
+            {
+                // 一票进一次防双扣：官方门票自带 TTriggerOnEncounterSelected -> TActionCardDestroy(Self)；
+                // 持有多张同种门票时仅保留第 1 张参与本轮触发，其余副本留待次日再进，杜绝一次进房全票清空。
+                var preserveIds = new HashSet<string>(heldMatchingTicketIdsBefore.Skip(1), StringComparer.Ordinal);
+                var extraHand = p1Sel.Hand.Cards.Where(c => preserveIds.Contains(c.InstanceId)).ToList();
+                foreach (var ec in extraHand) p1Sel.Hand.Remove(ec);
+                var extraStash = p1Sel.Stash.Cards.Where(c => preserveIds.Contains(c.InstanceId)).ToList();
+                foreach (var ec in extraStash) p1Sel.Stash.Remove(ec);
+            }
             var selBatch = OutOfCombatController.OnEncounterSelected(
                 p1Sel, encCore, _repo, _rng, encId, activeEncounterCard: encCore);
             ApplyOutOfCombatBatchWithDirty(p1Sel, selBatch, o.Events, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds);
@@ -3395,19 +3456,26 @@ public sealed class RunEngine
                     p1CardSel, encCore, _repo, _rng, currentEncounterId: encId, activeEncounterCard: encCore);
                 ApplyOutOfCombatBatchWithDirty(p1CardSel, cardSelBatch, o.Events, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds);
             }
+
+            if (heldMatchingTicketIdsBefore != null)
+            {
+                ticketsConsumedByTrigger = heldMatchingTicketIdsBefore.Count(tid => !_run.Cards.ContainsKey(tid));
+            }
         }
 
-        if (CardPool.IsExpeditionRoomTemplate(encId))
+        if (isExpeditionRoom)
         {
             string? expErr = null;
             ExecutePostActionTransitionWithSplit(o, next =>
             {
-                _run.VisitedSingleSpawnEncounterIds.Add(encId);
+                // v17.3 一票进一次：仅记入当日 VisitedDayEncounterIds 防止同日重复刷进，不再写入 VisitedSingleSpawnEncounterIds，
+                // 玩家再次获得新门票（或持有剩余第二张票）后次日 Hour 1 可再度进入该神庙/远征房。
                 _run.VisitedDayEncounterIds.Add(encId);
                 _run.ParentEncounterTemplateId = encId;
                 ActivateEncounterCard(encId, card, next.Events, emitPurchaseIfSelected: true);
                 var activeProtected = DetachActiveEncounterCardForShelfOp();
-                var expRes = _stepEngine.EnterExpeditionRoom(encId, consumeMatchingTicket: true);
+                bool needStepConsumeTicket = ticketsConsumedByTrigger == 0 && (heldMatchingTicketIdsBefore?.Count ?? 0) > 0;
+                var expRes = _stepEngine.EnterExpeditionRoom(encId, consumeMatchingTicket: needStepConsumeTicket);
                 RestoreActiveEncounterCardAfterShelfOp(activeProtected);
                 if (!expRes.Success)
                 {
@@ -4818,6 +4886,7 @@ public sealed class RunEngine
         var oppEntries = new List<RunState.CardEntry>();
         SimPvpOpponent? pvpInfo = null;
         Data.MonsterTemplate? monster = null;
+        bool isDayStartMirrorBoss = false;
         LockedPvpBoard? lockedOppBoard = null;
         bool usedPinnedGhost = false;
         int oppGold = 0;
@@ -4949,6 +5018,7 @@ public sealed class RunEngine
             var coreEncTpl = encTpl != null ? _repo.GetCard(encTpl.Id) : null;
             if (PlayerStateFactory.IsDayStartPlayerMirrorEncounter(coreEncTpl))
             {
+                isDayStartMirrorBoss = true;
                 monster = null;
                 p2Core = BuildDayStartMirrorBossPlayer(coreEncTpl!, p1Core, combatSeed);
             }
@@ -4965,18 +5035,23 @@ public sealed class RunEngine
                 }
             }
 
-            // Boss 车轮战：按波次强化首领装备最低品阶与额外强化技能
-            if (_run.CustomRules.SpecialModeId == ESpecialModeId.BossRush)
+            // BUG-MVH8 根治：开天镜像终局 Boss（镜中之我）已按玩家镜像基线与 ModBossHpMultiplier（默认 1.25x）精准缩放，
+            // 严禁再叠加 BossRush / 无尽 PvE 野怪 / 全员迷你 PvE 增援倍率导致血量与伤害 11x~33x 暴走撞顶。
+            if (!isDayStartMirrorBoss)
             {
-                ApplyBossRushWaveReinforcements(p2Core, BossRushCatalog.GetWave((int)_run.Day), combatSeed);
-            }
-            else if (_run.CustomRules.IsEndlessEnabled && _run.Day >= 11)
-            {
-                ApplyEndlessPveMonsterReinforcements(p2Core, (int)_run.Day);
-            }
-            if (_run.CustomRules.CanonicalPrimaryMode == ESpecialModeId.AllMini)
-            {
-                ApplyAllMiniPveMonsterReinforcements(p2Core, (int)_run.Day, combatSeed, _run.CustomRules.AllMiniSizePolicy);
+                // Boss 车轮战：按波次强化首领装备最低品阶与额外强化技能
+                if (_run.CustomRules.SpecialModeId == ESpecialModeId.BossRush)
+                {
+                    ApplyBossRushWaveReinforcements(p2Core, BossRushCatalog.GetWave((int)_run.Day), combatSeed);
+                }
+                else if (_run.CustomRules.IsEndlessEnabled && _run.Day >= 11)
+                {
+                    ApplyEndlessPveMonsterReinforcements(p2Core, (int)_run.Day);
+                }
+                if (_run.CustomRules.CanonicalPrimaryMode == ESpecialModeId.AllMini)
+                {
+                    ApplyAllMiniPveMonsterReinforcements(p2Core, (int)_run.Day, combatSeed, _run.CustomRules.AllMiniSizePolicy);
+                }
             }
 
             Console.WriteLine($"[RunEngine] PVE Match Day={_run.Day}: vs {p2Core.DisplayName} (mode={_run.CustomRules.SpecialModeId}, HP={p2Core.HealthMax}, items={p2Core.Hand.Cards.Count})");
@@ -5074,25 +5149,28 @@ public sealed class RunEngine
             oppEntries.Add(CreateTransientOpponentEntry(se, ECardType.SocketEffect, EInventorySection.Hand, (EContainerSocketId)seSlot, usedOppEntryIds));
         }
 
-        // 记录本场战斗敌方（PvP 幽灵/锦标赛对手/自定义野怪）所有自定义 Mod 物品与技能的实例映射，
-        // 让客户端 /api/mods/active-bindings 在战斗中与战后复盘均能正确呈现对手的自定义贴图、文案、预览与数值徽章。
+        // 记录本场战斗敌方（PvP 幽灵/锦标赛对手/自定义野怪）所有自定义 Mod 与历史/原位 Patch 物品与技能的实例映射，
+        // 让客户端 /api/mods/active-bindings 在战斗中与战后复盘均能正确呈现对手的贴图、文案、版本角标、预览与数值徽章。
         bool hadPrevOppCustom = _run.ActiveCombatOpponentCustomCardIds.Count > 0;
         _run.ActiveCombatOpponentCustomCardIds.Clear();
         for (int i = 0; i < oppEntries.Count; i++)
         {
             var oe = oppEntries[i];
-            if (!string.IsNullOrWhiteSpace(oe.InstanceId) && !string.IsNullOrWhiteSpace(oe.CustomCardId))
+            if (!string.IsNullOrWhiteSpace(oe.InstanceId) &&
+                TryResolveVisualOverrideLookupId(oe, out string? oppLookupId) &&
+                !string.IsNullOrWhiteSpace(oppLookupId))
             {
-                _run.ActiveCombatOpponentCustomCardIds[oe.InstanceId] = oe.CustomCardId!;
+                _run.ActiveCombatOpponentCustomCardIds[oe.InstanceId] = oppLookupId!;
             }
         }
-        // 同时保留本场自定义 PvE 遭遇卡（CombatEncounter）的实例映射，确保战斗中与战后复盘顶栏自定义 Boss 立绘持续命中 /api/mods/active-bindings
+        // 同时保留本场自定义/原位 Patch PvE 遭遇卡（CombatEncounter）的实例映射，确保战斗中与战后复盘顶栏 Boss 立绘持续命中 /api/mods/active-bindings
         if (!isPvp &&
             !string.IsNullOrWhiteSpace(_run.ActiveEncounterCardInstanceId) &&
             _run.Cards.TryGetValue(_run.ActiveEncounterCardInstanceId, out var activeCombatEnc) &&
-            !string.IsNullOrWhiteSpace(activeCombatEnc.CustomCardId))
+            TryResolveVisualOverrideLookupId(activeCombatEnc, out string? activeEncLookupId) &&
+            !string.IsNullOrWhiteSpace(activeEncLookupId))
         {
-            _run.ActiveCombatOpponentCustomCardIds[activeCombatEnc.InstanceId] = activeCombatEnc.CustomCardId!;
+            _run.ActiveCombatOpponentCustomCardIds[activeCombatEnc.InstanceId] = activeEncLookupId!;
         }
         if (hadPrevOppCustom || _run.ActiveCombatOpponentCustomCardIds.Count > 0)
         {
@@ -5120,17 +5198,24 @@ public sealed class RunEngine
         IReadOnlyCollection<string>? nonSymP2HextechIds = !isSymmetricHumanPvp
             ? HextechAugmentCatalog.ExtractActiveIdsFromSkills(p2Core.Skills)
             : null;
-        var combatModifiers = CombatModifiers.FromRulesAndDay(
-            _run.CustomRules,
-            (int)_run.Day,
-            isBossRush: isBossRush,
-            isPve: !isPvp,
-            bossRushWave: (int)_run.Day,
-            isSymmetricHumanPvp: isSymmetricHumanPvp,
-            endlessGhostSourceDay: endlessGhostSourceDay,
-            customMutators: GetEffectiveCustomMutators(),
-            activeHextechIds: _run.ActiveHextechIds,
-            p2HextechIds: nonSymP2HextechIds);
+        var combatModifiers = isDayStartMirrorBoss
+            ? PlayerStateFactory.BuildMirrorBossCombatModifiers(
+                _run.CustomRules,
+                (int)_run.Day,
+                customMutators: GetEffectiveCustomMutators(),
+                p1HextechIds: _run.ActiveHextechIds,
+                p2HextechIds: nonSymP2HextechIds)
+            : CombatModifiers.FromRulesAndDay(
+                _run.CustomRules,
+                (int)_run.Day,
+                isBossRush: isBossRush,
+                isPve: !isPvp,
+                bossRushWave: (int)_run.Day,
+                isSymmetricHumanPvp: isSymmetricHumanPvp,
+                endlessGhostSourceDay: endlessGhostSourceDay,
+                customMutators: GetEffectiveCustomMutators(),
+                activeHextechIds: _run.ActiveHextechIds,
+                p2HextechIds: nonSymP2HextechIds);
         bool sandstormEnabled = (encTpl?.SandstormEnabled ?? true) && combatModifiers.SandstormEnabled;
 
         // P0-22（合流胶水 #4）：自定义模式钩子战前修正回调（异常隔离；同步 PvP 改在规范 (canonP1, canonP2) 与规范修正器上触发以确保双端严格对称）
@@ -5665,6 +5750,8 @@ public sealed class RunEngine
         var despawnEvents = new List<IGameSimEvent>();
         foreach (var oe in oppEntries)
             despawnEvents.Add(new GameSimEventCardDisposed(oe.InstanceId, ECardDisposalReason.Cleared));
+        if (p1PhantomEntry != null)
+            despawnEvents.Add(new GameSimEventCardDisposed(p1PhantomEntry.InstanceId, ECardDisposalReason.Cleared));
 
         // 4.3 记录实际交手的 PvP 对手镜像（供蓝图导出与收藏）以及对手英雄历史（供后续天数防连碰同英雄），
         // 必须在 ClearNonCombatOpponentState 清空 PendingPvpGhost 之前落库
@@ -5710,6 +5797,10 @@ public sealed class RunEngine
         // 严禁再将 OpponentAttributes 重置为 100/100 下发至客户端引爆全英雄「最大生命值 -300~-4600」虚假飘字。
         _run.ClearNonCombatOpponentState();
 
+        // Bug-03（hex_p_mirror_cloner 幻镜复刻）：在永久同步与 OnFightEnded 之前先将玩家侧战时临时幻影从 p1Core 彻底摘除，
+        // 严禁 hex_phantom_* 泄漏进 _run.Cards 或被战后触发器误扫。
+        RemoveCombatTemporaryCardsFromPlayerCore(p1Core);
+
         // 7a. 战后永久状态回写（P0-40：严格传入持 _run.Cards[*].CoreCard 活引用的 p1Core；canonicalP2 走独立槽位并剥离 "opp_" 前缀）
         bool syncAsCanonicalP2 = isSymmetricHumanPvp && !selfIsCanonicalP1;
         string selfSimPlayerId = syncAsCanonicalP2 ? "opponent" : "player";
@@ -5721,13 +5812,15 @@ public sealed class RunEngine
             stripSimIdPrefix: stripPrefix);
         ApplyPostCombatPermanentSync(p1Core, permSync, despawnEvents);
 
-        // 7a-0. P1-10 / P0-40：仅消费当前玩家侧的 TemporaryTransforms，按需剥离 "opp_" 前缀
+        // 7a-0. P1-10 / P0-40 / BUG-D5MK：消费 TemporaryTransforms（含链式临时变形全链折叠与敌方临时变形清理），
+        // 再对本次 CombatSim 全帧实际下发过的战中变形产物做零泄漏对账补齐 CardDisposed，彻底杜绝 Data.Entities 残留 Owner==null 幽灵卡。
         EmitPostCombatTemporaryTransformRevertsWithOwner(
             result.TemporaryTransforms,
             despawnEvents,
             o.DirtyCardIds,
             selfSimPlayerId: selfSimPlayerId,
             stripSimIdPrefix: stripPrefix);
+        DisposeUnreclaimedCombatRuntimeCards(o.Combat, despawnEvents);
 
         // 7a-0b. #92 动态附魔还原：仅消费当前玩家侧的 TemporaryEnchantments（含敌方灵能扩散/实验车库施加的临时附魔），
         // 按需剥离 "opp_" 前缀并在 OnFightEnded 前发射 GameSimEventCardEnchanted(IsReverted=true) 还原客户端附魔文字与卡面光效
@@ -7221,9 +7314,9 @@ public sealed class RunEngine
                 .ToList();
             string boardJson = JsonSerializer.Serialize(boardSummary);
 
-            // P1-7 / Phase 0 三轨隔离 + 纯视觉 Mod 0 污染旁路：
-            // 仅当挂载玩法 Mod（非 IsVisualOnly）或非默认自定义预设时跳过正式公平排行榜；纯视觉 Mod 正常入榜。
-            bool hasGameplayMod = !string.IsNullOrEmpty(BazaarServer.Mods.ServerModHost.ComputeEffectiveModSetHash(rules.SelectedModIds, _modHost));
+            // P1-7 / Phase 0 三轨隔离 + 纯视觉 Mod 0 污染旁路 + 历史版本覆写隔离：
+            // 仅当挂载玩法 Mod（非 IsVisualOnly）、历史版本覆写或非默认自定义预设时跳过正式公平排行榜；纯视觉 Mod 正常入榜。
+            bool hasGameplayMod = !string.IsNullOrEmpty(BazaarServer.Mods.ServerModHost.ComputeEffectiveModSetHashForSelection(BazaarCore.Mods.RunContentSelection.FromRules(rules), _modHost));
             bool skipOfficialLeaderboard = !IsTournamentRun() && (rules.ShouldSkipOfficialLeaderboard || hasGameplayMod);
             if (!skipOfficialLeaderboard && (!isConceded || victories >= 4 || rules.IsEndlessEnabled || modeKey == "tournament"))
             {
@@ -9560,9 +9653,10 @@ public sealed class RunEngine
             }
         }
 
-        // 2. 战斗中为 P1 永久生成的非临时道具/技能
+        // 2. 战斗中为 P1 永久生成的非临时道具/技能（Bug-03 双保险：严禁战时临时幻影 hex_phantom_* 回写进局外盘面）
         foreach (var spawnedCore in permSync.SpawnedCards)
         {
+            if (IsCombatTemporaryPhantomCard(spawnedCore)) continue;
             if (FindEntryByCoreCard(spawnedCore) != null) continue;
             EInventorySection? sec = p1Core.Stash.Cards.Contains(spawnedCore)
                 ? EInventorySection.Stash
@@ -9650,6 +9744,11 @@ public sealed class RunEngine
         List<IGameSimEvent> events)
     {
         ECardType cardType = ShopEngine.ParseCardType(core.Template.Type);
+        if (cardType == ECardType.Item)
+        {
+            EnsureMetadataOverridesInitialized();
+            _run.MetadataOverrides?.ApplyToCard(core);
+        }
         string prefix = cardType switch
         {
             ECardType.Skill => "skl",
@@ -9890,6 +9989,7 @@ public sealed class RunEngine
 
     private void RemoveOwnedEntryFromRun(RunState.CardEntry entry)
     {
+        EnchantmentConvergenceHub.NotifyOwnedEnchantmentOwnershipChanged(_run, entry);
         if (entry.CoreCard != null)
         {
             _run.HandGrid.Remove(entry.CoreCard);
@@ -11754,7 +11854,8 @@ public sealed class RunEngine
                 string runIdSnap = _run.RunId;
                 int daySnap = (int)Math.Max(1u, _run.Day);
                 int masterSeedSnap = _run.MasterSeed;
-                var selectedModsSnap = _run.CustomRules.SelectedModIds?.ToList();
+                var contentSelectionSnap = BazaarCore.Mods.RunContentSelection.FromRules(_run.CustomRules);
+                var selectedModsSnap = contentSelectionSnap.SelectedModIds?.ToList();
                 string creatorSnap = _run.Username;
                 var selfSnap = selfCore.CloneForCombat();
                 var oppSnap = oppCore.CloneForCombat();
@@ -11785,7 +11886,8 @@ public sealed class RunEngine
                             masterSeed: masterSeedSnap,
                             selectedModIds: selectedModsSnap,
                             creatorUsername: creatorSnap,
-                            runId: runIdSnap);
+                            runId: runIdSnap,
+                            contentSelection: contentSelectionSnap);
                         string summaryJson = RunReportBuilder.SerializeDailyRecord(dailyRecord);
                         if (!string.IsNullOrWhiteSpace(summaryJson))
                         {
@@ -11815,7 +11917,8 @@ public sealed class RunEngine
                 masterSeed: _run.MasterSeed,
                 selectedModIds: _run.CustomRules.SelectedModIds,
                 creatorUsername: _run.Username,
-                runId: _run.RunId);
+                runId: _run.RunId,
+                contentSelection: BazaarCore.Mods.RunContentSelection.FromRules(_run.CustomRules));
 
             string syncSummaryJson = RunReportBuilder.SerializeDailyRecord(syncDailyRecord);
             if (string.IsNullOrWhiteSpace(syncSummaryJson))
@@ -11840,7 +11943,35 @@ public sealed class RunEngine
         return standalone != Guid.Empty ? standalone : null;
     }
 
-    /// <summary>P0-19（合流胶水 #6）：战中变形产出自定义卡时自动回写临时视觉绑定、登记战报采集集并自增 VisualBindingsRevision。</summary>
+    /// <summary>解析卡牌条目应登记至 ActiveCombatOpponentCustomCardIds 的绑定键（兼容真自定义卡与历史/原位 Patch 卡，绝不篡改 CustomCardId）。</summary>
+    private bool TryResolveVisualOverrideLookupId(RunState.CardEntry? entry, out string? lookupId)
+    {
+        lookupId = null;
+        if (entry == null)
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(entry.CustomCardId))
+        {
+            lookupId = entry.CustomCardId;
+            return true;
+        }
+
+        string tplKey = entry.TemplateId != Guid.Empty ? entry.TemplateId.ToString("D") : string.Empty;
+        if (string.IsNullOrEmpty(tplKey))
+            return false;
+
+        if ((_runModContext != null && _runModContext.TryResolveVisualBinding(tplKey, out _))
+            || (_runVisualBindings != null && _runVisualBindings.ContainsKey(tplKey))
+            || (_modHost?.VisualBindingsByCustomId != null && _modHost.VisualBindingsByCustomId.ContainsKey(tplKey)))
+        {
+            lookupId = tplKey;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>P0-19（合流胶水 #6）：战中变形产出自定义卡或历史/原位 Patch 卡时自动回写临时视觉绑定、按类型登记并自增 VisualBindingsRevision。</summary>
     private void OnCombatRuntimeCardTransformed(string newInstanceId, string newCoreTemplateId, Guid resolvedWireGuid)
     {
         if (string.IsNullOrWhiteSpace(newCoreTemplateId)) return;
@@ -11855,7 +11986,9 @@ public sealed class RunEngine
         else if (_modHost?.VisualBindingsByCustomId != null && _modHost.VisualBindingsByCustomId.TryGetValue(trimmedTpl, out var hb))
             srcBinding = hb;
 
-        // P0-25：严格区分原位 Patch（IsPatchOverride=true）与全新独立自定义卡，严禁把被原位 Patch 的原版卡误判为自定义卡
+        // P0-25 / Wire6：严格区分原位 Patch（IsPatchOverride=true，含历史卡）与全新独立自定义卡；
+        // 原位 Patch / 历史卡已由 /api/mods/active-bindings 的 templateCatalog 按 templateId 全量下发，
+        // 战中变形为原位 Patch 卡绝不污染 ActiveCombatOpponentCustomCardIds 或递增 VisualBindingsRevision。
         bool isPatchOverride = srcBinding?.IsPatchOverride == true || (_pool.Get(trimmedTpl)?.IsPatchOverride == true);
         bool isCustom = !isPatchOverride && (!isNativeGuid || srcBinding != null || (_pool.Get(trimmedTpl)?.IsCustomModCard == true));
         if (!isCustom) return;
@@ -12520,11 +12653,37 @@ public sealed class RunEngine
     /// P1-10：消费 CombatResult.TemporaryTransforms，在 DespawnMessage 发射 GameSimEventCardTransformReverted
     /// 并标记原卡纳入同步，修复客户端战中临时变形卡（如变废品/魔化）战后无法还原展示的问题。
     /// </summary>
+    /// <summary>
+    /// 将单场战斗产生的战时临时变形全部折回根原卡并清理全部中间/终态变形产物（含敌方战中变形），
+    /// 供战后收尾与回归单测直接验证零泄漏不变量。
+    /// </summary>
+    public void ApplyPostCombatTemporaryTransformReverts(
+        IReadOnlyList<CombatTemporaryTransformRecord> records,
+        List<IGameSimEvent> despawnEvents,
+        HashSet<string> dirtyCardIds)
+        => EmitPostCombatTemporaryTransformReverts(records, despawnEvents, dirtyCardIds);
+
     private void EmitPostCombatTemporaryTransformReverts(
         IReadOnlyList<CombatTemporaryTransformRecord>? records,
         List<IGameSimEvent> despawnEvents,
         HashSet<string> dirtyCardIds)
         => EmitPostCombatTemporaryTransformRevertsWithOwner(records, despawnEvents, dirtyCardIds, selfSimPlayerId: "player", stripSimIdPrefix: null);
+
+    private static bool IsCombatTemporaryPhantomCard(CardInstance? card)
+        => card != null && (card.IsCombatTemporary
+            || (!string.IsNullOrEmpty(card.InstanceId)
+                && card.InstanceId.StartsWith("hex_phantom_", StringComparison.OrdinalIgnoreCase)));
+
+    private static void RemoveCombatTemporaryCardsFromPlayerCore(PlayerState? core)
+    {
+        if (core == null) return;
+        var handTemps = core.Hand.Cards.Where(IsCombatTemporaryPhantomCard).ToList();
+        foreach (var temp in handTemps)
+            core.Hand.Remove(temp);
+        var stashTemps = core.Stash.Cards.Where(IsCombatTemporaryPhantomCard).ToList();
+        foreach (var temp in stashTemps)
+            core.Stash.Remove(temp);
+    }
 
     private void EmitPostCombatTemporaryTransformRevertsWithOwner(
         IReadOnlyList<CombatTemporaryTransformRecord>? records,
@@ -12535,17 +12694,94 @@ public sealed class RunEngine
     {
         if (records == null || records.Count == 0) return;
 
+        var selfRecords = new List<CombatTemporaryTransformRecord>();
+        var emittedDisposedIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var ev in despawnEvents)
+        {
+            if (ev is GameSimEventCardDisposed disp && !string.IsNullOrEmpty(disp.InstanceId))
+                emittedDisposedIds.Add(disp.InstanceId);
+        }
+
+        // 1. 敌方战中临时变形产物同样必须在 DespawnMessage 显式释放，杜绝中间体残留于客户端 Data.Entities
         foreach (var rec in records)
         {
             if (rec == null || string.IsNullOrEmpty(rec.OriginalCardInstanceId))
                 continue;
             if (!string.Equals(rec.OwnerPlayerId, selfSimPlayerId, StringComparison.OrdinalIgnoreCase))
+            {
+                if (rec.TransformedInstanceIds != null)
+                {
+                    foreach (string oppTransId in rec.TransformedInstanceIds)
+                    {
+                        if (string.IsNullOrWhiteSpace(oppTransId) || _run.Cards.ContainsKey(oppTransId))
+                            continue;
+                        if (emittedDisposedIds.Add(oppTransId))
+                            despawnEvents.Add(new GameSimEventCardDisposed(oppTransId, ECardDisposalReason.Cleared));
+                    }
+                }
                 continue;
+            }
+            selfRecords.Add(rec);
+        }
 
+        if (selfRecords.Count == 0) return;
+
+        // 2. BUG-D5MK 核心根治：对玩家侧链式临时变形（如 Mak 回收桶 P0 -> P1 -> P2 -> P3）沿父链折叠归并至根原卡 P0，
+        //    将整条链的全部中间与终态产物 [P1, P2, P3] 一并放进单条 GameSimEventCardTransformReverted，彻底杜绝后续跳步泄漏！
+        var parentByProduct = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var rec in selfRecords)
+        {
+            if (rec.TransformedInstanceIds == null) continue;
+            foreach (string tid in rec.TransformedInstanceIds)
+            {
+                if (!string.IsNullOrWhiteSpace(tid) && !string.Equals(tid, rec.OriginalCardInstanceId, StringComparison.Ordinal))
+                    parentByProduct.TryAdd(tid, rec.OriginalCardInstanceId);
+            }
+        }
+
+        string ResolveChainRootId(string origId)
+        {
+            string cur = origId;
+            var visited = new HashSet<string>(StringComparer.Ordinal) { cur };
+            for (int hops = 0; hops < 64; hops++)
+            {
+                if (!parentByProduct.TryGetValue(cur, out string? parent) || string.IsNullOrEmpty(parent))
+                    break;
+                if (!visited.Add(parent))
+                    break;
+                cur = parent;
+            }
+            return cur;
+        }
+
+        var rootOrder = new List<string>();
+        var groupedByRoot = new Dictionary<string, (CombatTemporaryTransformRecord FirstRecord, List<string> TransformedIds, HashSet<string> SeenIds)>(StringComparer.Ordinal);
+        foreach (var rec in selfRecords)
+        {
+            string rootId = ResolveChainRootId(rec.OriginalCardInstanceId);
+            if (!groupedByRoot.TryGetValue(rootId, out var group))
+            {
+                group = (rec, new List<string>(), new HashSet<string>(StringComparer.Ordinal));
+                groupedByRoot[rootId] = group;
+                rootOrder.Add(rootId);
+            }
+            if (rec.TransformedInstanceIds != null)
+            {
+                foreach (string tid in rec.TransformedInstanceIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(tid) && group.SeenIds.Add(tid))
+                        group.TransformedIds.Add(tid);
+                }
+            }
+        }
+
+        foreach (string rootOrigId in rootOrder)
+        {
+            var (rec, transformedIds, _) = groupedByRoot[rootOrigId];
             string localOrigId = !string.IsNullOrEmpty(stripSimIdPrefix) &&
-                rec.OriginalCardInstanceId.StartsWith(stripSimIdPrefix, StringComparison.Ordinal)
-                ? rec.OriginalCardInstanceId[stripSimIdPrefix.Length..]
-                : rec.OriginalCardInstanceId;
+                rootOrigId.StartsWith(stripSimIdPrefix, StringComparison.Ordinal)
+                ? rootOrigId[stripSimIdPrefix.Length..]
+                : rootOrigId;
 
             if (!_run.Cards.TryGetValue(localOrigId, out var origEntry))
             {
@@ -12567,8 +12803,13 @@ public sealed class RunEngine
 
             if (origEntry == null)
             {
-                // P0-03：若原卡在 _run.Cards 中已不存在（绝不透传未知 ID 诱发下游构造 Size=0 空壳崩毁客户端）
-                Console.WriteLine($"[RunEngine][WARN] EmitPostCombatTemporaryTransformRevertsWithOwner skipped unresolved original card id={localOrigId}, tpl={rec.OriginalTemplateId}");
+                // P0-03 & BUG-D5MK：即便根原卡已不在 _run.Cards，仍必须显式销毁其全部变形产物，严禁孤儿实体滞留客户端 Data.Entities
+                Console.WriteLine($"[RunEngine][WARN] EmitPostCombatTemporaryTransformRevertsWithOwner disposed unresolved chain root id={localOrigId}, tpl={rec.OriginalTemplateId}, products={transformedIds.Count}");
+                foreach (string tid in transformedIds)
+                {
+                    if (!_run.Cards.ContainsKey(tid) && emittedDisposedIds.Add(tid))
+                        despawnEvents.Add(new GameSimEventCardDisposed(tid, ECardDisposalReason.Cleared));
+                }
                 continue;
             }
 
@@ -12586,12 +12827,58 @@ public sealed class RunEngine
                 section,
                 socket);
 
-            var transformedIds = rec.TransformedInstanceIds is { Count: > 0 }
-                ? new List<string>(rec.TransformedInstanceIds)
-                : new List<string>();
-
             despawnEvents.Add(new GameSimEventCardTransformReverted(origTransform, transformedIds));
             dirtyCardIds.Add(origEntry.InstanceId);
+        }
+    }
+
+    /// <summary>
+    /// BUG-D5MK 终极零泄漏对账网：扫描本次 <see cref="CombatSim"/> 全帧向客户端下发过的全部战中变形产物（含定时未到期变形、
+    /// 多跳链式变形与敌方变形），凡未留存于 <c>_run.Cards</c> 且未被任何 <c>CardDisposed</c> 或 <c>CardTransformReverted</c> 覆盖的实例，
+    /// 统一补发 <c>GameSimEventCardDisposed(Cleared)</c>，确保客户端 <c>Data.Entities</c> 战后零残留无主卡。
+    /// </summary>
+    private void DisposeUnreclaimedCombatRuntimeCards(CombatSim? combatSim, List<IGameSimEvent> despawnEvents)
+    {
+        if (combatSim?.Frames == null || combatSim.Frames.Count == 0)
+            return;
+
+        var coveredIds = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < despawnEvents.Count; i++)
+        {
+            switch (despawnEvents[i])
+            {
+                case GameSimEventCardDisposed disp when !string.IsNullOrEmpty(disp.InstanceId):
+                    coveredIds.Add(disp.InstanceId);
+                    break;
+                case GameSimEventCardTransformReverted rev when rev.TransformedCardInstanceIds != null:
+                    for (int j = 0; j < rev.TransformedCardInstanceIds.Count; j++)
+                    {
+                        string tid = rev.TransformedCardInstanceIds[j];
+                        if (!string.IsNullOrEmpty(tid))
+                            coveredIds.Add(tid);
+                    }
+                    break;
+            }
+        }
+
+        for (int f = 0; f < combatSim.Frames.Count; f++)
+        {
+            var frameEvents = combatSim.Frames[f]?.Events;
+            if (frameEvents == null || frameEvents.Count == 0)
+                continue;
+            for (int e = 0; e < frameEvents.Count; e++)
+            {
+                if (frameEvents[e] is not CombatSimEventCardTransformed tfEv || tfEv.TransformedCards == null)
+                    continue;
+                for (int k = 0; k < tfEv.TransformedCards.Count; k++)
+                {
+                    string prodId = tfEv.TransformedCards[k].InstanceId;
+                    if (string.IsNullOrWhiteSpace(prodId) || _run.Cards.ContainsKey(prodId))
+                        continue;
+                    if (coveredIds.Add(prodId))
+                        despawnEvents.Add(new GameSimEventCardDisposed(prodId, ECardDisposalReason.Cleared));
+                }
+            }
         }
     }
 
@@ -13087,6 +13374,11 @@ public sealed class RunEngine
                         Enum.TryParse<EEnchantmentType>(ci.Enchantment, true, out var parsedDealtEnch))
                     {
                         dealtEnch = parsedDealtEnch;
+                    }
+                    if (cardType == ECardType.Item)
+                    {
+                        EnsureMetadataOverridesInitialized();
+                        _run.MetadataOverrides?.ApplyToCard(ci);
                     }
                     // S-P2：货架发卡为物品时按 ci.EffectiveSize 落盘真实尺寸（完整兼容 Tiny 缩格等动态尺寸），避免客户端与服务端尺寸错配
                     ECardSize dealtWireSize = cardType == ECardType.Item

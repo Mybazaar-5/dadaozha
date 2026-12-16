@@ -114,6 +114,30 @@ internal sealed class CustomRunRuleSet
     [JsonIgnore] public bool IsEndlessEnabled => string.Equals(SpecialModeId, "EndlessTower", StringComparison.OrdinalIgnoreCase) || (IsEndless && ModeAllowsEndless(SpecialModeId));
     public static bool ModeAllowsEndless(string modeId) => !string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase) && !string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>该核心玩法是否允许叠加自由爽玩调节（词条/微调）；每日同种子锁定官方每日配方。</summary>
+    public static bool ModeAllowsFlavorAdjustments(string modeId)
+        => !string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>该核心玩法是否适用「原版平衡 / 爽玩增强 / 极限肉鸽」快捷资源节奏档（每日同种子锁死配方、沙盒自带 999 金）。</summary>
+    public static bool ModeAllowsResourcePresets(string modeId)
+        => !string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)
+           && !string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>将模式 ID 规范化为区块 1「核心玩法（10 选 1）」对应的权威 ID（历史别名 EndlessTower / MutatorChallenge 归位至 Standard）。</summary>
+    public static string NormalizeUiPrimaryModeId(string modeId)
+    {
+        if (string.IsNullOrWhiteSpace(modeId)) return "Standard";
+        string clean = modeId.Trim();
+        if (string.Equals(clean, "EndlessTower", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "MutatorChallenge", StringComparison.OrdinalIgnoreCase))
+            return "Standard";
+        if (string.Equals(clean, "hextech", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "hextech_augments", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "hextechaugments", StringComparison.OrdinalIgnoreCase))
+            return "HextechAugments";
+        return clean;
+    }
+
     internal bool UsesFixedLineup
         => string.Equals(GhostOpponentMode, "FixedLineup", StringComparison.OrdinalIgnoreCase)
            && !string.IsNullOrWhiteSpace(SelectedGhostLineupId);
@@ -286,66 +310,10 @@ internal sealed class CustomRunRuleSet
         ExcludedRandomHeroes = clean;
     }
 
-    /// <summary>D6-P1-02：统一预设/特殊模式本地默认值应用（对齐官方初始经验 2 并清理前模式残留列表）。</summary>
-    public void ApplyLocalPresetDefaults(string presetId, string specialModeId)
+    /// <summary>仅应用指定节奏档位（PureOfficial / EnhancedFun / ExtremeRoguelike）的资源/掉落/商店/遭遇倍率数值，绝不触碰 SpecialModeId / IsEndless / MutatorIds。</summary>
+    private void ApplyNumericPresetValuesOnly(string normPreset)
     {
-        EnsureCollections();
-        string normPreset = string.IsNullOrWhiteSpace(presetId) ? "PureOfficial" : presetId.Trim();
-        string normMode = string.IsNullOrWhiteSpace(specialModeId) ? "Standard" : specialModeId.Trim();
-
-        PresetId = normPreset;
-        SpecialModeId = normMode;
-        if (string.Equals(normMode, "EndlessTower", StringComparison.OrdinalIgnoreCase)) IsEndless = true;
-        else if (!ModeAllowsEndless(normMode)) IsEndless = false;
-
-        // 切换模式/预设时清理旧模式残留日期、固定种子与事件分类倍率；
-        // 对齐服务端统一契约：切至肉鸽词条/海克斯强化/无尽爬塔/跨职业大乱斗/Boss 车轮战时保留合法已选词条，
-        // 仅切至标准经典/每日挑战/沙盒实验室时清空自选词条；官方活动初始在非每日挑战模式下保留、每日挑战清空
-        bool preservesMutators =
-            string.Equals(normMode, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "HextechAugments", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "EndlessTower", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "BossRush", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "RandomTags", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "RandomSize", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "AllMini", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normMode, "MultiEnchant", StringComparison.OrdinalIgnoreCase);
-        if (!preservesMutators)
-        {
-            MutatorIds.Clear();
-        }
-        if (string.Equals(normMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
-        {
-            StartingOfficialEventIds.Clear();
-            AllowMultiplePartnerPortals = false;
-        }
-        else
-        {
-            DailyChallengeDate = null;
-        }
-        FixedRunSeed = null;
         EncounterCategoryMultipliers.Clear();
-
-        if (string.Equals(normMode, "SandboxLab", StringComparison.OrdinalIgnoreCase))
-        {
-            StartingGold = 999;
-            StartingIncome = 100;
-            StartingExperience = 2;
-            StartingHealth = 1000;
-            StartingPrestige = 99;
-            SandboxFreeInfiniteReroll = true;
-            SandboxZeroShopPrice = false;
-            ShopHighTierBonusPct = 0.0;
-            ShopPriceMultiplier = 1.0;
-            MonsterLootBonusChoices = 0;
-            MonsterLootTierBonus = 0;
-            EnemyStatMultiplier = 1.0;
-            DisableFatesRevive = false;
-            NormalizeBounds();
-            return;
-        }
-
         if (string.Equals(normPreset, "EnhancedFun", StringComparison.OrdinalIgnoreCase))
         {
             StartingGold = 25;
@@ -367,7 +335,6 @@ internal sealed class CustomRunRuleSet
             EncounterCategoryMultipliers["EventExpeditionAgent"] = 1.4;
             EncounterCategoryMultipliers["EventEconomyStats"] = 1.4;
             EncounterCategoryMultipliers["EventFreeDealTransform"] = 1.4;
-            NormalizeBounds();
             return;
         }
 
@@ -393,7 +360,6 @@ internal sealed class CustomRunRuleSet
             EncounterCategoryMultipliers["EventEconomyStats"] = 1.6;
             EncounterCategoryMultipliers["EventFreeDealTransform"] = 1.6;
             EncounterCategoryMultipliers["Monsters"] = 1.25;
-            NormalizeBounds();
             return;
         }
 
@@ -409,6 +375,159 @@ internal sealed class CustomRunRuleSet
         ShopPriceMultiplier = 1.0;
         EnemyStatMultiplier = 1.0;
         DisableFatesRevive = false;
+    }
+
+    /// <summary>
+    /// 区块 1「核心玩法（单选）」切换入口：仅切换核心主玩法，严格保留兼容的无尽开关、资源节奏预设与已选词条，绝不静默重置玩家叠加配置。
+    /// </summary>
+    public void ApplyCoreModeSelection(string newModeId)
+    {
+        EnsureCollections();
+        bool wasSandbox = string.Equals(SpecialModeId, "SandboxLab", StringComparison.OrdinalIgnoreCase);
+        bool wasDaily = string.Equals(SpecialModeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase);
+        string rawMode = string.IsNullOrWhiteSpace(newModeId) ? "Standard" : newModeId.Trim();
+
+        if (string.Equals(rawMode, "EndlessTower", StringComparison.OrdinalIgnoreCase))
+        {
+            SpecialModeId = "Standard";
+            IsEndless = true;
+        }
+        else
+        {
+            SpecialModeId = NormalizeUiPrimaryModeId(rawMode);
+            if (!ModeAllowsEndless(SpecialModeId))
+            {
+                IsEndless = false;
+            }
+        }
+
+        if (string.Equals(SpecialModeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
+        {
+            PresetId = "PureOfficial";
+            MutatorIds.Clear();
+            StartingOfficialEventIds.Clear();
+            AllowMultiplePartnerPortals = false;
+            FixedRunSeed = null;
+            ApplyNumericPresetValuesOnly("PureOfficial");
+            NormalizeBounds();
+            return;
+        }
+
+        DailyChallengeDate = null;
+        if (string.Equals(SpecialModeId, "SandboxLab", StringComparison.OrdinalIgnoreCase))
+        {
+            FixedRunSeed = null;
+            EncounterCategoryMultipliers.Clear();
+            StartingGold = 999;
+            StartingIncome = 100;
+            StartingExperience = 2;
+            StartingHealth = 1000;
+            StartingPrestige = 99;
+            SandboxFreeInfiniteReroll = true;
+            SandboxZeroShopPrice = false;
+            ShopHighTierBonusPct = 0.0;
+            ShopPriceMultiplier = 1.0;
+            MonsterLootBonusChoices = 0;
+            MonsterLootTierBonus = 0;
+            EnemyStatMultiplier = 1.0;
+            DisableFatesRevive = false;
+            NormalizeBounds();
+            return;
+        }
+
+        // 从沙盒实验室切回常规/特色玩法时，把沙盒 999 金/99 声望恢复为当前预设对应数值（若当前是 Custom 则回到原版平衡）
+        if (wasSandbox || wasDaily)
+        {
+            string targetPreset = string.Equals(PresetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(PresetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)
+                ? PresetId
+                : "PureOfficial";
+            PresetId = targetPreset;
+            ApplyNumericPresetValuesOnly(targetPreset);
+        }
+
+        NormalizeBounds();
+    }
+
+    /// <summary>
+    /// 区块 3「快捷资源节奏档」切换入口：仅切换资源/掉落/强度数值档位，绝对保留当前核心玩法、无尽开关与已选词条！
+    /// 每日同种子与沙盒实验室返回 false，绝不偷偷把核心玩法切回 Standard。
+    /// </summary>
+    public bool ApplyFlavorPresetKeepingCoreMode(string newPresetId)
+    {
+        EnsureCollections();
+        if (!ModeAllowsResourcePresets(SpecialModeId))
+        {
+            return false;
+        }
+
+        string normPreset = string.IsNullOrWhiteSpace(newPresetId) ? "PureOfficial" : newPresetId.Trim();
+        if (!string.Equals(normPreset, "EnhancedFun", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(normPreset, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase))
+        {
+            normPreset = "PureOfficial";
+        }
+
+        PresetId = normPreset;
+        ApplyNumericPresetValuesOnly(normPreset);
+        NormalizeBounds();
+        return true;
+    }
+
+    /// <summary>D6-P1-02：统一预设/特殊模式本地默认值应用（向后兼容调用方；非每日挑战不再误清用户已选词条）。</summary>
+    public void ApplyLocalPresetDefaults(string presetId, string specialModeId)
+    {
+        EnsureCollections();
+        string normPreset = string.IsNullOrWhiteSpace(presetId) ? "PureOfficial" : presetId.Trim();
+        string normMode = string.IsNullOrWhiteSpace(specialModeId) ? "Standard" : specialModeId.Trim();
+
+        PresetId = normPreset;
+        SpecialModeId = normMode;
+        if (string.Equals(normMode, "EndlessTower", StringComparison.OrdinalIgnoreCase)) IsEndless = true;
+        else if (!ModeAllowsEndless(normMode)) IsEndless = false;
+
+        if (string.Equals(normMode, "DailyChallenge", StringComparison.OrdinalIgnoreCase))
+        {
+            PresetId = "PureOfficial";
+            MutatorIds.Clear();
+            StartingOfficialEventIds.Clear();
+            AllowMultiplePartnerPortals = false;
+            FixedRunSeed = null;
+            ApplyNumericPresetValuesOnly("PureOfficial");
+            NormalizeBounds();
+            return;
+        }
+
+        DailyChallengeDate = null;
+        FixedRunSeed = null;
+
+        if (string.Equals(normMode, "SandboxLab", StringComparison.OrdinalIgnoreCase))
+        {
+            MutatorIds.Clear();
+            EncounterCategoryMultipliers.Clear();
+            StartingGold = 999;
+            StartingIncome = 100;
+            StartingExperience = 2;
+            StartingHealth = 1000;
+            StartingPrestige = 99;
+            SandboxFreeInfiniteReroll = true;
+            SandboxZeroShopPrice = false;
+            ShopHighTierBonusPct = 0.0;
+            ShopPriceMultiplier = 1.0;
+            MonsterLootBonusChoices = 0;
+            MonsterLootTierBonus = 0;
+            EnemyStatMultiplier = 1.0;
+            DisableFatesRevive = false;
+            NormalizeBounds();
+            return;
+        }
+
+        if (string.Equals(normMode, "Standard", StringComparison.OrdinalIgnoreCase))
+        {
+            MutatorIds.Clear();
+        }
+
+        ApplyNumericPresetValuesOnly(normPreset);
         NormalizeBounds();
     }
 
@@ -644,7 +763,7 @@ internal sealed partial class CustomGameplayUI
         "社交",
     };
 
-    /// <summary>Phase 2 双端 100% 同构首屏 5 核心主模式 ID 契约。</summary>
+    /// <summary>Phase 2 双端 100% 同构主大厅精选 5 核心主模式 ID 契约。</summary>
     internal static readonly string[] CoreFiveModeIds =
     {
         "Standard",
@@ -652,6 +771,29 @@ internal sealed partial class CustomGameplayUI
         "CrossHeroMayhem",
         "BossRush",
         "SandboxLab",
+    };
+
+    /// <summary>区块 1「核心玩法（单选 · 10 选 1）」平铺卡片元数据（严格对齐 GameModeCatalog.SelectablePrimaryModes，绝不折叠、不含镜像开关）。</summary>
+    internal static readonly (string ModeId, string TitleZh, string ShortDescZh)[] SelectableTenCoreModes =
+    {
+        ("Standard", "标准经典", "1:1 原版平衡规则"),
+        ("HextechAugments", "海克斯强化", "三选一银金棱彩强化"),
+        ("CrossHeroMayhem", "跨职业大乱斗", "全英雄跨界混池"),
+        ("BossRush", "Boss车轮战", "10 波首领连战"),
+        ("SandboxLab", "沙盒实验室", "无限刷新自由发卡"),
+        ("AllMini", "全员迷你", "全物品缩格混战"),
+        ("MultiEnchant", "多重附魔", "单件叠加多种附魔"),
+        ("RandomTags", "随机标签", "额外追加类型标签"),
+        ("RandomSize", "随机尺寸", "重随大小原价不变"),
+        ("DailyChallenge", "每日同种子", "每日统一配方冲榜"),
+    };
+
+    /// <summary>区块 3「自由爽玩调节」快捷资源节奏档元数据（只调资源与掉落数值，绝不改动区块 1 核心玩法）。</summary>
+    internal static readonly (string PresetId, string TitleZh, string ShortDescZh)[] ResourceFlavorPresets =
+    {
+        ("PureOfficial", "原版平衡", "15金 / 5收入 / 300血 · 官方默认数值"),
+        ("EnhancedFun", "爽玩增强", "25金 / 7收入 / 350血 · 野怪多1选 · 奇遇高阶+"),
+        ("ExtremeRoguelike", "极限肉鸽", "12金 / 4收入 / 220血 · 敌强1.25x · 掉落+1阶"),
     };
 
     internal sealed class ArchetypeCatalogEntry
@@ -935,10 +1077,10 @@ internal sealed partial class CustomGameplayUI
 
     internal static string GetModeDisplayZh(string modeId, string presetId)
     {
-        if (string.Equals(modeId, "EndlessTower", StringComparison.OrdinalIgnoreCase)) return "无尽爬塔";
+        if (string.Equals(modeId, "EndlessTower", StringComparison.OrdinalIgnoreCase)) return "标准经典 · 无尽";
         if (string.Equals(modeId, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)) return "跨职业大乱斗";
-        if (string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)) return "每日同种子挑战";
-        if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "肉鸽词条挑战";
+        if (string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)) return "每日同种子";
+        if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "标准经典";
         if (string.Equals(modeId, "HextechAugments", StringComparison.OrdinalIgnoreCase)
             || string.Equals(modeId, "hextech", StringComparison.OrdinalIgnoreCase)
             || string.Equals(modeId, "hextech_augments", StringComparison.OrdinalIgnoreCase)) return "海克斯强化";
@@ -948,18 +1090,47 @@ internal sealed partial class CustomGameplayUI
         if (string.Equals(modeId, "MultiEnchant", StringComparison.OrdinalIgnoreCase)) return "多重附魔";
         if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "Boss 车轮战";
         if (string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)) return "沙盒实验室";
-        if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "爽玩增强";
-        if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "极限肉鸽";
-        if (string.Equals(presetId, "Custom", StringComparison.OrdinalIgnoreCase)) return "自定义";
-        return "经典官方";
+        return "标准经典";
     }
 
     internal static string GetPresetDisplayZh(string presetId)
     {
         if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "爽玩增强";
         if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "极限肉鸽";
-        if (string.Equals(presetId, "Custom", StringComparison.OrdinalIgnoreCase)) return "自定义";
-        return "经典官方";
+        if (string.Equals(presetId, "Custom", StringComparison.OrdinalIgnoreCase)) return "自定义调节";
+        return "原版平衡";
+    }
+
+    /// <summary>生成三区块直观组合摘要（如「海克斯强化 · 无尽 · 爽玩增强 · 2 条词条」），清晰表达当前实际生效配置。</summary>
+    internal static string FormatCombinedModeSummaryZh(CustomRunRuleSet rules)
+    {
+        if (rules == null) return "标准经典 · 原版平衡";
+        rules.EnsureCollections();
+        string normMode = CustomRunRuleSet.NormalizeUiPrimaryModeId(rules.SpecialModeId);
+        string modeZh = GetModeDisplayZh(normMode, rules.PresetId);
+        var parts = new List<string>(4) { modeZh };
+
+        if (rules.IsEndlessEnabled && !modeZh.Contains("无尽"))
+        {
+            parts.Add($"无尽(至{rules.EndlessMaxDay}天)");
+        }
+
+        if (CustomRunRuleSet.ModeAllowsResourcePresets(normMode))
+        {
+            string presetZh = GetPresetDisplayZh(rules.PresetId);
+            if (!string.Equals(rules.PresetId, "PureOfficial", StringComparison.OrdinalIgnoreCase)
+                || (string.Equals(normMode, "Standard", StringComparison.OrdinalIgnoreCase) && !rules.IsEndlessEnabled && rules.MutatorIds.Count == 0))
+            {
+                parts.Add(presetZh);
+            }
+        }
+
+        if (rules.MutatorIds.Count > 0 && CustomRunRuleSet.ModeAllowsFlavorAdjustments(normMode))
+        {
+            parts.Add($"{rules.MutatorIds.Count} 条词条");
+        }
+
+        return string.Join(" · ", parts);
     }
 
     /// <summary>判定指定玩法模式是否与锦标赛多人同步赛制冲突（冲突模式在锦标赛页签禁止选用）。</summary>
@@ -1157,10 +1328,22 @@ internal sealed partial class CustomGameplayUI
 
         var tags = new List<string>(8);
 
-        string modeLabel = GetModeDisplayZh(rules.SpecialModeId, rules.PresetId);
-        if (!string.Equals(modeLabel, "经典官方", StringComparison.Ordinal))
+        string normMode = CustomRunRuleSet.NormalizeUiPrimaryModeId(rules.SpecialModeId);
+        string modeLabel = GetModeDisplayZh(normMode, rules.PresetId);
+        if (!string.Equals(normMode, "Standard", StringComparison.OrdinalIgnoreCase))
         {
             tags.Add(modeLabel);
+        }
+
+        if (rules.IsEndlessEnabled)
+        {
+            tags.Add("无尽模式");
+        }
+
+        if (CustomRunRuleSet.ModeAllowsResourcePresets(normMode)
+            && !string.Equals(rules.PresetId, "PureOfficial", StringComparison.OrdinalIgnoreCase))
+        {
+            tags.Add(GetPresetDisplayZh(rules.PresetId));
         }
 
         if (rules.MutatorIds.Count > 0)

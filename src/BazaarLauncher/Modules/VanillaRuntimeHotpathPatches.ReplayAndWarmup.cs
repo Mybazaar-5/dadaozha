@@ -47,7 +47,6 @@ public static partial class VanillaRuntimeHotpathPatches
     private static bool s_showRecapInFlight;
     private static float s_showRecapStartedAt = -1f;
     private static bool s_isForceClosingRecap;
-    private static float s_crossStateRecapMovingSince = -1f;
     private static float s_showReplayButtonsStartedAt = -1f;
     private static int s_recapDeckGen;
     private static int s_toggleMovingGen;
@@ -150,7 +149,6 @@ public static partial class VanillaRuntimeHotpathPatches
         s_showRecapInFlight = false;
         s_showRecapStartedAt = -1f;
         s_isForceClosingRecap = false;
-        s_crossStateRecapMovingSince = -1f;
         s_showReplayButtonsStartedAt = -1f;
         System.Threading.Interlocked.Increment(ref s_recapDeckGen);
         System.Threading.Interlocked.Increment(ref s_toggleMovingGen);
@@ -450,7 +448,6 @@ public static partial class VanillaRuntimeHotpathPatches
 
             s_showRecapInFlight = false;
             s_showRecapStartedAt = -1f;
-            s_crossStateRecapMovingSince = -1f;
 
             // B007：立即递增协程代次，斩断所有仍在 yield 的僵尸 ShowRecapDeck / HideRecapDeck（修复原版 StopCoroutine(new Enumerator()) 无效的 Unity Bug）
             System.Threading.Interlocked.Increment(ref s_recapDeckGen);
@@ -1616,53 +1613,15 @@ public static partial class VanillaRuntimeHotpathPatches
             DrainVfxWarmupQueueThisFrame();
         }
 
-        // B. 0.25s 低频零分配看门狗（ReplayState 内防回放软锁；非 ReplayState 兜底清扫跨态泄漏 RecapView）
+        // B. 0.25s 低频零分配看门狗（仅 ReplayState 内防回放软锁；M25 跨态轮询旧看门狗已确认由源头退出拦截覆盖且实验 0 触发，已移除）
         float now = Time.realtimeSinceStartup;
         if (now < s_nextReplayWatchdogCheckAt) return;
         s_nextReplayWatchdogCheckAt = now + 0.25f;
 
         if (AppState.CurrentState is ReplayState rs)
         {
-            s_crossStateRecapMovingSince = -1f;
             TickReplayStateWatchdog(rs, now);
-            return;
         }
-
-        TickCrossStateRecapLeakWatchdog(now);
-    }
-
-    private static void TickCrossStateRecapLeakWatchdog(float now)
-    {
-        BoardManager bm = Singleton<BoardManager>.Instance;
-        if (bm == null)
-        {
-            s_crossStateRecapMovingSince = -1f;
-            return;
-        }
-
-        bool leaked = bm.IsRecapViewOpen || bm.IsBoardFlipped || HasResidualRecapVisuals(bm);
-        if (!leaked)
-        {
-            s_crossStateRecapMovingSince = -1f;
-            return;
-        }
-
-        if (bm.StorageMoving)
-        {
-            if (s_crossStateRecapMovingSince < 0f)
-            {
-                s_crossStateRecapMovingSince = now;
-                return;
-            }
-            if ((now - s_crossStateRecapMovingSince) < 2.5f)
-            {
-                return;
-            }
-            try { bm.StorageMoving = false; } catch { }
-        }
-
-        string curStateName = AppState.CurrentState != null ? AppState.CurrentState.GetType().Name : "null";
-        ForceCloseRecapViewImmediate(bm, "CrossStateWatchdog:" + curStateName);
     }
 
     private static void DrainVfxWarmupQueueThisFrame()

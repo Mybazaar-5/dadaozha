@@ -337,6 +337,9 @@ public sealed class ModRegistry : IModContentRegistry
             HeroPortraitOffsetY = binding.HeroPortraitOffsetY,
             HeroPortraitHideAnimatedSpine = binding.HeroPortraitHideAnimatedSpine,
             HeroPortraitTargetSkinId = binding.HeroPortraitTargetSkinId,
+            VersionBadge = binding.VersionBadge,
+            ReplaceTags = binding.ReplaceTags,
+            ClearQuests = binding.ClearQuests,
             TierAttributes = binding.TierAttributes?.ToDictionary(
                 kv => kv.Key,
                 kv => new Dictionary<string, double>(kv.Value, StringComparer.OrdinalIgnoreCase),
@@ -729,11 +732,19 @@ public sealed class ModRegistry : IModContentRegistry
                     resolved.EnchantmentPreviewOps = mergedEnchOps;
                 if (mergedTpl.Enchantments is { Count: > 0 })
                 {
+                    if (resolved.IsPatchOverride && resolved.EnchantTooltipsZh.Count > 0)
+                    {
+                        var staleEnchKeys = resolved.EnchantTooltipsZh.Keys
+                            .Where(k => !mergedTpl.Enchantments.ContainsKey(k))
+                            .ToList();
+                        foreach (var sk in staleEnchKeys)
+                            resolved.EnchantTooltipsZh.Remove(sk);
+                    }
                     foreach (var (enchKey, enchData) in mergedTpl.Enchantments)
                     {
                         if (string.IsNullOrWhiteSpace(enchKey) || enchData?.Localization?.Tooltips is not { Count: > 0 })
                             continue;
-                        if (resolved.EnchantTooltipsZh.ContainsKey(enchKey))
+                        if (resolved.EnchantTooltipsZh.TryGetValue(enchKey, out var existingTips) && existingTips.Count > 0)
                             continue;
                         var tips = enchData.Localization.Tooltips
                             .Select(t => t?.Content?.Text)
@@ -744,8 +755,34 @@ public sealed class ModRegistry : IModContentRegistry
                             resolved.EnchantTooltipsZh[enchKey] = tips;
                     }
                 }
-                if (mergedTpl.Tags is { Count: > 0 })
-                    resolved.Tags = new List<string>(mergedTpl.Tags);
+                if (resolved.IsPatchOverride)
+                {
+                    var vanillaForPatch = baseRepo.GetCard(cid);
+                    resolved.Tags = (mergedTpl.Tags ?? new List<string>())
+                        .Where(CardTagContract.IsOfficialVisibleCardTag)
+                        .ToList();
+                    if (!resolved.ReplaceTags && vanillaForPatch != null)
+                    {
+                        var origTags = vanillaForPatch.Tags ?? new List<string>();
+                        if (origTags.Count != resolved.Tags.Count
+                            || origTags.Any(t => !resolved.Tags.Contains(t, StringComparer.OrdinalIgnoreCase)))
+                        {
+                            resolved.ReplaceTags = true;
+                        }
+                    }
+                    if (!resolved.ClearQuests
+                        && vanillaForPatch?.Quests is { Count: > 0 }
+                        && mergedTpl.Quests is null or { Count: 0 })
+                    {
+                        resolved.ClearQuests = true;
+                    }
+                }
+                else if (mergedTpl.Tags is { Count: > 0 })
+                {
+                    resolved.Tags = mergedTpl.Tags
+                        .Where(CardTagContract.IsOfficialVisibleCardTag)
+                        .ToList();
+                }
 
                 cardLevelDisplaysById.TryGetValue(cid, out var explicitDisplays);
                 var displays = ResolveCounterDisplaysForCard(explicitDisplays, mergedTpl.CustomMechanics, mechanicsMap);
@@ -907,11 +944,28 @@ public sealed class ModRegistry : IModContentRegistry
         if (delta.ArtRect != null)
             target.ArtRect = new CustomCardArtRect { Width = delta.ArtRect.Width, Height = delta.ArtRect.Height, CropMode = delta.ArtRect.CropMode };
         if (!string.IsNullOrWhiteSpace(delta.AccentColor)) target.AccentColor = delta.AccentColor;
-        if (delta.Tags is { Count: > 0 })
+        if (!string.IsNullOrWhiteSpace(delta.VersionBadge)) target.VersionBadge = delta.VersionBadge;
+        if (delta.ReplaceTags)
+        {
+            target.ReplaceTags = true;
+            target.Tags = delta.Tags != null
+                ? delta.Tags.Where(CardTagContract.IsOfficialVisibleCardTag).ToList()
+                : new List<string>();
+        }
+        else if (delta.Tags is { Count: > 0 })
         {
             foreach (var t in delta.Tags)
-                if (!target.Tags.Contains(t, StringComparer.OrdinalIgnoreCase)) target.Tags.Add(t);
+            {
+                if (CardTagContract.TryAcceptVisibleTag(t))
+                {
+                    string canonical = t.Trim();
+                    if (!target.Tags.Contains(canonical, StringComparer.OrdinalIgnoreCase))
+                        target.Tags.Add(canonical);
+                }
+            }
         }
+        if (delta.ClearQuests) target.ClearQuests = true;
+        if (!string.IsNullOrWhiteSpace(delta.Size)) target.Size = delta.Size;
         if (delta.CounterDisplays is { Count: > 0 })
             target.CounterDisplays = new List<ResolvedCounterDisplay>(delta.CounterDisplays);
     }

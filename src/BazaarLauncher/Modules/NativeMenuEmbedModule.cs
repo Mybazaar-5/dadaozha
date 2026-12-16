@@ -33,6 +33,10 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     internal const int SentinelSceneWorkshop = 9001;
     internal const int SentinelSceneSocial = 9002;
     internal const int SentinelScenePerf = 9003;
+    internal const int SentinelSceneHistoryCompendium = 9004;
+
+    internal const string MainMenuHistoryBtnName = "BazaarNativeHistoryCompendiumBtn";
+    internal const string HeroSelectHistoryBtnName = "BazaarHeroSelectHistoryBtn";
 
     public ModManifest Manifest { get; } = new()
     {
@@ -64,6 +68,10 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     private readonly List<WeakReference<IList>> _trackedNavDataLists = new();
     private readonly Dictionary<string, (Image Bg, Image Border, TextMeshProUGUI Label)> _lobbyModeChips = new(StringComparer.OrdinalIgnoreCase);
     private TextMeshProUGUI _lobbyModeHintText;
+    private GameObject _mainMenuHistoryBtnGo;
+    private GameObject _loadoutButtonTemplateGo;
+    private TMP_Text _mainMenuHistoryBtnLabel;
+    private GameObject _heroSelectHistoryBtnGo;
     private string _selectedQuickModeId = "classic";
     private IModContext _ctx;
 
@@ -83,7 +91,12 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
     private static FieldInfo _scrollSpyEntrySectionField;
     private static Type _buttonCustomType;
     private static bool _buttonCustomTypeResolved;
+    private static FieldInfo _heroSelectExitBtnField;
+    private static MethodInfo _mainMenuGetPopupMethod;
+    private static PropertyInfo _menuPopupObjectProp;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo> _playmodeViewFieldCache = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo> _loadoutBtnFieldCache = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo> _heroSelectBtnFieldCache = new();
 
     internal string SelectedQuickModeId => _selectedQuickModeId;
 
@@ -125,6 +138,9 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
                 }
             }
             _clonedButtons.Clear();
+            _mainMenuHistoryBtnGo = null;
+            _mainMenuHistoryBtnLabel = null;
+            _heroSelectHistoryBtnGo = null;
 
             for (int i = _trackedFightMenuMemories.Count - 1; i >= 0; i--)
             {
@@ -255,6 +271,16 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
 
         RegisterNavDrawerEntry(new NativeNavEntryDescriptor
         {
+            Id = "nav.history_compendium",
+            Title = "历史图鉴",
+            Tooltip = "浏览 1.0.0+ 全部历史版本卡牌、对比改动并自由切换版本",
+            SentinelSceneId = SentinelSceneHistoryCompendium,
+            Order = 15,
+            OnClick = () => MainThreadDispatcher.Enqueue(() => Historical.HistoricalCompendiumModule.Instance?.Open()),
+        });
+
+        RegisterNavDrawerEntry(new NativeNavEntryDescriptor
+        {
             Id = "nav.social",
             Title = "社交与排行",
             Tooltip = "世界聊天、联机公开/密码房、实时观战与模式排行榜",
@@ -263,7 +289,7 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             OnClick = () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social),
         });
 
-        // 局内 ESC 菜单精简为 2 枚紧凑暗金按钮（无冗余性能入口、严禁多余认输按钮）
+        // 局内 ESC 菜单 3 枚单行紧凑暗金按钮（玩法·沙盒 / 历史图鉴 / Mod·社交）
         RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
         {
             Id = "esc.modes",
@@ -276,6 +302,14 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
                     : CustomGameplayUI.UiTab.Normal;
                 OpenWorkspacePanelTab(target);
             },
+        });
+
+        RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
+        {
+            Id = "esc.history",
+            Label = "历史图鉴",
+            Order = 15,
+            OnClick = () => MainThreadDispatcher.Enqueue(() => Historical.HistoricalCompendiumModule.Instance?.Open()),
         });
 
         RegisterEscapeMenuButton(new NativeMenuButtonDescriptor
@@ -319,16 +353,17 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             _selectedQuickModeId = targetId;
             _ctx?.Config?.SetString("lastQuickModeId", targetId);
             _ctx?.Config?.Save();
-            RefreshLobbyModeBarVisuals();
         }
+        RefreshLobbyModeBarVisuals();
     }
 
     private static string MapRulesToQuickModeId(string modeId, string presetId)
     {
+        // 主大厅快捷高亮始终严格反映第 1 层核心玩法（不再因选了爽玩增强/自定义数值而丢失核心玩法高亮）
         if (string.Equals(modeId, "EndlessTower", StringComparison.OrdinalIgnoreCase)) return "classic";
+        if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "classic";
         if (string.Equals(modeId, "CrossHeroMayhem", StringComparison.OrdinalIgnoreCase)) return "cross_hero";
         if (string.Equals(modeId, "DailyChallenge", StringComparison.OrdinalIgnoreCase)) return "daily_challenge";
-        if (string.Equals(modeId, "MutatorChallenge", StringComparison.OrdinalIgnoreCase)) return "mutator_challenge";
         if (string.Equals(modeId, "HextechAugments", StringComparison.OrdinalIgnoreCase)
             || string.Equals(modeId, "hextech", StringComparison.OrdinalIgnoreCase)
             || string.Equals(modeId, "hextech_augments", StringComparison.OrdinalIgnoreCase)) return "hextech_augments";
@@ -338,9 +373,6 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
         if (string.Equals(modeId, "MultiEnchant", StringComparison.OrdinalIgnoreCase)) return "multi_enchant";
         if (string.Equals(modeId, "BossRush", StringComparison.OrdinalIgnoreCase)) return "boss_rush";
         if (string.Equals(modeId, "SandboxLab", StringComparison.OrdinalIgnoreCase)) return "sandbox";
-        if (string.Equals(presetId, "ExtremeRoguelike", StringComparison.OrdinalIgnoreCase)) return "extreme";
-        if (string.Equals(presetId, "EnhancedFun", StringComparison.OrdinalIgnoreCase)) return "enhanced";
-        if (string.Equals(presetId, "Custom", StringComparison.OrdinalIgnoreCase)) return "custom";
         return "classic";
     }
 
@@ -496,6 +528,32 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             optional: true,
             label: "NativeUi.MainMenuBaseView.OnEnable");
 
+        // 锚点一扩展：选英雄页「查看本英雄历史卡」原生按钮（双钩子：HeroSelectPopupController.Show + MainMenuController.RequestPopup）
+        var heroSelectPopupType = GameInspector.FindTypeSafe("TheBazaar.UI.Menu.HeroSelectPopupController");
+        if (heroSelectPopupType != null)
+        {
+            _heroSelectExitBtnField = AccessTools.Field(heroSelectPopupType, "_exitButton");
+            patcher.TryPatch(
+                heroSelectPopupType,
+                "Show",
+                Type.EmptyTypes,
+                postfix: AccessTools.Method(typeof(NativeMenuEmbedModule), nameof(HeroSelectPopupShowPostfix)),
+                optional: true,
+                label: "NativeUi.HeroSelectPopupController.Show");
+        }
+
+        var mainMenuCtrlType = GameInspector.FindTypeSafe("TheBazaar.UI.Menu.MainMenuController");
+        if (mainMenuCtrlType != null)
+        {
+            _mainMenuGetPopupMethod = AccessTools.Method(mainMenuCtrlType, "GetPopup");
+            patcher.TryPatch(
+                mainMenuCtrlType,
+                "RequestPopup",
+                postfix: AccessTools.Method(typeof(NativeMenuEmbedModule), nameof(MainMenuRequestPopupPostfix)),
+                optional: true,
+                label: "NativeUi.MainMenuController.RequestPopup");
+        }
+
         // 锚点二：全局左侧导航抽屉 (NavigationMenuController.PopulateData & SceneSelectOptionContainer.HandleSceneChange)
         var navType = GameInspector.FindTypeSafe("TheBazaar.UI.Menu.NavigationMenuController");
         if (navType != null)
@@ -609,8 +667,381 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             {
                 MainThreadDispatcher.Enqueue(() => Instance?.MountLobbyModeSelector(comp));
             }
+            MainThreadDispatcher.Enqueue(() => Instance?.MountMainMenuHistoryButton(__instance));
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("NativeMenuEmbedModule:L581", diagEx); }
+    }
+
+    private static void HeroSelectPopupShowPostfix(Component __instance)
+    {
+        if (__instance == null || Instance == null) return;
+        try
+        {
+            MainThreadDispatcher.Enqueue(() => Instance?.MountHeroSelectHistoryButton(__instance));
+            // HeroSelectPopupController.Show 为 async void，首次打开后子节点会在 InitializeIfNeeded 完成后激活，补一帧安全校准
+            MainThreadDispatcher.EnqueueNextFrame(() => Instance?.MountHeroSelectHistoryButton(__instance));
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("NativeMenuEmbedModule:HeroSelectPopupShowPostfix", diagEx); }
+    }
+
+    private static void MainMenuRequestPopupPostfix(Component __instance, object __0)
+    {
+        if (__instance == null || Instance == null || __0 == null) return;
+        try
+        {
+            if (!string.Equals(__0.ToString(), "HeroSelect", StringComparison.OrdinalIgnoreCase)) return;
+            object popupEntry = _mainMenuGetPopupMethod?.Invoke(__instance, new[] { __0 });
+            if (popupEntry == null) return;
+            _menuPopupObjectProp ??= AccessTools.Property(popupEntry.GetType(), "PopupObject");
+            if (_menuPopupObjectProp?.GetValue(popupEntry) is Component popupComp && popupComp != null)
+            {
+                MainThreadDispatcher.Enqueue(() => Instance?.MountHeroSelectHistoryButton(popupComp));
+                MainThreadDispatcher.EnqueueNextFrame(() => Instance?.MountHeroSelectHistoryButton(popupComp));
+            }
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("NativeMenuEmbedModule:MainMenuRequestPopupPostfix", diagEx); }
+    }
+
+    internal void RefreshHistoryEntryBadges(int enabledCount)
+    {
+        if (_mainMenuHistoryBtnLabel == null) return;
+        _mainMenuHistoryBtnLabel.text = enabledCount > 0
+            ? $"历史图鉴 ({enabledCount})"
+            : "历史图鉴";
+    }
+
+    internal (bool MainMenuFound, bool MainMenuActive, bool HeroSelectFound, bool HeroSelectActive) GetHistoryEntryButtonStatus()
+    {
+        if (_heroSelectHistoryBtnGo == null)
+        {
+            TryMountActiveHeroSelectPopupIfVisible();
+        }
+        bool mmFound = _mainMenuHistoryBtnGo != null;
+        bool mmActive = mmFound && _mainMenuHistoryBtnGo.activeInHierarchy;
+        bool hsFound = _heroSelectHistoryBtnGo != null;
+        bool hsActive = hsFound && _heroSelectHistoryBtnGo.activeInHierarchy;
+        return (mmFound, mmActive, hsFound, hsActive);
+    }
+
+    private void TryMountActiveHeroSelectPopupIfVisible()
+    {
+        try
+        {
+            var ctrlType = GameInspector.FindTypeSafe("TheBazaar.UI.Menu.MainMenuController");
+            if (ctrlType == null) return;
+            var ctrl = UnityEngine.Object.FindFirstObjectByType(ctrlType, FindObjectsInactive.Exclude) as Component;
+            if (ctrl == null) return;
+
+            var popupsFi = AccessTools.Field(ctrlType, "_menuPopups");
+            if (popupsFi?.GetValue(ctrl) is not Array arr || arr.Length == 0) return;
+
+            for (int i = 0; i < arr.Length; i++)
+            {
+                object entry = arr.GetValue(i);
+                if (entry == null) continue;
+                var typeField = AccessTools.Field(entry.GetType(), "PopupType");
+                object pType = typeField?.GetValue(entry);
+                if (pType == null || !string.Equals(pType.ToString(), "HeroSelect", StringComparison.OrdinalIgnoreCase)) continue;
+
+                _menuPopupObjectProp ??= AccessTools.Property(entry.GetType(), "PopupObject");
+                if (_menuPopupObjectProp?.GetValue(entry) is Component popupComp && popupComp != null && popupComp.gameObject.activeInHierarchy)
+                {
+                    MountHeroSelectHistoryButton(popupComp);
+                }
+                break;
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 1:1 克隆主大厅原版 _loadoutButton（BazaarButtonController），保留原版 BazaarSelectableGraphics 与 SoundUIEmitter，
+    /// 自然融入左侧按钮簇，零角落浮窗感、零 CreateCard 拼布。
+    /// </summary>
+    private void MountMainMenuHistoryButton(Component mainMenuView)
+    {
+        if (mainMenuView == null) return;
+        try
+        {
+            var loadoutFi = _loadoutBtnFieldCache.GetOrAdd(
+                mainMenuView.GetType(),
+                static t => AccessTools.Field(t, "_loadoutButton"));
+            var heroFi = _heroSelectBtnFieldCache.GetOrAdd(
+                mainMenuView.GetType(),
+                static t => AccessTools.Field(t, "_heroSelectButton"));
+
+            Component loadoutComp = loadoutFi?.GetValue(mainMenuView) as Component;
+            Component heroComp = heroFi?.GetValue(mainMenuView) as Component;
+            Component anchorComp = loadoutComp != null ? loadoutComp : heroComp;
+            if (anchorComp == null || anchorComp.transform == null || anchorComp.transform.parent == null) return;
+            if (loadoutComp != null) _loadoutButtonTemplateGo = loadoutComp.gameObject;
+
+            Transform parent = anchorComp.transform.parent;
+            Transform existing = parent.Find(MainMenuHistoryBtnName);
+            if (existing != null)
+            {
+                _mainMenuHistoryBtnGo = existing.gameObject;
+                _mainMenuHistoryBtnLabel = FindBestButtonLabel(existing.gameObject);
+                existing.gameObject.SetActive(true);
+                RefreshHistoryEntryBadges(Historical.HistoricalCompendiumModule.Instance?.EnabledCount ?? 0);
+                return;
+            }
+
+            GameObject cloned = CloneVanillaBazaarButton(
+                anchorComp.gameObject,
+                parent,
+                MainMenuHistoryBtnName,
+                "历史图鉴",
+                () => Historical.HistoricalCompendiumModule.Instance?.OpenFromMainMenu(),
+                out TMP_Text labelTmp);
+            if (cloned == null) return;
+
+            // 若父节点无 LayoutGroup，则按 _heroSelectButton -> _loadoutButton 的真实垂直步距自然延续排布，并钳在父安全区内防遮挡
+            if (parent.GetComponent<LayoutGroup>() == null
+                && cloned.transform is RectTransform clonedRt
+                && anchorComp.transform is RectTransform anchorRt)
+            {
+                clonedRt.anchorMin = anchorRt.anchorMin;
+                clonedRt.anchorMax = anchorRt.anchorMax;
+                clonedRt.pivot = anchorRt.pivot;
+                clonedRt.sizeDelta = anchorRt.sizeDelta;
+                clonedRt.localScale = anchorRt.localScale;
+                clonedRt.localRotation = anchorRt.localRotation;
+
+                float btnH = Mathf.Max(anchorRt.rect.height, Mathf.Abs(anchorRt.sizeDelta.y), 56f);
+                // 稳稳排在 _loadoutButton（「装备收藏品」）正下方一个标准步距，绝不向上翻转压盖 _heroSelectButton（「更换英雄」）
+                float stepDown = btnH + 14f;
+                if (loadoutComp != null && heroComp != null
+                    && loadoutComp.transform.parent == heroComp.transform.parent
+                    && heroComp.transform is RectTransform heroRt
+                    && loadoutComp.transform is RectTransform lRt)
+                {
+                    float deltaAbs = Mathf.Abs(lRt.anchoredPosition.y - heroRt.anchoredPosition.y);
+                    if (deltaAbs >= btnH * 0.7f && deltaAbs <= btnH * 2.6f)
+                    {
+                        stepDown = deltaAbs;
+                    }
+                }
+
+                clonedRt.anchoredPosition = anchorRt.anchoredPosition + new Vector2(0f, -stepDown);
+            }
+            else
+            {
+                int anchorIdx = anchorComp.transform.GetSiblingIndex();
+                cloned.transform.SetSiblingIndex(Mathf.Clamp(anchorIdx + 1, 0, parent.childCount - 1));
+                if (parent is RectTransform prt) LayoutRebuilder.ForceRebuildLayoutImmediate(prt);
+            }
+
+            cloned.SetActive(true);
+            _mainMenuHistoryBtnGo = cloned;
+            _mainMenuHistoryBtnLabel = labelTmp;
+            TrackClonedButton(cloned);
+            RefreshHistoryEntryBadges(Historical.HistoricalCompendiumModule.Instance?.EnabledCount ?? 0);
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[NativeMenuEmbed] 主大厅「历史图鉴」原生按钮注入异常: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 在选英雄弹窗（兼容 HeroSelectPopupController 与 MainMenuController.GetPopup(HeroSelect).PopupObject）
+    /// 顶部居中空白区 1:1 克隆主大厅鎏金原版按钮放置「查看本英雄历史卡」，避开双排英雄卡、右上关闭键与底部就绪栏。
+    /// </summary>
+    private void MountHeroSelectHistoryButton(Component heroSelectPopup)
+    {
+        if (heroSelectPopup == null || !heroSelectPopup.gameObject.activeInHierarchy) return;
+        try
+        {
+            Transform targetParent = heroSelectPopup.transform;
+            Transform existing = targetParent.Find(HeroSelectHistoryBtnName);
+            if (existing != null)
+            {
+                _heroSelectHistoryBtnGo = existing.gameObject;
+                existing.gameObject.SetActive(true);
+                return;
+            }
+
+            // 优先克隆主大厅原版鎏金 _loadoutButton 模板，确保 100% 鎏金本体质感；兜底取弹窗内 _exitButton
+            GameObject templateGo = _loadoutButtonTemplateGo;
+            if (templateGo == null && _mainMenuHistoryBtnGo != null) templateGo = _mainMenuHistoryBtnGo;
+            if (templateGo == null)
+            {
+                Component exitComp = _heroSelectExitBtnField?.GetValue(heroSelectPopup) as Component;
+                if (exitComp != null) templateGo = exitComp.gameObject;
+            }
+            if (templateGo == null) return;
+
+            GameObject cloned = CloneVanillaBazaarButton(
+                templateGo,
+                targetParent,
+                HeroSelectHistoryBtnName,
+                "本英雄历史卡",
+                () => Historical.HistoricalCompendiumModule.Instance?.OpenForCurrentSelectedHero(),
+                out TMP_Text labelTmp);
+            if (cloned == null) return;
+
+            if (cloned.transform is RectTransform clonedRt)
+            {
+                // 直接继承 _loadoutButton 在高分 Canvas 下的真实原生尺寸与缩放，稳居中于第一排 5 英雄卡正上方宽裕空白区
+                float srcW = 300f;
+                float srcH = 90f;
+                Vector3 srcScale = Vector3.one;
+                if (templateGo.transform is RectTransform srcRt)
+                {
+                    srcW = Mathf.Max(srcRt.rect.width, Mathf.Abs(srcRt.sizeDelta.x), 300f);
+                    srcH = Mathf.Max(srcRt.rect.height, Mathf.Abs(srcRt.sizeDelta.y), 90f);
+                    srcScale = srcRt.localScale;
+                }
+                clonedRt.anchorMin = new Vector2(0.5f, 1f);
+                clonedRt.anchorMax = new Vector2(0.5f, 1f);
+                clonedRt.pivot = new Vector2(0.5f, 1f);
+                clonedRt.localRotation = Quaternion.identity;
+                clonedRt.localScale = srcScale;
+                clonedRt.sizeDelta = new Vector2(srcW * 1.38f, srcH);
+                clonedRt.anchoredPosition = new Vector2(0f, -srcH * 0.45f);
+            }
+            if (labelTmp != null)
+            {
+                // 完整保留原版金字字号/居中对齐/材质，仅禁折行防 6 字标题被裁剪
+                labelTmp.textWrappingMode = TextWrappingModes.NoWrap;
+                labelTmp.overflowMode = TextOverflowModes.Overflow;
+            }
+
+            cloned.SetActive(true);
+            _heroSelectHistoryBtnGo = cloned;
+            TrackClonedButton(cloned);
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogWarning("[NativeMenuEmbed] 选英雄页「查看本英雄历史卡」原生按钮注入异常: " + ex.Message);
+        }
+    }
+
+    internal static GameObject CloneVanillaBazaarButton(
+        GameObject templateGo,
+        Transform targetParent,
+        string newName,
+        string labelText,
+        Action onClick,
+        out TMP_Text primaryLabel)
+    {
+        primaryLabel = null;
+        if (templateGo == null || targetParent == null) return null;
+
+        var stage = new GameObject("__BazaarNativeCloneStage", typeof(RectTransform));
+        stage.SetActive(false);
+        stage.transform.SetParent(targetParent, worldPositionStays: false);
+
+        GameObject cloned = null;
+        try
+        {
+            cloned = UnityEngine.Object.Instantiate(templateGo, stage.transform, worldPositionStays: false);
+            cloned.name = newName;
+            cloned.layer = targetParent.gameObject.layer;
+
+            // 在非激活暂存容器内剥离多语言覆写与旧业务钩子，100% 保留 BazaarButtonController / BazaarSelectableGraphics / SoundUIEmitter
+            var mbs = cloned.GetComponentsInChildren<MonoBehaviour>(includeInactive: true);
+            for (int i = 0; i < mbs.Length; i++)
+            {
+                var mb = mbs[i];
+                if (mb == null) continue;
+                string fn = mb.GetType().FullName ?? mb.GetType().Name;
+                if (fn.IndexOf("Localiz", StringComparison.OrdinalIgnoreCase) >= 0
+                    || fn.IndexOf("UICueActivator", StringComparison.OrdinalIgnoreCase) >= 0
+                    || fn.IndexOf("ButtonCustom", StringComparison.OrdinalIgnoreCase) >= 0
+                    || fn.IndexOf("RedDot", StringComparison.OrdinalIgnoreCase) >= 0
+                    || fn.IndexOf("Badge", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    try { mb.enabled = false; UnityEngine.Object.DestroyImmediate(mb); }
+                    catch { try { UnityEngine.Object.Destroy(mb); } catch { } }
+                }
+            }
+
+            TMP_FontAsset cjkFont = CustomGameplayUI.Instance?.GetActiveUiFont() ?? TMP_Settings.defaultFontAsset;
+            primaryLabel = FindBestButtonLabel(cloned);
+
+            // 若是 BazaarButtonController，隐藏原图标（防止显示"装扮/返回"原图标）并同步设置 ButtonText
+            var bbcType = GameInspector.FindTypeSafe("BazaarButtonController");
+            Component bbc = bbcType != null ? cloned.GetComponent(bbcType) : null;
+            if (bbc != null && bbcType != null)
+            {
+                var iconF = AccessTools.Field(bbcType, "ButtonIcon");
+                if (iconF?.GetValue(bbc) is Image iconImg && iconImg != null)
+                {
+                    iconImg.enabled = false;
+                }
+                var textF = AccessTools.Field(bbcType, "ButtonText");
+                if (textF?.GetValue(bbc) is TMP_Text bbcTmp && bbcTmp != null)
+                {
+                    primaryLabel = bbcTmp;
+                }
+                var holdF = AccessTools.Field(bbcType, "HoldToClick");
+                if (holdF?.GetValue(bbc) is GameObject holdGo && holdGo != null)
+                {
+                    holdGo.SetActive(false);
+                }
+            }
+
+            if (primaryLabel != null)
+            {
+                EnsureTextSupportsChinese(primaryLabel, cjkFont, labelText);
+                primaryLabel.text = labelText;
+                primaryLabel.textWrappingMode = TextWrappingModes.NoWrap;
+                primaryLabel.overflowMode = TextOverflowModes.Ellipsis;
+                primaryLabel.alignment = TextAlignmentOptions.Center;
+            }
+
+            // 清除克隆自原版的所有持久化/运行时监听，仅绑定新点击回调
+            var btn = cloned.GetComponent<Button>() ?? cloned.GetComponentInChildren<Button>(includeInactive: true);
+            if (btn != null)
+            {
+                btn.onClick = new Button.ButtonClickedEvent();
+                btn.interactable = true;
+                btn.onClick.AddListener(() => onClick?.Invoke());
+            }
+
+            cloned.transform.SetParent(targetParent, worldPositionStays: false);
+            return cloned;
+        }
+        finally
+        {
+            try { UnityEngine.Object.DestroyImmediate(stage); }
+            catch { try { UnityEngine.Object.Destroy(stage); } catch { } }
+        }
+    }
+
+    private static TMP_Text FindBestButtonLabel(GameObject go)
+    {
+        if (go == null) return null;
+        var texts = go.GetComponentsInChildren<TMP_Text>(includeInactive: true);
+        TMP_Text best = null;
+        for (int i = 0; i < texts.Length; i++)
+        {
+            var t = texts[i];
+            if (t == null) continue;
+            if (t.name.IndexOf("Hold", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+            if (best == null || (t.gameObject.activeSelf && !best.gameObject.activeSelf) || t.fontSize > best.fontSize)
+            {
+                best = t;
+            }
+        }
+        return best;
+    }
+
+    private static void EnsureTextSupportsChinese(TMP_Text tmp, TMP_FontAsset fallbackCjk, string sample)
+    {
+        if (tmp == null || fallbackCjk == null) return;
+        try
+        {
+            if (tmp.font != null && tmp.font.HasCharacter('历', searchFallbacks: true, tryAddCharacter: true)
+                && tmp.font.HasCharacter('图', searchFallbacks: true, tryAddCharacter: true))
+            {
+                return;
+            }
+        }
+        catch { }
+        tmp.font = fallbackCjk;
     }
 
     private sealed class HeaderRowSyncBehavior : MonoBehaviour
@@ -776,9 +1207,10 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
             _lobbyModeHintText.alignment = TextAlignmentOptions.MidlineLeft;
             _lobbyModeHintText.raycastTarget = false;
 
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "更多模式 (F8)", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Normal), 118f);
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "Mod", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop), 74f);
-            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "社交", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social), 74f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "历史图鉴", () => Historical.HistoricalCompendiumModule.Instance?.OpenFromMainMenu(), 90f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "全部玩法 (F8)", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Normal), 118f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "Mod", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Workshop), 68f);
+            CreateCompactNativeActionBtn(topRow.transform, nativeFont, "社交", () => OpenWorkspacePanelTab(CustomGameplayUI.UiTab.Social), 68f);
 
             // 5 核心主模式单行舒展排布（第三方 Mod 若额外注册 >6 个则自动回退双行，告别 13 枚按钮轰炸）
             _lobbyModeChips.Clear();
@@ -955,7 +1387,12 @@ internal sealed class NativeMenuEmbedModule : IBuiltInPatchModule, INativeUiHost
 
         if (_lobbyModeHintText != null)
         {
-            if (isCustomPreset)
+            string liveCombined = CustomGameplayUI.Instance?.GetCurrentNormalCombinedModeSummaryZh();
+            if (!string.IsNullOrWhiteSpace(liveCombined))
+            {
+                _lobbyModeHintText.text = $"<color=#F4D37A>下局玩法：</color><color=#FFFFFF>{liveCombined}</color>";
+            }
+            else if (isCustomPreset)
             {
                 _lobbyModeHintText.text = "<color=#F4D37A>下局玩法：</color><color=#6EE7B7>自定义规则</color>  <color=#C8C2B4>· 按 F8 查看明细</color>";
             }

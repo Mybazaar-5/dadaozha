@@ -361,6 +361,10 @@ public sealed class CardInstance
     public Dictionary<string, double> AuraAdd { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, double> AuraMult { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, double> AuraAdditiveMult { get; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>局外海克斯全局冷却缩减乘数（由 AuraEngine OutOfCombat 投影，严禁落盘/带入战内，避免与 CombatModifiers 双算）。</summary>
+    internal double AuraPostScaleCooldownMultiplier { get; set; } = 1.0;
+    /// <summary>局外海克斯最低冷却下限覆盖毫秒（由 AuraEngine OutOfCombat 投影，如 850/650/550ms，清光环与开战时归 null）。</summary>
+    internal int? AuraMinCooldownFloorMs { get; set; }
 
     /// <summary>D1-P1-02：五层对称正/负标签集（按 Base -> Permanent -> Day -> Hour -> Combat -> Aura 逐层叠算）。</summary>
     public HashSet<string> ExtraTags { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -2241,10 +2245,21 @@ public sealed class CardInstance
         return SafeMath.CardAttributeCapDouble;
     }
 
-    public double GetAttribute(string attr) => GetAttributeWithCooldownFloor(attr, GameDefaults.OfficialMinCooldownFloorMs, AttachedStandardPrices);
+    private double ResolveDefaultCooldownFloorMs(string attr)
+    {
+        if (AuraMinCooldownFloorMs.HasValue
+            && (attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)))
+        {
+            return Math.Clamp(AuraMinCooldownFloorMs.Value, GameDefaults.AbsoluteMinCooldownFloorMs, GameDefaults.OfficialMinCooldownFloorMs);
+        }
+        return GameDefaults.OfficialMinCooldownFloorMs;
+    }
+
+    public double GetAttribute(string attr) => GetAttributeWithCooldownFloor(attr, ResolveDefaultCooldownFloorMs(attr), AttachedStandardPrices);
 
     public double GetAttribute(string attr, StandardPricesSettings? prices)
-        => GetAttributeWithCooldownFloor(attr, GameDefaults.OfficialMinCooldownFloorMs, prices);
+        => GetAttributeWithCooldownFloor(attr, ResolveDefaultCooldownFloorMs(attr), prices);
 
     /// <summary>
     /// D1-P1-16：允许调用方传入自定义冷却下限（默认 1000ms，战斗模拟支持 200..1000ms 词条动态下限而不被提前硬钳）。
@@ -2380,6 +2395,8 @@ public sealed class CardInstance
                 double afterFlat = Math.Max(0.0, value - flatRed);
                 // P1-04：使用整数百分比缩放并 Math.Round 舍入至整数毫秒，根除 5001ms / 4001ms 1ms 浮点精度毛刺
                 double scaledCooldownMs = Math.Round(afterFlat * (100.0 - pctRed) / 100.0, MidpointRounding.AwayFromZero);
+                if (AuraPostScaleCooldownMultiplier > 0.0 && AuraPostScaleCooldownMultiplier < 1.0 - 1e-9)
+                    scaledCooldownMs = Math.Round(scaledCooldownMs * AuraPostScaleCooldownMultiplier, MidpointRounding.AwayFromZero);
                 value = SafeMath.ClampFinite(scaledCooldownMs, floorMs, SafeMath.DefaultCombatMax, floorMs);
             }
         }
@@ -3439,7 +3456,9 @@ public sealed class CardInstance
         if (AuraAdd.Count > 0 || AuraMult.Count > 0 || AuraAdditiveMult.Count > 0
             || AuraTags.Count > 0 || AuraRemovedTags.Count > 0
             || EnchantmentAuraAdd.Count > 0 || EnchantmentAuraMult.Count > 0 || EnchantmentAuraAdditiveMult.Count > 0
-            || _perEnchantmentAuraAdd.Count > 0 || _perEnchantmentAuraMult.Count > 0 || _perEnchantmentAuraAdditiveMult.Count > 0)
+            || _perEnchantmentAuraAdd.Count > 0 || _perEnchantmentAuraMult.Count > 0 || _perEnchantmentAuraAdditiveMult.Count > 0
+            || AuraMinCooldownFloorMs.HasValue
+            || Math.Abs(AuraPostScaleCooldownMultiplier - 1.0) > 1e-9)
             AttributeVersion++;
         AuraAdd.Clear();
         AuraMult.Clear();
@@ -3452,6 +3471,8 @@ public sealed class CardInstance
         _perEnchantmentAuraAdd.Clear();
         _perEnchantmentAuraMult.Clear();
         _perEnchantmentAuraAdditiveMult.Clear();
+        AuraPostScaleCooldownMultiplier = 1.0;
+        AuraMinCooldownFloorMs = null;
     }
 
     public void ClearEndOfHourModifiers()
@@ -3615,6 +3636,8 @@ public sealed class CardInstance
         CombatTags.Clear();
         CombatRemovedTags.Clear();
         EffectiveCombatWidthCap = null;
+        AuraPostScaleCooldownMultiplier = 1.0;
+        AuraMinCooldownFloorMs = null;
         CooldownProgressMs = 0;
         HasteMs = 0;
         SlowMs = 0;
@@ -4217,6 +4240,7 @@ public sealed class CardInstance
             TransformedFromInstanceId = null,
             WasTransformed = WasTransformed,
             IsDirectionReversed = IsDirectionReversed,
+            IsCombatTemporary = IsCombatTemporary,
             CombatSourceCard = this,
             AttachedStandardPrices = AttachedStandardPrices,
             SizeOverride = SizeOverride,

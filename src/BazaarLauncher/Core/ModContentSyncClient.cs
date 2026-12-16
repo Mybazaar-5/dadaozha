@@ -105,32 +105,40 @@ internal sealed partial class ModContentSyncClient
     private static string UpdateMultiEnchantmentSideband(JObject root)
     {
         if (root == null) return BuildMultiEnchantmentSignature(CurrentMaxEnchantmentSlots, _multiEnchantments);
-        int maxSlots = root["maxEnchantmentSlots"]?.Value<int>() ?? 1;
-        CurrentMaxEnchantmentSlots = Math.Max(1, Math.Min(64, maxSlots));
-        var next = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
-        if (root["extraEnchantments"] is JObject eeObj)
+        if (root["maxEnchantmentSlots"] is JValue maxSlotsVal && maxSlotsVal.Type == JTokenType.Integer)
         {
-            foreach (var prop in eeObj.Properties())
+            int maxSlots = maxSlotsVal.Value<int>();
+            CurrentMaxEnchantmentSlots = Math.Max(1, Math.Min(64, maxSlots));
+        }
+
+        // Bug-08 侧信道加固：仅当响应显式包含 extraEnchantments 对象时才更新缓存；
+        // 若命中降级/旧端点回退响应缺少该字段，完整保留已有副附魔缓存，杜绝副附魔突然隐身。
+        if (root["extraEnchantments"] is not JObject eeObj)
+        {
+            return BuildMultiEnchantmentSignature(CurrentMaxEnchantmentSlots, _multiEnchantments);
+        }
+
+        var next = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
+        foreach (var prop in eeObj.Properties())
+        {
+            if (prop.Value is not JObject itemObj) continue;
+            var all = ReadNonEmptyStrings(itemObj["all"] as JArray);
+            var allZh = ReadNonEmptyStrings(itemObj["allZh"] as JArray);
+            string prefix = itemObj["titlePrefixRich"]?.ToString() ?? string.Empty;
+            var lines = ReadNonEmptyStrings(itemObj["extraLinesZh"] as JArray);
+            string compactBadge = itemObj["compactBadgeText"]?.ToString() ?? string.Empty;
+            bool isCompact = itemObj["isCompactLayout"]?.Value<bool>() ?? (all.Length >= 5);
+            if (!string.IsNullOrEmpty(prefix) || lines.Length > 0)
             {
-                if (prop.Value is not JObject itemObj) continue;
-                var all = ReadNonEmptyStrings(itemObj["all"] as JArray);
-                var allZh = ReadNonEmptyStrings(itemObj["allZh"] as JArray);
-                string prefix = itemObj["titlePrefixRich"]?.ToString() ?? string.Empty;
-                var lines = ReadNonEmptyStrings(itemObj["extraLinesZh"] as JArray);
-                string compactBadge = itemObj["compactBadgeText"]?.ToString() ?? string.Empty;
-                bool isCompact = itemObj["isCompactLayout"]?.Value<bool>() ?? (all.Length >= 5);
-                if (!string.IsNullOrEmpty(prefix) || lines.Length > 0)
+                next[prop.Name] = new MultiEnchantmentEntry
                 {
-                    next[prop.Name] = new MultiEnchantmentEntry
-                    {
-                        All = all,
-                        AllZh = allZh,
-                        TitlePrefixRich = prefix,
-                        ExtraLinesZh = lines,
-                        CompactBadgeText = compactBadge,
-                        IsCompactLayout = isCompact,
-                    };
-                }
+                    All = all,
+                    AllZh = allZh,
+                    TitlePrefixRich = prefix,
+                    ExtraLinesZh = lines,
+                    CompactBadgeText = compactBadge,
+                    IsCompactLayout = isCompact,
+                };
             }
         }
         _multiEnchantments = next;
@@ -209,11 +217,40 @@ internal sealed partial class ModContentSyncClient
     private string _pendingObservedRev = string.Empty;
     private int _revResyncScheduled;
     private int _enchantResyncScheduled;
+    private int _activeBindingsConsecutiveFailures;
+    private int _activeBindingsRetryScheduled;
     private volatile bool _hasAnyTrackedTemplates;
     private string _lastObservedGameDataEtag = string.Empty;
+    internal const int MaxActiveBindingsRetryAttempts = 5;
     internal int RevSyncThrottleWindowMs { get; set; } = 1500;
     internal int MultiEnchantRevThrottleWindowMs { get; set; } = 120;
+    internal int ActiveBindingsRetryBaseDelayMs { get; set; } = 500;
+    internal int ActiveBindingsRetryMaxDelayMs { get; set; } = 8000;
+    internal int ActiveBindingsConsecutiveFailures => Volatile.Read(ref _activeBindingsConsecutiveFailures);
     internal bool HasAnyTrackedTemplates => _hasAnyTrackedTemplates;
+
+    /// <summary>
+    /// 计算 /api/mods/active-bindings 瞬时失败后的指数退避等待毫秒数（默认 500 → 1000 → 2000 → 4000 → 8000ms）。
+    /// </summary>
+    internal static int ComputeActiveBindingsRetryDelayMs(
+        int consecutiveFailures,
+        int baseDelayMs = 500,
+        int maxDelayMs = 8000)
+    {
+        if (consecutiveFailures <= 0) return 0;
+        int safeBase = Math.Max(10, baseDelayMs);
+        int safeMax = Math.Max(safeBase, maxDelayMs);
+        int shift = Math.Min(consecutiveFailures - 1, 12);
+        long delay = (long)safeBase << shift;
+        return (int)Math.Min(safeMax, delay);
+    }
+
+    /// <summary>仅对瞬时网络抖动、超时、限流与 5xx 服务端异常自动重试；取消或 4xx 业务错误不盲目刷服。</summary>
+    internal static bool ShouldRetryActiveBindingsFailure(int statusCode, bool isCancelled)
+    {
+        if (isCancelled) return false;
+        return statusCode == 0 || statusCode == 408 || statusCode == 429 || statusCode >= 500;
+    }
     // 兼容历史测试反射入口名；语义已完全收敛为独立模板集合
     internal bool HasAnyDonorTemplates => _hasAnyTrackedTemplates;
     internal string LastObservedGameDataEtag => _lastObservedGameDataEtag;
@@ -263,33 +300,57 @@ internal sealed partial class ModContentSyncClient
         return string.Equals(modId.Trim(), "sys_hextech", StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>判断是否为官方内置历史版本覆盖层（与海克斯严格隔离，不混入 IsSystemHextechBinding）。</summary>
+    internal static bool IsSystemHistoricalModId(string modId)
+    {
+        if (string.IsNullOrWhiteSpace(modId)) return false;
+        return string.Equals(modId.Trim(), "sys_historical_overlay", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static bool IsSystemBuiltinBindingKey(string key)
     {
         if (string.IsNullOrWhiteSpace(key)) return false;
         return key.Trim().StartsWith("sys_hextech:", StringComparison.OrdinalIgnoreCase);
     }
 
+    internal static bool IsSystemHistoricalBindingKey(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return false;
+        return key.Trim().StartsWith("sys_historical_overlay:", StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static bool IsSystemBuiltinBindingObject(JObject bo, string keyHint)
     {
         if (bo == null) return false;
-        if (IsSystemBuiltinModId((string)(bo["modId"] ?? bo["ModId"]))) return true;
-        if (IsSystemBuiltinBindingKey((string)(bo["customId"] ?? bo["customCardId"] ?? bo["id"] ?? bo["visualBindingId"]))) return true;
-        if (IsSystemBuiltinBindingKey((string)(bo["instanceId"] ?? bo["InstanceId"]))) return true;
-        if (IsSystemBuiltinBindingKey(keyHint)) return true;
+        string modId = (string)(bo["modId"] ?? bo["ModId"]);
+        if (IsSystemBuiltinModId(modId) || IsSystemHistoricalModId(modId)) return true;
+        string cid = (string)(bo["customId"] ?? bo["customCardId"] ?? bo["id"] ?? bo["visualBindingId"]);
+        if (IsSystemBuiltinBindingKey(cid) || IsSystemHistoricalBindingKey(cid)) return true;
+        string iid = (string)(bo["instanceId"] ?? bo["InstanceId"]);
+        if (IsSystemBuiltinBindingKey(iid) || IsSystemHistoricalBindingKey(iid)) return true;
+        if (IsSystemBuiltinBindingKey(keyHint) || IsSystemHistoricalBindingKey(keyHint)) return true;
         return false;
     }
 
     private static bool IsSystemBuiltinVisual(CardVisualBinding v)
         => v != null && (IsSystemBuiltinModId(v.ModId)
+            || IsSystemHistoricalModId(v.ModId)
             || IsSystemBuiltinBindingKey(v.CustomCardId)
+            || IsSystemHistoricalBindingKey(v.CustomCardId)
             || IsSystemBuiltinBindingKey(v.InstanceId)
-            || IsSystemBuiltinBindingKey(v.TemplateId));
+            || IsSystemHistoricalBindingKey(v.InstanceId)
+            || IsSystemBuiltinBindingKey(v.TemplateId)
+            || IsSystemHistoricalBindingKey(v.TemplateId));
 
     private static bool IsSystemBuiltinText(CardTextOverride t)
         => t != null && (IsSystemBuiltinModId(t.ModId)
+            || IsSystemHistoricalModId(t.ModId)
             || IsSystemBuiltinBindingKey(t.CustomCardId)
+            || IsSystemHistoricalBindingKey(t.CustomCardId)
             || IsSystemBuiltinBindingKey(t.InstanceId)
-            || IsSystemBuiltinBindingKey(t.TemplateId));
+            || IsSystemHistoricalBindingKey(t.InstanceId)
+            || IsSystemBuiltinBindingKey(t.TemplateId)
+            || IsSystemHistoricalBindingKey(t.TemplateId));
 
     /// <summary>
     /// 关闭 AcceptServerMods 时同步卸载全部第三方服务器/房间/活跃/回放绑定，同时零闪断保留系统内置 sys_hextech:* 句柄，
@@ -601,6 +662,42 @@ internal sealed partial class ModContentSyncClient
         }
     }
 
+    /// <summary>
+    /// 供 HistoricalCardIndexStore 统一复用的历史卡选配接口（GET / PUT /api/mods/history/selection），
+    /// 自动复用 NameAuth 鉴权头、HttpClientHub 与 X-GameData-ETag 观测；离线/异常时静默返回 null。
+    /// </summary>
+    internal async Task<JObject> SendHistorySelectionRequestAsync(
+        HttpMethod method,
+        object payload = null,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var resp = await SendJsonObserveGameDataEtagAsync(method, "/api/mods/history/selection", payload, ct).ConfigureAwait(false);
+            if (!resp.Ok || string.IsNullOrWhiteSpace(resp.Body)) return null;
+            return JObject.Parse(resp.Body);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>沙盒局热切历史版本后立即清 ETag 并强拉一轮 /api/mods/active-bindings，刷新局内文本、角标、任务与尺寸。</summary>
+    internal async Task ForceResyncActiveBindingsAfterMutationAsync(CancellationToken ct = default)
+    {
+        lock (_sync)
+        {
+            ClearActiveBindingsEtagsLocked();
+            _lastAppliedActiveSignature = string.Empty;
+        }
+        try
+        {
+            await SyncActiveBindingsAsync(runId: null, ct: ct).ConfigureAwait(false);
+        }
+        catch { }
+    }
+
     /// <summary>轻量探测 /healthz 响应头 X-GameData-ETag 与 JSON gameDataEtag，提前在主菜单完成动态 GameData.db 热刷。</summary>
     internal async Task ProbeHealthzGameDataEtagAsync(CancellationToken ct = default)
     {
@@ -713,6 +810,8 @@ internal sealed partial class ModContentSyncClient
             _multiEnchantments = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
             CurrentMaxEnchantmentSlots = 1;
             _lastMultiEnchantSignature = string.Empty;
+            Interlocked.Exchange(ref _activeBindingsConsecutiveFailures, 0);
+            Interlocked.Exchange(ref _activeBindingsRetryScheduled, 0);
         }
     }
 
@@ -988,6 +1087,8 @@ internal sealed partial class ModContentSyncClient
             _lastMultiEnchantSignature = string.Empty;
             _lastEnchantSyncTickMs = 0;
             Interlocked.Exchange(ref _enchantResyncScheduled, 0);
+            Interlocked.Exchange(ref _activeBindingsConsecutiveFailures, 0);
+            Interlocked.Exchange(ref _activeBindingsRetryScheduled, 0);
             _lastVisualBindingsRev = string.Empty;
             _lastRequestedRev = string.Empty;
             _pendingObservedRev = string.Empty;
@@ -1344,6 +1445,73 @@ internal sealed partial class ModContentSyncClient
         return SyncActiveBindingsInternalAsync(runId, accountId, watchCode, gen, ct);
     }
 
+    private void ResetActiveBindingsRetryState()
+    {
+        Interlocked.Exchange(ref _activeBindingsConsecutiveFailures, 0);
+        Interlocked.Exchange(ref _activeBindingsRetryScheduled, 0);
+    }
+
+    /// <summary>
+    /// Bug-08 侧信道加固：/api/mods/active-bindings 瞬时失败时保留已有副附魔/视觉缓存不清空，
+    /// 复原去重 rev 并以指数退避（500→1000→2000→4000→8000ms，上限 5 次）自动后台补拉，彻底避免副附魔突然隐身。
+    /// </summary>
+    private void HandleActiveBindingsTransientFailure(
+        string runId,
+        string accountId,
+        string watchCode,
+        long capturedGen,
+        int statusCode,
+        string reason,
+        CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return;
+
+        lock (_sync)
+        {
+            if (!IsSyncGenerationCurrent(capturedGen)) return;
+            // 复原 _lastRequestedRev 为最后一次真正落地的权威 rev，避免同 rev 下一次观测被误去重跳过
+            _lastRequestedRev = _lastVisualBindingsRev;
+            ClearActiveBindingsEtagsLocked();
+        }
+
+        if (!ShouldRetryActiveBindingsFailure(statusCode, ct.IsCancellationRequested))
+        {
+            return;
+        }
+
+        int attempt = Interlocked.Increment(ref _activeBindingsConsecutiveFailures);
+        if (attempt > MaxActiveBindingsRetryAttempts)
+        {
+            return;
+        }
+
+        int delayMs = ComputeActiveBindingsRetryDelayMs(attempt, ActiveBindingsRetryBaseDelayMs, ActiveBindingsRetryMaxDelayMs);
+        if (Interlocked.CompareExchange(ref _activeBindingsRetryScheduled, 1, 0) != 0)
+        {
+            return;
+        }
+
+        BazaarLauncherPlugin.Log?.LogWarning(
+            $"[ModSync] 活跃绑定/多附魔侧信道同步失败（{reason}），保留已有缓存并于 {delayMs}ms 后自动重试（第 {attempt}/{MaxActiveBindingsRetryAttempts} 次）");
+
+        CancellationToken syncCt = GetCurrentServerSyncToken();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs, syncCt).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Exchange(ref _activeBindingsRetryScheduled, 0);
+                return;
+            }
+            Interlocked.Exchange(ref _activeBindingsRetryScheduled, 0);
+            if (!IsSyncGenerationCurrent(capturedGen)) return;
+            TriggerActiveBindingsSyncInBackground(runId, accountId, watchCode);
+        });
+    }
+
     private async Task SyncActiveBindingsInternalAsync(
         string runId,
         string accountId,
@@ -1406,6 +1574,7 @@ internal sealed partial class ModContentSyncClient
 
             if (resp.NotModified)
             {
+                ResetActiveBindingsRetryState();
                 if (!string.IsNullOrWhiteSpace(resp.ETag))
                 {
                     StoreCachedEtag(usedPath, resp.ETag);
@@ -1426,6 +1595,7 @@ internal sealed partial class ModContentSyncClient
                 usedPath = fallbackPath;
                 if (resp.NotModified)
                 {
+                    ResetActiveBindingsRetryState();
                     if (!string.IsNullOrWhiteSpace(resp.ETag))
                     {
                         StoreCachedEtag(usedPath, resp.ETag);
@@ -1434,10 +1604,27 @@ internal sealed partial class ModContentSyncClient
                 }
             }
 
-            if (!resp.Ok || string.IsNullOrWhiteSpace(resp.Body)) return;
+            if (!resp.Ok || string.IsNullOrWhiteSpace(resp.Body))
+            {
+                string failReason = !string.IsNullOrWhiteSpace(resp.Error)
+                    ? resp.Error
+                    : (resp.Ok ? "空响应体" : $"HTTP {resp.StatusCode}");
+                HandleActiveBindingsTransientFailure(runId, accountId, watchCode, capturedGen, resp.StatusCode, failReason, ct);
+                return;
+            }
             if (ct.IsCancellationRequested || !IsSyncGenerationCurrent(capturedGen)) return;
 
-            var root = JObject.Parse(resp.Body);
+            JObject root;
+            try
+            {
+                root = JObject.Parse(resp.Body);
+            }
+            catch (Exception parseEx)
+            {
+                HandleActiveBindingsTransientFailure(runId, accountId, watchCode, capturedGen, 0, "JSON解析失败: " + parseEx.Message, ct);
+                return;
+            }
+            ResetActiveBindingsRetryState();
             ObserveGameDataEtagFromJson(root, usedPath);
             string rev = ((string)(root["revision"] ?? root["visualBindingsRev"]))?.Trim();
             if (!string.IsNullOrWhiteSpace(rev))
@@ -1465,13 +1652,15 @@ internal sealed partial class ModContentSyncClient
             // 多附魔侧信道同步（纯原版 0 Mod 局亦同样生效）
             string currentMultiEnchantSig = UpdateMultiEnchantmentSideband(root);
 
-            // 同步解析 templateCatalog 更新 _activeTrackedTemplateIds 并补充模板级绑定
+            // 同步解析 templateCatalog：建立两级查找字典并补充模板级绑定
+            var templateCatalogByKey = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
             JToken catalogToken = root["templateCatalog"] ?? root["templates"];
             if (catalogToken is JObject catObj)
             {
                 foreach (var prop in catObj.Properties())
                 {
                     if (prop.Value is not JObject bo) continue;
+                    IndexCatalogBinding(templateCatalogByKey, bo, prop.Name);
                     if (systemOnly && !IsSystemBuiltinBindingObject(bo, prop.Name)) continue;
                     await ExtractBindingObjectAsync(bo, prop.Name, isActiveBinding: false, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
                 }
@@ -1481,6 +1670,7 @@ internal sealed partial class ModContentSyncClient
                 foreach (var token in catArr)
                 {
                     if (token is not JObject bo) continue;
+                    IndexCatalogBinding(templateCatalogByKey, bo, null);
                     if (systemOnly && !IsSystemBuiltinBindingObject(bo, null)) continue;
                     await ExtractBindingObjectAsync(bo, null, isActiveBinding: false, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
                 }
@@ -1492,8 +1682,9 @@ internal sealed partial class ModContentSyncClient
                 foreach (var prop in mapObj.Properties())
                 {
                     if (prop.Value is not JObject bo) continue;
-                    if (systemOnly && !IsSystemBuiltinBindingObject(bo, prop.Name)) continue;
-                    await ExtractBindingObjectAsync(bo, prop.Name, isActiveBinding: true, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
+                    JObject resolvedBo = ResolveBindingWithCatalog(bo, templateCatalogByKey);
+                    if (systemOnly && !IsSystemBuiltinBindingObject(resolvedBo, prop.Name)) continue;
+                    await ExtractBindingObjectAsync(resolvedBo, prop.Name, isActiveBinding: true, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
                 }
             }
             else if (mapToken is JArray arr)
@@ -1501,8 +1692,9 @@ internal sealed partial class ModContentSyncClient
                 foreach (var token in arr)
                 {
                     if (token is not JObject bo) continue;
-                    if (systemOnly && !IsSystemBuiltinBindingObject(bo, null)) continue;
-                    await ExtractBindingObjectAsync(bo, null, isActiveBinding: true, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
+                    JObject resolvedBo = ResolveBindingWithCatalog(bo, templateCatalogByKey);
+                    if (systemOnly && !IsSystemBuiltinBindingObject(resolvedBo, null)) continue;
+                    await ExtractBindingObjectAsync(resolvedBo, null, isActiveBinding: true, shaToPath, activeContents, visuals, texts, false, ct).ConfigureAwait(false);
                 }
             }
 
@@ -1516,7 +1708,8 @@ internal sealed partial class ModContentSyncClient
                     : item.BaseVisualTemplateId?.Trim();
                 if (!string.IsNullOrWhiteSpace(tplId))
                 {
-                    if (IsSystemBuiltinModId(item.ModId) || IsSystemBuiltinBindingKey(item.CustomId))
+                    if (IsSystemBuiltinModId(item.ModId) || IsSystemHistoricalModId(item.ModId)
+                        || IsSystemBuiltinBindingKey(item.CustomId) || IsSystemHistoricalBindingKey(item.CustomId))
                         activeSystemTracked.Add(tplId);
                     else
                         activeTracked.Add(tplId);
@@ -1833,8 +2026,15 @@ internal sealed partial class ModContentSyncClient
             && (resolvedTarget == CardVisualTarget.EncounterPortrait || resolvedTarget == CardVisualTarget.EncounterBackground);
 
         bool flipArtHorizontal = (bool?)bo["flipArtHorizontal"] ?? false;
+        string rawSizeOverride = ((string)(bo["sizeOverride"] ?? bo["SizeOverride"]))?.Trim();
+        if (string.IsNullOrEmpty(rawSizeOverride) && isPatchOverride)
+        {
+            string explicitSize = ((string)(bo["size"] ?? bo["Size"]))?.Trim();
+            if (!string.IsNullOrEmpty(explicitSize)) rawSizeOverride = explicitSize;
+        }
+        string sizeOverride = NormalizeCardSizeToken(rawSizeOverride);
 
-        if (!string.IsNullOrEmpty(localArtPath) || monsterPreview != null || flipArtHorizontal)
+        if (!string.IsNullOrEmpty(localArtPath) || monsterPreview != null || flipArtHorizontal || !string.IsNullOrEmpty(sizeOverride))
         {
             visuals.Add(new CardVisualBinding
             {
@@ -1858,6 +2058,7 @@ internal sealed partial class ModContentSyncClient
                 HeroPortraitOffsetY = (float?)bo["heroPortraitOffsetY"] ?? 0.0f,
                 HeroPortraitHideAnimatedSpine = (bool?)bo["heroPortraitHideAnimatedSpine"] ?? true,
                 HeroPortraitTargetSkinId = (string)bo["heroPortraitTargetSkinId"],
+                SizeOverride = sizeOverride,
                 Priority = string.IsNullOrWhiteSpace(instanceId) ? 100 : 500,
             });
         }
@@ -1978,6 +2179,11 @@ internal sealed partial class ModContentSyncClient
             if (cdList.Count > 0) counterDisplays = cdList.ToArray();
         }
 
+        bool replaceTags = (bool?)(bo["replaceTags"] ?? bo["ReplaceTags"]) ?? false;
+        bool clearQuests = (bool?)(bo["clearQuests"] ?? bo["ClearQuests"]) ?? false;
+        string versionBadge = ((string)(bo["versionBadge"] ?? bo["VersionBadge"]))?.Trim();
+        if (string.IsNullOrEmpty(versionBadge)) versionBadge = null;
+
         if (!string.IsNullOrWhiteSpace(nameZh) || !string.IsNullOrWhiteSpace(titleEn)
             || !string.IsNullOrWhiteSpace(descZh) || !string.IsNullOrWhiteSpace(descEn)
             || (activeTips != null && activeTips.Length > 0)
@@ -1987,6 +2193,10 @@ internal sealed partial class ModContentSyncClient
             || (enchantTips != null && enchantTips.Count > 0)
             || (enchantTipsEn != null && enchantTipsEn.Count > 0)
             || (extraTags != null && extraTags.Length > 0)
+            || replaceTags
+            || clearQuests
+            || !string.IsNullOrEmpty(versionBadge)
+            || !string.IsNullOrEmpty(sizeOverride)
             || (tierAttrs != null && tierAttrs.Count > 0)
             || (enchPreviewOps != null && enchPreviewOps.Count > 0)
             || (counterDisplays != null && counterDisplays.Length > 0)
@@ -2010,6 +2220,10 @@ internal sealed partial class ModContentSyncClient
                 EnchantmentTooltips = enchantTips,
                 EnchantmentTooltipsEn = enchantTipsEn,
                 ExtraDisplayTags = extraTags,
+                ReplaceTags = replaceTags,
+                ClearQuests = clearQuests,
+                VersionBadge = versionBadge,
+                SizeOverride = sizeOverride,
                 TierAttributes = tierAttrs,
                 EnchantmentPreviewOps = enchPreviewOps,
                 CounterDisplays = counterDisplays,
@@ -2019,6 +2233,67 @@ internal sealed partial class ModContentSyncClient
                 Priority = string.IsNullOrWhiteSpace(instanceId) ? 100 : 500,
             });
         }
+    }
+
+    private static string NormalizeCardSizeToken(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string s = raw.Trim();
+        if (s.Equals("Small", StringComparison.OrdinalIgnoreCase)) return "Small";
+        if (s.Equals("Medium", StringComparison.OrdinalIgnoreCase)) return "Medium";
+        if (s.Equals("Large", StringComparison.OrdinalIgnoreCase)) return "Large";
+        return null;
+    }
+
+    private static void IndexCatalogBinding(Dictionary<string, JObject> map, JObject bo, string propKey)
+    {
+        if (map == null || bo == null) return;
+        if (!string.IsNullOrWhiteSpace(propKey)) map[propKey.Trim()] = bo;
+        string cid = ((string)(bo["customId"] ?? bo["customCardId"] ?? bo["id"]))?.Trim();
+        if (!string.IsNullOrEmpty(cid)) map[cid] = bo;
+        string stid = ((string)(bo["standaloneTemplateId"] ?? bo["StandaloneTemplateId"]))?.Trim();
+        if (!string.IsNullOrEmpty(stid)) map[stid] = bo;
+        string tid = ((string)(bo["templateId"] ?? bo["TemplateId"] ?? bo["baseVisualTemplateId"]))?.Trim();
+        if (!string.IsNullOrEmpty(tid)) map[tid] = bo;
+    }
+
+    /// <summary>
+    /// 两级查询合并：当 /api/mods/active-bindings 的实例级 bindings 条目仅携带轻量引用键时，
+    /// 自动从同帧 templateCatalog 补齐静态文案、标签、尺寸、任务清除与附魔预览运算，同时实例自身字段优先覆盖。
+    /// </summary>
+    private static JObject ResolveBindingWithCatalog(JObject instanceBo, Dictionary<string, JObject> catalog)
+    {
+        if (instanceBo == null || catalog == null || catalog.Count == 0) return instanceBo;
+
+        JObject baseTpl = null;
+        string[] lookupKeys =
+        {
+            ((string)(instanceBo["templateRef"] ?? instanceBo["catalogKey"]))?.Trim(),
+            ((string)(instanceBo["customId"] ?? instanceBo["customCardId"] ?? instanceBo["id"]))?.Trim(),
+            ((string)(instanceBo["standaloneTemplateId"] ?? instanceBo["StandaloneTemplateId"]))?.Trim(),
+            ((string)(instanceBo["templateId"] ?? instanceBo["TemplateId"] ?? instanceBo["baseVisualTemplateId"]))?.Trim(),
+        };
+
+        for (int i = 0; i < lookupKeys.Length; i++)
+        {
+            string k = lookupKeys[i];
+            if (!string.IsNullOrEmpty(k) && catalog.TryGetValue(k, out var hit) && hit != null)
+            {
+                baseTpl = hit;
+                break;
+            }
+        }
+        if (baseTpl == null) return instanceBo;
+
+        var merged = (JObject)baseTpl.DeepClone();
+        foreach (var prop in instanceBo.Properties())
+        {
+            if (prop.Value != null && prop.Value.Type != JTokenType.Null)
+            {
+                merged[prop.Name] = prop.Value;
+            }
+        }
+        return merged;
     }
 
     private void ApplySyncedVisualAndTextHandles(
@@ -2167,6 +2442,7 @@ internal sealed partial class ModContentSyncClient
               .Append(v.IsCustomBorrowShell ? '1' : '0')
               .Append(v.DisableParallaxPremium ? '1' : '0')
               .Append(';');
+            AppendSigStr(sb, v.SizeOverride);
             AppendMonsterPreviewSig(sb, v.MonsterPreview);
             sb.Append('\n');
         }
@@ -2196,7 +2472,12 @@ internal sealed partial class ModContentSyncClient
             AppendMonsterPreviewSig(sb, t.MonsterPreview);
             sb.Append(t.IsPatchOverride ? '1' : '0')
               .Append(t.IsCustomBorrowShell ? '1' : '0')
-              .Append(';').Append(t.Priority).Append('\n');
+              .Append(t.ReplaceTags ? '1' : '0')
+              .Append(t.ClearQuests ? '1' : '0')
+              .Append(';');
+            AppendSigStr(sb, t.VersionBadge);
+            AppendSigStr(sb, t.SizeOverride);
+            sb.Append(t.Priority).Append('\n');
         }
         return ComputeSha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
     }

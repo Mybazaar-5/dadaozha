@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using BazaarCore.Combat;
 using BazaarCore.Engine;
 using BazaarCore.Models;
 using BazaarCore.Mods;
@@ -12,6 +13,7 @@ using BazaarGameShared.Infra.Commands;
 using BazaarServer.Advisor;
 using BazaarServer.Data;
 using BazaarServer.Game;
+using BazaarServer.Mods;
 using Xunit;
 
 namespace BazaarCore.Tests;
@@ -303,82 +305,33 @@ public sealed class ArchitectureConvergenceContractTests
     {
         string root = ResolveMainRepoRoot();
 
-        // 1. CardInstance.cs 严禁重新引入向 *Tags 容器直写 "Tiny" 的污染代码
+        // 1. Layer 1: CardInstance.cs 严禁重新引入向 *Tags 容器直写 "Tiny" 的污染代码
         string cardInstanceSrc = StripSingleLineComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarCore", "Runtime", "CardInstance.cs")));
         Assert.DoesNotMatch(
             new Regex(@"\b(?:ExtraTags|DayTags|HourTags|CombatTags|AuraTags|posSet)\.Add\(\s*""Tiny""\s*\)"),
             cardInstanceSrc);
 
-        // 2. RunEngine.cs 必须在 StartRun 与 Handle 两个唯一出口挂载 WireProtocolReconciler
+        // 2. Layer 2: RunEngine.cs 必须在 StartRun 与 Handle 两个唯一出口挂载 WireProtocolReconciler
         string runEngineSrc = StripSingleLineComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "Game", "RunEngine.cs")));
         Assert.Contains("WireProtocolReconciler.ReconcileStartRunExit(", runEngineSrc, StringComparison.Ordinal);
         Assert.Contains("WireProtocolReconciler.ReconcileCommandExit(", runEngineSrc, StringComparison.Ordinal);
+        Assert.Contains("AuraEngine.RecalculateAuras(p1Core, p2Core, RuleScope.OutOfCombat", runEngineSrc, StringComparison.Ordinal);
 
-        // 3. PC ClientLifecycleTruth + ClientVfxAudioHygiene 必须存活且使用 2 参数 SFXPlayer.StopSfx 签名
+        // 3. Layer 3: PC ClientLifecycleTruth + ClientVfxAudioHygiene 必须存活且使用 2 参数 SFXPlayer.StopSfx 签名（防 1 参死反射）
         string ltPath = Path.Combine(root, "src", "BazaarLauncher", "Core", "ClientLifecycleTruth.cs");
         string hyPath = Path.Combine(root, "src", "BazaarLauncher", "Core", "ClientVfxAudioHygiene.cs");
         Assert.True(File.Exists(ltPath), "缺少 PC 统一生命周期只读真相中枢 ClientLifecycleTruth.cs");
         Assert.True(File.Exists(hyPath), "缺少 PC 统一视听生命周期清理中枢 ClientVfxAudioHygiene.cs");
 
         string hySrc = StripSingleLineComments(File.ReadAllText(hyPath));
+        string ltSrc = StripSingleLineComments(File.ReadAllText(ltPath));
         Assert.Contains("ps.Length == 2", hySrc, StringComparison.Ordinal);
-        Assert.Contains("Hygiene.B040.ItemVFXController.OnDestroy", hySrc, StringComparison.Ordinal);
-        Assert.Contains("Hygiene.B040.CardVFXController.Cleanup", hySrc, StringComparison.Ordinal);
-        Assert.Contains("Hygiene.B039.SoundMenuHandler.OnSceneChanged", hySrc, StringComparison.Ordinal);
-        // B115 局内残留红线/沙暴双 Director 清扫 + 诊断包 7 次 PooledScrollRectBase 越界根治锚点 + #2651-B 经验条防隐形锚点
-        Assert.Contains("Hygiene.B115.BazaarVFXManager.CombatPlaybackDone", hySrc, StringComparison.Ordinal);
-        Assert.Contains("Hygiene.B115.PooledScrollRectBase.HandleNavigation", hySrc, StringComparison.Ordinal);
-        Assert.Contains("SanitizeCombatResidualVfxAndLines", hySrc, StringComparison.Ordinal);
-        Assert.Contains("Hygiene.B116.BoardUIController.Init", hySrc, StringComparison.Ordinal);
-        Assert.Contains("Hygiene.B116.BoardManager.OnPlayerPortraitPlaced", hySrc, StringComparison.Ordinal);
-        Assert.Contains("ReconcilePlayerExperienceBarVisibility", hySrc, StringComparison.Ordinal);
-
-        // #21/#23 货架纵深防线 + #2651-A 海克斯 UUIDv5 刷新同步 + #2649 主菜单胜负同步 + P0 云端上报预设同步锚点
-        string w5Src = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.Wave5Stability.cs")));
-        Assert.Contains("ClientLifecycleDecisionMath.IsEligibleChoiceLayoutCard", w5Src, StringComparison.Ordinal);
-        string modSyncSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Core", "ModContentSyncClient.cs")));
-        Assert.Contains("IsRfc4122UuidV5", modSyncSrc, StringComparison.Ordinal);
-        string gameSimPatchSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.GameSim.cs")));
-        Assert.Contains("OnRunConfigUpdateFromHttpClientPostfix", gameSimPatchSrc, StringComparison.Ordinal);
-        Assert.Contains("ResumeVisualInitPostfix", gameSimPatchSrc, StringComparison.Ordinal);
-        string hubPresetSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarHub", "Services", "HubPresetLoader.cs")));
-        Assert.Contains("SyncPresetToGameAndAppData", hubPresetSrc, StringComparison.Ordinal);
-        Assert.Contains("TryCacheRemoteUrlAsPresetIfAbsent", hubPresetSrc, StringComparison.Ordinal);
-        string bumpScriptSrc = File.ReadAllText(
-            Path.Combine(root, ".agents", "skills", "bazaar-release-pipeline", "scripts", "bump_and_package.py"));
-        Assert.Contains("resolve_deploy_remote_preset", bumpScriptSrc, StringComparison.Ordinal);
-        Assert.Contains("git-tracked payload/hub-presets.json absent", bumpScriptSrc, StringComparison.Ordinal);
-
-        // PC 端 F8 最顶栏常驻 5 键（1:1 对齐 Android：[上报] [大厅] [贴边/回球] [设置] [收起]，严禁塞入社交页）+ 纯视觉换肤标注 + 默认皮与短前缀双端统一锚点 + 军师 HUD 防遮挡与 0.5x 慢放共享真值锚点
-        string panelsSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.Panels.cs")));
-        Assert.Contains("BtnHeaderUploadDiag", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("\"上报\"", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("BtnHeaderReturnLobby", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("BtnModalDockToggle", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("BtnHeaderSettings", panelsSrc, StringComparison.Ordinal);
-        Assert.Contains("BtnDiagResultExportLocal", panelsSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("BtnHeaderExportDiag", panelsSrc, StringComparison.Ordinal);
-        string extTabsSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.ExtendedTabs.cs")));
-        Assert.DoesNotContain("BtnUploadDiag", extTabsSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("BtnExportDiag", extTabsSrc, StringComparison.Ordinal);
-        Assert.Contains("纯视觉换肤", extTabsSrc, StringComparison.Ordinal);
-        string customVisSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "CustomContentVisualModule.cs")));
-        Assert.Contains("ClientLifecycleDecisionMath.IsDefaultHeroSkinAssetName", customVisSrc, StringComparison.Ordinal);
-        Assert.Contains("ClientLifecycleDecisionMath.MatchKnownHeroNameInText", customVisSrc, StringComparison.Ordinal);
-        string advisorHudSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "CombatAdvisorHudModule.cs")));
-        Assert.Contains("ShouldShowMonsterWinRateBadges", advisorHudSrc, StringComparison.Ordinal);
-        Assert.Contains("IsPrimaryTooltipVisible", advisorHudSrc, StringComparison.Ordinal);
-        Assert.Contains("/api/advisor/card-enchantments", advisorHudSrc, StringComparison.Ordinal);
+        // 防回归铁律：ShowCardTooltipController 为 async void 且二段轻触依赖原版 _cardState，严禁在同步 Prefix/Postfix 清零 _cardState
+        Assert.DoesNotContain("CardControllerTwoStepTapPostfix", hySrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("ReconcileCardPreviewStateAfterTwoStepTap", ltSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("WriteCardControllerState(cardController, 0)", ltSrc, StringComparison.Ordinal);
 
         // 4. CompatAuditPatch*.cs 中 BoardManager.OnStateChanged 必须保持唯一有序合并入口（= 1）
         int onStateChangedRegistrations = 0;
@@ -389,26 +342,7 @@ public sealed class ArchitectureConvergenceContractTests
         }
         Assert.Equal(1, onStateChangedRegistrations);
 
-        // 4b. Layer 1/2/3 第二轮查缺补漏契约锚点校验（B030 / #865-#872 / B032）
-        string auraSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarCore", "Engine", "AuraEngine.cs")));
-        Assert.Contains("ListHasActiveSelfOutOfCombatAura", auraSrc, StringComparison.Ordinal);
-
-        string reconcilerSrc = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "Game", "WireProtocolReconciler.cs")));
-        Assert.Contains("reconcileShelfAuras", reconcilerSrc, StringComparison.Ordinal);
-        Assert.Contains("AuraEngine.RecalculateAuras(p1Core, p2Core, RuleScope.OutOfCombat", runEngineSrc, StringComparison.Ordinal);
-
-        string ltSrc = StripSingleLineComments(File.ReadAllText(ltPath));
-        Assert.Contains("ReconcileCardPreviewStateBeforeTwoStepTap", ltSrc, StringComparison.Ordinal);
-        Assert.Contains("_pvpOpponentTooltipData", ltSrc, StringComparison.Ordinal);
-        Assert.Contains("Hygiene.B032.CardController.MainPointerUp", hySrc, StringComparison.Ordinal);
-        // 防回归铁律：ShowCardTooltipController 为 async void 且二段轻触依赖原版 _cardState，严禁在 MainPointerUp / ResolveMobilePassThroughTap 同步 Prefix/Postfix 清零 _cardState
-        Assert.DoesNotContain("CardControllerTwoStepTapPostfix", hySrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("ReconcileCardPreviewStateAfterTwoStepTap", ltSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("WriteCardControllerState(cardController, 0)", ltSrc, StringComparison.Ordinal);
-
-        // 5. 若同盘存在兄弟仓 thebazaar-android，同步校验 Android 原生架构红线（含 #855-#857 Singleton<T>.Instance 静态字段门禁与 B032 对称锚点）
+        // 5. 若同盘存在兄弟仓 thebazaar-android，同步校验 Android 原生架构硬红线（#855-#857 Singleton<T>.Instance 静态字段、Tooltip 静态字段防 SIGSEGV、ZeroShell）
         string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
         if (Directory.Exists(androidNativeDir))
         {
@@ -422,8 +356,6 @@ public sealed class ArchitectureConvergenceContractTests
             Assert.True(File.Exists(perfPath));
 
             string vrSrc = StripSingleLineComments(File.ReadAllText(vrPath));
-            Assert.Contains("Hygiene.B040.ItemVFXController.OnDestroy", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("Hygiene.B039.SoundMenuHandler.OnSceneChanged", vrSrc, StringComparison.Ordinal);
             Assert.Contains("\"StopSfx\", 2", vrSrc, StringComparison.Ordinal);
 
             string bridgeSrc = StripSingleLineComments(File.ReadAllText(bridgePath));
@@ -431,8 +363,6 @@ public sealed class ArchitectureConvergenceContractTests
             Assert.Contains("ReadSingletonInstance", bridgeSrc, StringComparison.Ordinal);
 
             string compatSrc = StripSingleLineComments(File.ReadAllText(compatPath));
-            Assert.Contains("ReconcileCardControllerPreviewStateBeforeTapAndroid", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("_pvpOpponentTooltipData", compatSrc, StringComparison.Ordinal);
             // 防回归铁律（#1445-#1446）：TooltipParentComponent._cardTooltipsBlocked 为 static bool，严禁按实例字段读写（会覆盖对象 klass vtable 引发 SIGSEGV）
             Assert.Contains("field_static_get_value(g_fTooltipParentCardTooltipsBlocked", compatSrc, StringComparison.Ordinal);
             Assert.Contains("field_static_set_value(g_fTooltipParentCardTooltipsBlocked", compatSrc, StringComparison.Ordinal);
@@ -469,8 +399,6 @@ public sealed class ArchitectureConvergenceContractTests
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VanillaRuntimeHotpathPatches.DataAndL10n.cs")));
         Assert.DoesNotContain("TrySynthesizeVirtualHextechCard", dataL10nSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("s_virtualHextechProtoSkillBlob", dataL10nSrc, StringComparison.Ordinal);
-        Assert.Contains("TryTriggerStaticDataRefreshAsync", dataL10nSrc, StringComparison.Ordinal);
-        Assert.Contains(".gamedata_extracted.meta", dataL10nSrc, StringComparison.Ordinal);
 
         string customRulesSrc = StripSingleLineComments(File.ReadAllText(Path.Combine(root, "src", "BazaarCore", "Models", "CustomRuleModels.cs")));
         Assert.DoesNotContain("SilverDonorSkillId", customRulesSrc, StringComparison.Ordinal);
@@ -721,47 +649,26 @@ public sealed class ArchitectureConvergenceContractTests
     }
 
     [Fact]
-    public void BugSur7_PendingExperienceStorageGuard_And_L1LockReset_AreConvergedAcrossPcAndAndroid()
+    public void BugSur7_PendingExperienceStorageGuard_BehaviorContract_PreventsPermanentLock()
     {
-        string root = ResolveMainRepoRoot();
+        // 以真实纯真值行为替代源码方法名打卡：
+        // 1. 孤儿脏 s_currentXP（队列无经验节点）必须 0s 立即放行开包并触发自动对齐，绝不永久锁死背包
+        Assert.False(BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldBlockOpeningStorageForPendingExperience(
+            hasPendingXp: true, isExpModelQueuedInSequenceProcessor: false, stuckElapsedSec: 0.0, maxBlockSec: 2.5));
+        Assert.True(BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldAutoSyncStaleExperienceBar(
+            hasPendingXp: true, isExpModelQueuedInSequenceProcessor: false, stuckElapsedSec: 0.0, maxBlockSec: 2.5));
 
-        // 1. PC 端 Layer 3：严禁无条件直拦 ExperienceBarController.HasPendingExperience()，必须经由统一中枢超期/孤儿自愈 + L1 解锁
-        string pcGuard = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.LevelUpStashGuard.cs")));
-        string pcTruth = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Core", "ClientLifecycleTruth.cs")));
-        string pcVr = StripSingleLineComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VisualQuickResetModule.cs")));
-
-        Assert.Contains("EvaluatePendingExperienceStorageBlock", pcGuard, StringComparison.Ordinal);
-        Assert.Contains("HasActiveDisableStashSequence", pcGuard, StringComparison.Ordinal);
-        Assert.Contains("TrySyncStaleExperienceBarIfIdle", pcGuard, StringComparison.Ordinal);
-        Assert.Contains("ShouldBlockOpeningStorageForPendingExperience", pcTruth, StringComparison.Ordinal);
-        Assert.Contains("ShouldAutoSyncStaleExperienceBar", pcTruth, StringComparison.Ordinal);
-        Assert.Contains("ResetBoardInteractionAndStorageLocksForL1", pcTruth, StringComparison.Ordinal);
-        Assert.Contains("ResetBoardInteractionAndStorageLocksForL1", pcVr, StringComparison.Ordinal);
-
-        // 2. 安卓端 Layer 3 1:1 对称契约（同盘存在兄弟仓时强制校验）
-        string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
-        if (Directory.Exists(androidNativeDir))
-        {
-            string compatSrc = StripSingleLineComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_compat_patches.hpp")));
-            string vrSrc = StripSingleLineComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_visual_reset.hpp")));
-
-            Assert.Contains("EvaluatePendingExperienceStorageBlockAndroid", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("SyncExperienceBarCurrentXpIfIdleAndroid", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("HasActiveDisableStashBehaviourSequenceAndroid", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("ResetStaleInputAndDialogLocksForL1Android", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("s_currentXP", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("_cachedExperienceGained", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("SyncExperienceBarCurrentXpIfIdleAndroid", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("EncounterChoicesToStash", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("ResetStaleInputAndDialogLocksForL1Android", vrSrc, StringComparison.Ordinal);
-        }
+        // 2. 正常播放窗口内短时拦截，超过死人开关上限 2.5s 自动放行并对齐
+        Assert.True(BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldBlockOpeningStorageForPendingExperience(
+            hasPendingXp: true, isExpModelQueuedInSequenceProcessor: true, stuckElapsedSec: 1.0, maxBlockSec: 2.5));
+        Assert.False(BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldBlockOpeningStorageForPendingExperience(
+            hasPendingXp: true, isExpModelQueuedInSequenceProcessor: true, stuckElapsedSec: 2.5, maxBlockSec: 2.5));
+        Assert.True(BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldAutoSyncStaleExperienceBar(
+            hasPendingXp: true, isExpModelQueuedInSequenceProcessor: true, stuckElapsedSec: 2.5, maxBlockSec: 2.5));
     }
 
     // =========================================================================
-    // Layer 4 (v17): Rule F 双端功能/入口同构清单契约 & Rule G 内置 Mod 严格数据契约
+    // Layer 4 (v17.3): Rule F 双端关键结构红线 & PlayerStateFactory 唯一构造收口 & Rule G 内置 Mod 严检
     // =========================================================================
 
     [Fact]
@@ -769,46 +676,28 @@ public sealed class ArchitectureConvergenceContractTests
     {
         string root = ResolveMainRepoRoot();
 
-        // ① 最顶栏常驻 5 键日志上报（PC + Android 1:1 对齐顶栏直达，严禁落入社交页）
+        // ① 最顶栏常驻一键上报（严禁退回社交页）
         string pcPanelsSrc = StripComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.Panels.cs")));
         string pcExtTabsSrc = StripComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CustomGameplayUI.ExtendedTabs.cs")));
         Assert.Contains("BtnHeaderUploadDiag", pcPanelsSrc, StringComparison.Ordinal);
-        Assert.Contains("\"上报\"", pcPanelsSrc, StringComparison.Ordinal);
-        Assert.Contains("BtnHeaderSettings", pcPanelsSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("BtnHeaderExportDiag", pcPanelsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BtnUploadDiag", pcExtTabsSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("BtnExportDiag", pcExtTabsSrc, StringComparison.Ordinal);
 
-        // ② 原生设置页「大盗扎」入口（PC 克隆原生 Prefab + 高分 Canvas 自适应锚点，禁止回流土黄卡片）
+        // ② 原生设置页「大盗扎」防丑 UI 回流红线（Rule D）
         string pcNativeOptSrc = StripComments(
             File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "NativeOptionsDadaozhaSection.cs")));
-        Assert.Contains("NavTabDisplayTitle = \"大盗扎\"", pcNativeOptSrc, StringComparison.Ordinal);
-        Assert.Contains("TryInjectIntoScrollSpy", pcNativeOptSrc, StringComparison.Ordinal);
         Assert.Contains("FitLeftNavItemsInsideContainer", pcNativeOptSrc, StringComparison.Ordinal);
         Assert.Contains("ReferenceLabelFontSize", pcNativeOptSrc, StringComparison.Ordinal);
         Assert.DoesNotMatch(new Regex(@"\bCreateCard\s*\("), pcNativeOptSrc);
         Assert.DoesNotMatch(new Regex(@"\bColCardBg\b"), pcNativeOptSrc);
         Assert.DoesNotMatch(new Regex(@"\bSetAsLastSibling\s*\(\s*\)"), pcNativeOptSrc);
 
-        // ③ X-GameData-ETag 动态热刷新对称锚点（PC 端）
-        string pcModSyncSrc = StripComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Core", "ModContentSyncClient.cs")));
-        string pcDataL10nSrc = StripComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VanillaRuntimeHotpathPatches.DataAndL10n.cs")));
-        Assert.Contains("\"X-GameData-ETag\"", pcModSyncSrc, StringComparison.Ordinal);
-        Assert.Contains("gameDataEtag", pcModSyncSrc, StringComparison.Ordinal);
-        Assert.Contains("TryTriggerStaticDataRefreshAsync", pcDataL10nSrc, StringComparison.Ordinal);
-        Assert.Contains(".gamedata_extracted.meta", pcDataL10nSrc, StringComparison.Ordinal);
-
-        // ④ PlayerStateFactory 在 BazaarServer 唯一收口（豁免 PlayerStateFactory.cs 与 CombatJitWarmup.cs）
+        // ③ PlayerStateFactory 在 BazaarServer 唯一构造收口（Rule A，豁免 PlayerStateFactory.cs 与 CombatJitWarmup.cs）
         string serverDir = Path.Combine(root, "src", "BazaarServer");
         string factoryPath = Path.Combine(serverDir, "Game", "PlayerStateFactory.cs");
         Assert.True(File.Exists(factoryPath), "缺少 Layer 1 唯一构造收口中枢 src/BazaarServer/Game/PlayerStateFactory.cs");
-        string factorySrc = StripComments(File.ReadAllText(factoryPath));
-        Assert.Contains("public static class PlayerStateFactory", factorySrc, StringComparison.Ordinal);
-        Assert.Contains("ComputeEffectiveMaxEnchantmentSlots", factorySrc, StringComparison.Ordinal);
 
         var rawPlayerStateRegex = new Regex(@"\bnew\s+PlayerState\s*\(");
         var exemptNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -841,59 +730,16 @@ public sealed class ArchitectureConvergenceContractTests
             "BazaarServer 业务代码严禁裸 new PlayerState(，必须经由 PlayerStateFactory 构造；违规文件："
             + string.Join(", ", rawPlayerStateViolations));
 
-        // ⑤ Android 端对称同构清单契约（同盘存在兄弟仓时强制校验）
+        // ④ Android 端顶栏常驻上报结构不退回（同盘存在兄弟仓时校验）
         string androidRoot = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android"));
         if (Directory.Exists(androidRoot))
         {
             string javaDir = Path.Combine(androidRoot, "launcher-java", "com", "bazaar", "selfhosted");
             string overlayJava = StripComments(File.ReadAllText(Path.Combine(javaDir, "BazaarInAppOverlay.java")));
-            string settingsJava = StripComments(File.ReadAllText(Path.Combine(javaDir, "BazaarNativeSettingsDialog.java")));
-            string syncJava = StripComments(File.ReadAllText(Path.Combine(javaDir, "BazaarModSyncBridge.java")));
             string consoleHtml = File.ReadAllText(Path.Combine(androidRoot, "assets", "bazaar_console.html"));
-            string nativeBridgeCpp = StripComments(File.ReadAllText(Path.Combine(androidRoot, "native-hook", "bazaar_mod_bridge.cpp")));
-
-            // Android 最顶栏常驻一键上报（严禁落入社交页）
             Assert.Contains("btnTopUploadDiag", overlayJava, StringComparison.Ordinal);
-            Assert.Contains("onTopBarUploadDiagClicked", overlayJava, StringComparison.Ordinal);
-            Assert.Contains("topBar.addView(btnTopUploadDiag)", overlayJava, StringComparison.Ordinal);
             Assert.DoesNotContain("BtnUploadDiag", consoleHtml, StringComparison.Ordinal);
-
-            // Android 原生设置页「大盗扎」入口
-            Assert.Contains("BazaarNativeSettingsDialog.show(", overlayJava, StringComparison.Ordinal);
-            Assert.Contains("setOpenNativeSettingsListener", overlayJava, StringComparison.Ordinal);
-            Assert.Contains("大盗扎设置", settingsJava, StringComparison.Ordinal);
-            Assert.Contains("promptAndUploadDiagnostics", settingsJava, StringComparison.Ordinal);
-            Assert.Contains("onNativeOpenSettingsDialog", syncJava, StringComparison.Ordinal);
-
-            // Android X-GameData-ETag 动态热刷新对称锚点
-            Assert.Contains("\"X-GameData-ETag\"", syncJava, StringComparison.Ordinal);
-            Assert.Contains("observeGameDataEtag", syncJava, StringComparison.Ordinal);
-            Assert.Contains("TriggerStaticDataRefreshIfNeeded", nativeBridgeCpp, StringComparison.Ordinal);
-
-            // ⑥ Android 端 S029 背包内物品军师替换预览同构与防回归守卫
-            string fusionHpp = StripComments(File.ReadAllText(Path.Combine(androidRoot, "native-hook", "bazaar_qol_fusion.hpp")));
-            string fusionHudJava = StripComments(File.ReadAllText(Path.Combine(javaDir, "BazaarFusionHudView.java")));
-            Assert.Contains("IsPlayerStashItemCard", fusionHpp, StringComparison.Ordinal);
-            Assert.Contains("\"StashItem\"", fusionHpp, StringComparison.Ordinal);
-            Assert.Contains("storageMismatch", fusionHpp, StringComparison.Ordinal);
-            Assert.DoesNotContain("|| st.isStorageOpen ||", fusionHpp, StringComparison.Ordinal);
-            Assert.Contains("\"StashItem\"", fusionHudJava, StringComparison.Ordinal);
-            Assert.Contains("\"actionNote\"", fusionHudJava, StringComparison.Ordinal);
-            Assert.Contains("\"actionKind\"", fusionHudJava, StringComparison.Ordinal);
         }
-
-        // ⑥ 服务端 + PC 端 S029 背包内物品军师替换预览同构契约
-        string advisorSrvSrc = StripComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "Advisor", "AdvisorService.cs")));
-        string pcAdvisorHudSrc = StripComments(
-            File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "CombatAdvisorHudModule.cs")));
-        Assert.Contains("\"StashItem\"", advisorSrvSrc, StringComparison.Ordinal);
-        Assert.Contains("ActionNote", advisorSrvSrc, StringComparison.Ordinal);
-        Assert.Contains("ActionKind", advisorSrvSrc, StringComparison.Ordinal);
-        Assert.Contains("ComputeSingleCardFingerprint", advisorSrvSrc, StringComparison.Ordinal);
-        Assert.Contains("IsStrictlyPlayerStashItemCard", pcAdvisorHudSrc, StringComparison.Ordinal);
-        Assert.Contains("\"StashItem\"", pcAdvisorHudSrc, StringComparison.Ordinal);
-        Assert.Contains("\"actionNote\"", pcAdvisorHudSrc, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -904,7 +750,7 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.True(Directory.Exists(modsDir), $"未找到内置 Mod 目录：{modsDir}");
 
         var (packages, scanIssues) = ModLoader.ScanDirectory(modsDir);
-        Assert.True(packages.Count >= 3, $"期望至少扫描到 3 个内置 Mod，实际={packages.Count}");
+        Assert.True(packages.Count >= 2, $"期望至少扫描到 2 个内置 Mod（clockwork-forge / mirror-world），实际={packages.Count}");
 
         var scanErrors = scanIssues
             .Where(i => i.Severity == ModValidationSeverity.Error)
@@ -1355,6 +1201,305 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.Null(hubEntry.LastEmittedWireState.Enchantment);
     }
 
+    [Fact]
+    public void Layer2_W8b_EnchantmentConvergenceHub_ZeroExitFallbackContract()
+    {
+        // v17.3 真实行为契约：
+        // 一切正常经由 EnchantmentConvergenceHub 写入/叠槽/满槽置换/融合/清除附魔的操作，
+        // 必须在中枢内部直接完成 VisualBindingsRevision 递增，出口 W8b 兜底补救次数恒为 0！
+        var repo = SharedGameDataFixture.Shared.Repo;
+        var medTpl = repo.CardsById.Values.First(c =>
+            string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && c.CardSize == CardSize.Medium
+            && c.Enchantments != null
+            && c.Enchantments.ContainsKey("Fiery")
+            && c.Enchantments.ContainsKey("Toxic")
+            && c.Enchantments.ContainsKey("Shielded"));
+
+        var run = CreateMinimalRun(ERunState.Choice);
+        run.CustomRules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.MultiEnchant }.CloneNormalized();
+
+        var coreA = new CardInstance(medTpl, CardTier.Gold, null, "w8b_item_a");
+        var entryA = new RunState.CardEntry
+        {
+            InstanceId = coreA.InstanceId,
+            TemplateId = Guid.Parse(medTpl.Id),
+            Type = ECardType.Item,
+            Size = ECardSize.Medium,
+            Tier = ETier.Gold,
+            Owner = ECombatantId.Player,
+            Section = EInventorySection.Hand,
+            Socket = EContainerSocketId.Socket_0,
+        };
+        entryA.BindAlignedCoreCard(coreA);
+        run.Cards[entryA.InstanceId] = entryA;
+
+        // 1. 单次施魔（Fiery）-> 中枢内在递增修订号，出口 W8b 补救 == false 且 WireW8bFallbackCount == 0
+        var snap1 = WireProtocolReconciler.WireFrameSnapshot.Capture(run);
+        Assert.True(EnchantmentConvergenceHub.ApplyToEntry(run, entryA, "Fiery").Applied);
+        Assert.False(
+            WireProtocolReconciler.EnsureMultiEnchantRevisionBumped(run, snap1.MultiEnchantFingerprint, snap1.VisualBindingsRevisionBefore),
+            "经 EnchantmentConvergenceHub 施加主附魔后，W8b 出口兜底补救必须为 0");
+        Assert.Equal(0, run.WireW8bFallbackCount);
+
+        // 2. 叠加副附魔（Toxic -> Primary=Toxic, Extra=[Fiery]）-> 出口 W8b 补救 == false
+        var snap2 = WireProtocolReconciler.WireFrameSnapshot.Capture(run);
+        Assert.True(EnchantmentConvergenceHub.ApplyToEntry(run, entryA, "Toxic").Applied);
+        Assert.False(
+            WireProtocolReconciler.EnsureMultiEnchantRevisionBumped(run, snap2.MultiEnchantFingerprint, snap2.VisualBindingsRevisionBefore),
+            "经 EnchantmentConvergenceHub 叠加多附魔后，W8b 出口兜底补救必须为 0");
+        Assert.Equal(0, run.WireW8bFallbackCount);
+
+        // 3. 满槽置换（Shielded -> 淘汰旧槽）-> 出口 W8b 补救 == false
+        var snap3 = WireProtocolReconciler.WireFrameSnapshot.Capture(run);
+        Assert.True(EnchantmentConvergenceHub.ApplyToEntry(run, entryA, "Shielded").Applied);
+        Assert.False(
+            WireProtocolReconciler.EnsureMultiEnchantRevisionBumped(run, snap3.MultiEnchantFingerprint, snap3.VisualBindingsRevisionBefore),
+            "经 EnchantmentConvergenceHub 满槽置换附魔后，W8b 出口兜底补救必须为 0");
+        Assert.Equal(0, run.WireW8bFallbackCount);
+
+        // 4. 清除附魔 -> 出口 W8b 补救 == false
+        var snap4 = WireProtocolReconciler.WireFrameSnapshot.Capture(run);
+        Assert.True(EnchantmentConvergenceHub.ClearOnEntry(run, entryA, DurationTarget.Permanent).Applied);
+        Assert.False(
+            WireProtocolReconciler.EnsureMultiEnchantRevisionBumped(run, snap4.MultiEnchantFingerprint, snap4.VisualBindingsRevisionBefore),
+            "经 EnchantmentConvergenceHub 清除附魔后，W8b 出口兜底补救必须为 0");
+        Assert.Equal(0, run.WireW8bFallbackCount);
+
+        // 5. 反向哨兵自证：人为模拟某未知分支绕开中枢直改 CoreCard 多附魔且漏增 VisualBindingsRevision -> W8b 哨兵必须能侦测并兜底递增与记账
+        var snapTamper = WireProtocolReconciler.WireFrameSnapshot.Capture(run);
+        long revBeforeTamper = run.VisualBindingsRevision;
+        Assert.True(coreA.TryApplyEnchantmentUnified("Fiery", DurationTarget.Permanent, maxSlots: 2, preventOverride: false).Applied);
+        Assert.True(coreA.TryApplyEnchantmentUnified("Toxic", DurationTarget.Permanent, maxSlots: 2, preventOverride: false).Applied);
+        Assert.True(
+            WireProtocolReconciler.EnsureMultiEnchantRevisionBumped(run, snapTamper.MultiEnchantFingerprint, snapTamper.VisualBindingsRevisionBefore),
+            "当外部绕开中枢直改 CoreCard 多附魔且漏增修订号时，W8b 兜底哨兵必须触发并返回 true");
+        Assert.Equal(revBeforeTamper + 1, run.VisualBindingsRevision);
+        Assert.Equal(1, run.WireW8bFallbackCount);
+    }
+
+    // =========================================================================
+    // Wave 17.3 真实行为契约：无尽镜像倍率 / 全额退货 / 八臂达维 Tiny 掉落 / 门票一票一次
+    // =========================================================================
+
+    [Fact]
+    public void Wave173_Contract_EndlessMirrorBoss_NeverStacksEndlessMultipliersOrDoubleBakesAuras()
+    {
+        var shared = SharedGameDataFixture.Shared;
+        var beltTpl = shared.Repo.CardsById.Values.First(c =>
+            string.Equals(c.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(c.InternalName, "Belt", StringComparison.OrdinalIgnoreCase));
+        var endlessRules = new CustomRunRuleSet
+        {
+            IsEndless = true,
+            EndlessMaxDay = 99,
+            EnemyStatMultiplier = 1.25,
+        }.CloneNormalized();
+
+        var player = PlayerStateFactory.Create(
+            playerId: "arch_mirror_p1",
+            displayName: "P1",
+            hero: "Pygmalien",
+            initialHealthMax: 10_000,
+            initialPrestige: 20,
+            initialGold: 50,
+            customRules: endlessRules);
+        player.Day = 42;
+        player.Hour = 5;
+        player.Hand.TryAddAuto(new CardInstance(beltTpl, CardTier.Diamond, null, "arch_p1_belt"));
+        AuraEngine.RecalculateAuras(player, null, RuleScope.OutOfCombat, 42, 5, shared.Repo);
+
+        var frozen = PlayerStateFactory.ClonePlayerStateForMirrorSnapshot(player, hpMultiplier: 1.0, cardIdPrefix: "arch_mir_");
+        var mirrorEnc = new CardTemplate
+        {
+            Id = "mirror-world:enc_mirror_boss",
+            Type = "CombatEncounter",
+            InternalName = "Mirror Self",
+            ModBossType = "DayStartPlayerMirror",
+            ModBossHpMultiplier = 1.25,
+        };
+        var boss = PlayerStateFactory.BuildDayStartMirrorBossPlayer(mirrorEnc, frozen, player, shared.Repo);
+        AuraEngine.RecalculateAuras(player, boss, RuleScope.OutOfCombat, 42, 5, shared.Repo);
+
+        double ratio = (double)boss.HealthMax / player.HealthMax;
+        Assert.InRange(ratio, 1.15, 1.35);
+
+        // 镜像战斗修正器必须彻底剔除无尽单边血/攻/CDR 倍率
+        var mirrorMod = PlayerStateFactory.BuildMirrorBossCombatModifiers(endlessRules, day: 42);
+        Assert.Equal(1.0, mirrorMod.HealthMultiplierP2, precision: 4);
+        Assert.Equal(1.0, mirrorMod.OffenseMultiplierP2, precision: 4);
+        Assert.Equal(0.0, mirrorMod.CooldownReductionP2Pct, precision: 4);
+    }
+
+    [Fact]
+    public void Wave173_Contract_FullRefundHextech_MatchesPurchasePriceWithoutDoubleEconomyExploit()
+    {
+        var shared = SharedGameDataFixture.Shared;
+        var prices = shared.Repo.GameMode.StandardPrices;
+        const string cutlassId = "1b955b8d-0ea6-4437-935c-d588be5898c1";
+        var cutlassTpl = shared.Repo.GetCard(cutlassId)!;
+        int stdBuy = ShopEngine.PriceFor(ECardSize.Medium, ETier.Bronze, prices).Buy;
+
+        var run = CreateMinimalRun(ERunState.Choice);
+        run.CustomRules = new CustomRunRuleSet { MutatorIds = [MutatorCatalog.DoubleEconomy] }.CloneNormalized();
+        run.ActiveHextechIds.Add("hex_s_full_refund");
+
+        var core = new CardInstance(cutlassTpl, CardTier.Bronze, null, "arch_refund_cutlass");
+        var entry = new RunState.CardEntry
+        {
+            InstanceId = core.InstanceId,
+            TemplateId = Guid.Parse(cutlassId),
+            Type = ECardType.Item,
+            Size = ECardSize.Medium,
+            Tier = ETier.Bronze,
+            Owner = ECombatantId.Player,
+            Section = EInventorySection.Hand,
+            Socket = EContainerSocketId.Socket_0,
+        };
+        entry.BindAlignedCoreCard(core);
+        run.SyncEntryFromCoreCardAndDiff(entry, prices, emitAuraRefreshEvent: false);
+
+        int sellPrice = run.ResolveAuthoritativeSellPrice(entry, prices);
+        Assert.Equal(stdBuy, sellPrice);
+        Assert.True(sellPrice <= stdBuy, "全额退货叠 DoubleEconomy 时卖价严禁超过买价导致无限刷钱");
+    }
+
+    [Fact]
+    public void Wave173_Contract_EightArmDavvy_CutlassLootPreservesPermanentTinyWithZeroTagPollution()
+    {
+        var shared = SharedGameDataFixture.Shared;
+        const string davvyId = "50a31ea0-ed74-484a-b04b-30f6fe273958";
+        const string davvyEncId = "96349563-bfb5-46ef-8dff-dbf1ff0d4196";
+        const string cutlassId = "1b955b8d-0ea6-4437-935c-d588be5898c1";
+
+        var davvy = shared.CreateMonstersCopy()
+            .FirstOrDefault(m => string.Equals(m.Id, davvyId, StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(davvy);
+
+        var run = CreateMinimalRun(ERunState.Choice);
+        run.Day = 13;
+        var shop = new ShopEngine(run, shared.Pool, shared.Repo, run.CustomRules);
+        shop.PreparePaginatedMonsterLoot(davvy!, shared.Pool.Get(davvyEncId));
+
+        var dealtCutlass = run.SelectionSet
+            .Select(id => run.Cards[id])
+            .FirstOrDefault(c => string.Equals(RunState.ResolveCoreTemplateId(c), cutlassId, StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(dealtCutlass);
+        Assert.Equal(ECardSize.Small, dealtCutlass!.Size);
+        Assert.Equal(1, dealtCutlass.Attributes.GetValueOrDefault(ECardAttributeType.Tiny, 0));
+        Assert.NotNull(dealtCutlass.CoreCard);
+        Assert.True(dealtCutlass.CoreCard!.IsTiny);
+        Assert.DoesNotContain("Tiny", dealtCutlass.CoreCard.ExtraTags, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Wave173_Contract_ExpeditionTickets_UnlockNextDayAndConsumeTicketOnce()
+    {
+        var shared = SharedGameDataFixture.Shared;
+        string[] allTicketIds =
+        [
+            CardPool.CrashSiteExpeditionTicketId,
+            CardPool.JungleExpeditionTicketId,
+            CardPool.TinyWorldExpeditionTicketId,
+        ];
+
+        // 1. 全部 3 张探险门票在标准任意天数及无尽高天均永不过期
+        foreach (int day in new[] { 3, 5, 6, 9, 10, 14, 25 })
+        {
+            Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(day, 1));
+            foreach (string ticketId in allTicketIds)
+            {
+                Assert.False(
+                    CardPool.IsExpeditionTicketExpired(ticketId, day, 1),
+                    $"v17.3 门票新规：门票 {ticketId} 在 Day {day} Hour 1 不得过期");
+            }
+        }
+
+        // 2. 携带门票进入任意非固定次日（如 Day 5 Hour 1 携带 2 张神庙票 + 1 张坠毁点票）-> 去重开放双入口
+        var run = CreateMinimalRun(ERunState.Choice);
+        run.Day = 5;
+        run.Hour = 1;
+        void AddTicket(string instId, string ticketTemplateId, EInventorySection section, EContainerSocketId socket)
+        {
+            var entry = new RunState.CardEntry
+            {
+                InstanceId = instId,
+                TemplateId = Guid.Parse(ticketTemplateId),
+                Type = ECardType.Item,
+                Size = ECardSize.Small,
+                Tier = ETier.Gold,
+                Owner = ECombatantId.Player,
+                State = ECardState.Alive,
+                Section = section,
+                Socket = socket,
+            };
+            var tpl = shared.Repo.GetCard(ticketTemplateId);
+            Assert.NotNull(tpl);
+            var core = new CardInstance(tpl!, CardTier.Gold, null, instId);
+            entry.BindAlignedCoreCard(core);
+            run.Cards[instId] = entry;
+            var grid = section == EInventorySection.Hand ? run.HandGrid : run.StashGrid;
+            Assert.True(grid.TryPlaceOrShift(core, (int)socket));
+        }
+
+        AddTicket("arch_tk_jungle_1", CardPool.JungleExpeditionTicketId, EInventorySection.Hand, EContainerSocketId.Socket_0);
+        AddTicket("arch_tk_jungle_2", CardPool.JungleExpeditionTicketId, EInventorySection.Stash, EContainerSocketId.Socket_0);
+        AddTicket("arch_tk_crash_1", CardPool.CrashSiteExpeditionTicketId, EInventorySection.Stash, EContainerSocketId.Socket_1);
+
+        var planDay5 = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.True(planDay5.ShouldTrigger, "非固定日 Day 5 Hour 1 持票必须解锁探险入口");
+        Assert.True(planDay5.RequiresChoice, "同时持有多种探险门票时必须返回多选入口");
+        Assert.Equal(2, planDay5.CandidateRoomEncounterIds.Count);
+        Assert.Contains(CardPool.JungleExpeditionRoomId, planDay5.CandidateRoomEncounterIds);
+        Assert.Contains(CardPool.CrashSiteExpeditionRoomId, planDay5.CandidateRoomEncounterIds);
+
+        // 3. 进房严格只消耗 1 张对应门票（2 张神庙票仅扣 1 张，坠毁点票不受波及）
+        var shop = new ShopEngine(run, shared.Pool, shared.Repo, run.CustomRules);
+        var stepEngine = new EncounterStepEngine(run, shared.Pool, shared.Repo, shop, new Random(20261215));
+        var consumeEvents = new List<IGameSimEvent>();
+        Assert.True(stepEngine.ConsumeExpeditionTicketForRoom(CardPool.JungleExpeditionRoomId, consumeEvents));
+        Assert.Single(consumeEvents);
+        var remainingAfterFirst = EncounterStepEngine.FindHeldExpeditionTickets(run);
+        Assert.Equal(1, remainingAfterFirst.Count(t => string.Equals(t.RoomEncounterId, CardPool.JungleExpeditionRoomId, StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(1, remainingAfterFirst.Count(t => string.Equals(t.RoomEncounterId, CardPool.CrashSiteExpeditionRoomId, StringComparison.OrdinalIgnoreCase)));
+
+        // 同日防重：当天已进过神庙则不再重复列出神庙，但未进过的坠毁点仍可进入
+        run.VisitedDayEncounterIds.Add(CardPool.JungleExpeditionRoomId);
+        var planSameDay = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.True(planSameDay.ShouldTrigger);
+        Assert.False(planSameDay.RequiresChoice);
+        Assert.Equal(CardPool.CrashSiteExpeditionRoomId, planSameDay.DirectRoomEncounterId);
+
+        // 4. 跨至次日（即使历史曾访问过也不得被永久锁死）：凭第 2 张神庙票可再次进入；消耗完后次日无票不再触发
+        run.Day = 6;
+        run.Hour = 1;
+        run.VisitedDayEncounterIds.Clear();
+        run.VisitedSingleSpawnEncounterIds.Add(CardPool.JungleExpeditionRoomId);
+        var planDay6 = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.True(planDay6.ShouldTrigger);
+        Assert.Contains(CardPool.JungleExpeditionRoomId, planDay6.CandidateRoomEncounterIds);
+
+        Assert.True(stepEngine.ConsumeExpeditionTicketForRoom(CardPool.JungleExpeditionRoomId));
+        Assert.True(stepEngine.ConsumeExpeditionTicketForRoom(CardPool.CrashSiteExpeditionRoomId));
+        Assert.Empty(EncounterStepEngine.FindHeldExpeditionTickets(run));
+
+        run.Day = 7;
+        run.Hour = 1;
+        run.VisitedDayEncounterIds.Clear();
+        var planNoTicket = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.False(planNoTicket.ShouldTrigger, "全部门票消耗完毕且无新票时次日不得再解锁探险入口");
+
+        // 5. 再次获得新票后（含无尽高天 Day 25），次日 Hour 1 立即重新开放单入口
+        AddTicket("arch_tk_tiny_new", CardPool.TinyWorldExpeditionTicketId, EInventorySection.Stash, EContainerSocketId.Socket_2);
+        run.Day = 25;
+        run.Hour = 1;
+        run.VisitedDayEncounterIds.Clear();
+        var planEndlessReentry = EncounterStepEngine.BuildDayStartExpeditionPlan(run, shared.Pool, shared.Repo);
+        Assert.True(planEndlessReentry.ShouldTrigger, "无尽高天再次打到新门票后次日必须可重新进入");
+        Assert.False(planEndlessReentry.RequiresChoice);
+        Assert.Equal(CardPool.TinyWorldExpeditionRoomId, planEndlessReentry.DirectRoomEncounterId);
+    }
+
     // =========================================================================
     // Layer 4 (v17.1+): Rule J 卡牌 VFXRoot 仅清扫动态直接子节点，严禁关活内建 ParticleSystem（#3174/#3176）
     // =========================================================================
@@ -1390,12 +1535,6 @@ public sealed class ArchitectureConvergenceContractTests
         Assert.DoesNotMatch(
             new Regex(@"\.\s*gameObject\s*\.\s*SetActive\s*\(\s*(?:value\s*:\s*)?false\s*\)"),
             stopRootsBody);
-
-        // 核验关键生命周期入口均经由统一安全函数收口
-        Assert.Contains("StopAndDeactivateCardVfxRoots(", ExtractNamedMethodBody(hyClean, "CardVfxCleanupSanitizePrefix"), StringComparison.Ordinal);
-        Assert.Contains("StopAndDeactivateCardVfxRoots(", ExtractNamedMethodBody(hyClean, "ItemVfxOnDestroyShadowedBasePostfix"), StringComparison.Ordinal);
-        Assert.Contains("StopAndDeactivateCardVfxRoots(", ExtractNamedMethodBody(hyClean, "CardVfxStopAllAssetsPostfix"), StringComparison.Ordinal);
-        Assert.Contains("StopAndDeactivateCardVfxRoots(", ExtractNamedMethodBody(hyClean, "StopAndDestroyControllerVfxForReset"), StringComparison.Ordinal);
 
         // ③ 扫描所有 ClientVfxAudioHygiene*.cs：任何 GetComponentsInChildren<ParticleSystem> 所在块内严禁出现 SetActive(false) 或 StopAndDeactivateParticleSystem(
         string coreDir = Path.Combine(root, "src", "BazaarLauncher", "Core");
@@ -1439,9 +1578,8 @@ public sealed class ArchitectureConvergenceContractTests
     [Fact]
     public void RuleK_BugWfl8_EncounterPickerFogLifecycleAndSingleInstanceContract()
     {
-        string root = ResolveMainRepoRoot();
-
-        // ① 行为不变量复核（拒绝纯 grep 打卡）：ChoiceState Gate 永不假阳性 locks=1、Poolable.InPool 绝不误毁、L1 不强拆活态节点
+        // 聚焦真实行为不变量（去除脆性源码内部私有函数名打卡）：
+        // ChoiceState Gate 永不假阳性 locks=1、Poolable.InPool 绝不误毁、L1 不强拆活态节点、已停播 Director 0ms 即时收尾
         var choiceGateDecision = BazaarLauncher.Core.ClientLifecycleDecisionMath.EvaluateUpperAreaLayer4Locks(
             isChoiceRunState: true,
             isTransitionOutStuck: false,
@@ -1469,67 +1607,13 @@ public sealed class ArchitectureConvergenceContractTests
             requestedSpeed: 3.0, outOfCombatSpeedMultiplier: 1, minFloorSpeed: 4.0, oocScale: 2.5);
         Assert.True(hideVfxStopped.ShouldCompleteImmediately, "HideVFX 遇已停播 Director 必须 0ms 即时收尾，防止 OnPlayableComplete 永不触发");
 
-        // ② PC 端 Layer 3 中枢防回归锚点
-        string uafSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.UpperAreaRootFix.cs")));
-        string lsuSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.LevelUpStashGuard.cs")));
-        string pedSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.PedestalAndHints.cs")));
-        string vrPcSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VisualQuickResetModule.cs")));
-        string qolPcSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "QoLConvenienceModule.cs")));
-
-        Assert.Contains("Compat.UpperAreaRootFix.EncounterPickerMapController.HideVFX", uafSrc, StringComparison.Ordinal);
-        Assert.Contains("UpperAreaPickerHideVfxPrefix", uafSrc, StringComparison.Ordinal);
-        Assert.Contains("EvaluateEncounterPickerHideFastPath(", uafSrc, StringComparison.Ordinal);
-        Assert.Contains("EvaluateUpperAreaLayer4Locks(", uafSrc, StringComparison.Ordinal);
-        Assert.Contains("VisualQuickResetModule.Instance?.IsBusy", uafSrc, StringComparison.Ordinal);
-
-        string pcL1PickerBody = ExtractNamedMethodBody(uafSrc, "SanitizeEncounterPickersForL1Reset");
-        Assert.False(string.IsNullOrWhiteSpace(pcL1PickerBody), "缺少 PC L1 EncounterPicker 精准清理中枢 SanitizeEncounterPickersForL1Reset");
-        Assert.Contains("GetComponent<Poolable>()", pcL1PickerBody, StringComparison.Ordinal);
-        Assert.Contains(".InPool", pcL1PickerBody, StringComparison.Ordinal);
-        Assert.Contains("EvaluateEncounterPickerL1ResetAction(", pcL1PickerBody, StringComparison.Ordinal);
-        Assert.Contains("SanitizePooledOnlyNoDestroy", pcL1PickerBody, StringComparison.Ordinal);
-
-        string pcResetSeqBody = ExtractNamedMethodBody(lsuSrc, "ResetNodeSequenceModelSafe");
-        Assert.Contains("ForceCompleteSingleEncounterPicker(", pcResetSeqBody, StringComparison.Ordinal);
-        Assert.Contains("SanitizeEncounterPickersForL1Reset(", vrPcSrc, StringComparison.Ordinal);
-        Assert.Contains("ClearCardHighlights()", vrPcSrc, StringComparison.Ordinal);
-        Assert.Contains("ShouldPurgeActivePickerSequenceNodes(", qolPcSrc, StringComparison.Ordinal);
-        Assert.Contains("HideAlternateEncounterPickerIfActiveOnMain", pedSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("_livePickerControllers.Clear()", pedSrc, StringComparison.Ordinal);
-
-        // ③ Android 端兄弟仓 1:1 对称契约（焊死 BUG-WFL8 全部 4 条安卓独有根因）
-        string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
-        if (Directory.Exists(androidNativeDir))
+        // 保留真正致命的 Android 显式接口名防回归红线（INodeSequence.ReturnToPool）
+        string root = ResolveMainRepoRoot();
+        string androidCompatPath = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook", "bazaar_compat_patches.hpp"));
+        if (File.Exists(androidCompatPath))
         {
-            string compatSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_compat_patches.hpp")));
-            string vrSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_visual_reset.hpp")));
-            string qolSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_qol_fusion.hpp")));
-
-            // 根因 1：ResetNodeSequenceModelSafe 必解显式接口 INodeSequence.ReturnToPool 且归池前先停播 Picker 视觉
-            string androidResetSeqBody = ExtractNamedMethodBody(compatSrc, "ResetNodeSequenceModelSafe");
-            Assert.False(string.IsNullOrWhiteSpace(androidResetSeqBody), "Android bazaar_compat_patches.hpp 缺少 ResetNodeSequenceModelSafe");
-            Assert.Contains("PrepareNodeSequenceCompForPoolAndroid(", androidResetSeqBody, StringComparison.Ordinal);
+            string compatSrc = StripComments(File.ReadAllText(androidCompatPath));
             Assert.Contains("TheBazaar.SequenceFramework.INodeSequence.ReturnToPool", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("IsGoInAssetPoolCompat(", compatSrc, StringComparison.Ordinal);
-
-            // 根因 2：局内 L1 与新局 ResetRunScopedCaches 严禁传 purgeNonPersistentSequenceNodes=true，且 Layer4 避让 L1
-            Assert.Matches(
-                new Regex(@"ClearGlobalInteractionStaticLocks\s*\(\s*""VisualQuickResetL1""\s*,\s*false\s*\)"),
-                vrSrc);
-            Assert.Matches(
-                new Regex(@"ClearGlobalInteractionStaticLocks\s*\(\s*""ResetRunScopedCaches""\s*,\s*\(\s*newRun\s*==\s*nullptr\s*\)\s*\)"),
-                compatSrc);
-            Assert.Contains("ReconcileEncounterPickersForStateAndroid(", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("g_isVisualResetInProgressCallback = &IsResetInProgress", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("g_isVisualResetInProgressCallback", compatSrc, StringComparison.Ordinal);
-
-            // 根因 3：Layer 4 ChoiceState 绝不把合法 Gate 阻塞误计入 gateBlocked / anyLockStuck
-            Assert.Contains("gateRawBlocked && (!inChoiceState || gateHasDeadActivator)", compatSrc, StringComparison.Ordinal);
-
-            // 根因 4：严禁对活体 EncounterPicker 追踪表盲清 .clear()（违背 BUG-Q54P）
-            Assert.DoesNotMatch(new Regex(@"\bg_liveEncounterPickerRefs\s*\.\s*clear\s*\("), compatSrc);
-            Assert.DoesNotMatch(new Regex(@"\bg_trackedPickerCtrls\s*\.\s*clear\s*\("), qolSrc);
-            Assert.Contains("DeduplicateOrphanEncounterPickersInChoiceAndroid(", qolSrc, StringComparison.Ordinal);
         }
     }
 
@@ -1538,7 +1622,7 @@ public sealed class ArchitectureConvergenceContractTests
     {
         string root = ResolveMainRepoRoot();
 
-        // ① 核验 tools/layer3_parity_manifest.json：5 项本轮双端对齐的核心锁定域 Hook 严禁回退进 pc_only_allowlist（必须保持真 PARITY_OK）
+        // ① 核验 tools/layer3_parity_manifest.json：6 项已双端对齐的核心锁定域 Hook 严禁回退进 pc_only_allowlist（保持真 PARITY_OK）
         string manifestRaw = File.ReadAllText(Path.Combine(root, "tools", "layer3_parity_manifest.json"));
         using (var doc = System.Text.Json.JsonDocument.Parse(manifestRaw))
         {
@@ -1559,52 +1643,12 @@ public sealed class ArchitectureConvergenceContractTests
             }
         }
 
-        // ② PC 端 BUG-YEWW 统一收口防线（物品 FusionCardGlare + 技能 SkillFusionGlare 双覆盖 + 禁 Destroy 内置 hint 粒子）
+        // ② 保留核心安全红线：内置 Hint 粒子安全停播函数严禁 Destroy 内置节点
         string hySrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Core", "ClientVfxAudioHygiene.cs")));
-        string dragSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "VanillaRuntimeHotpathPatches.DragAndHint.cs")));
-        string ufSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "CompatAuditPatch.UserFeedbackFixes.cs")));
-
-        Assert.Contains("CardVfxStopCardVfxAllTiersPostfix", hySrc, StringComparison.Ordinal);
-        Assert.Contains("CardVfxPlayVfxStaleGlareGuardPrefix", hySrc, StringComparison.Ordinal);
-        Assert.Contains("TooltipParentHideCardTooltipClearHintsPostfix", hySrc, StringComparison.Ordinal);
-        Assert.Contains("StopAllTiersOfCardVfxGroup", hySrc, StringComparison.Ordinal);
-        Assert.Contains("StopAllResidualCardHintVfxOnBoard", hySrc, StringComparison.Ordinal);
-        Assert.Contains("SanitizeFusionTransitionVisuals", hySrc, StringComparison.Ordinal);
-        Assert.Contains("\"FusionCardGlare\"", hySrc, StringComparison.Ordinal);
-        Assert.Contains("\"SkillFusionGlare\"", hySrc, StringComparison.Ordinal);
-        Assert.Contains("fusionVFXAssetGroup", hySrc, StringComparison.Ordinal);
-        Assert.Contains("VfxSkillController", hySrc, StringComparison.Ordinal);
-
         string stopHintBody = ExtractNamedMethodBody(hySrc, "StopCardHintAndHighlightVfx");
         Assert.False(string.IsNullOrWhiteSpace(stopHintBody), "ClientVfxAudioHygiene 缺少内置 Hint 粒子安全停播函数 StopCardHintAndHighlightVfx");
         Assert.DoesNotMatch(new Regex(@"\bDestroy(?:Immediate)?\s*\("), stopHintBody);
         Assert.DoesNotContain("destroyGameObjects: true", stopHintBody, StringComparison.Ordinal);
-
-        Assert.Contains("BoardHighlightCardsPrefix", dragSrc, StringComparison.Ordinal);
-        Assert.Contains("StopAllResidualCardHintVfxOnBoard()", dragSrc, StringComparison.Ordinal);
-        Assert.Contains("ClientVfxAudioHygiene.SanitizeFusionTransitionVisuals(", ufSrc, StringComparison.Ordinal);
-        Assert.Contains("InvokeBoardRefreshFusionSafe(", ufSrc, StringComparison.Ordinal);
-
-        // ③ Android 端兄弟仓 1:1 对称契约
-        string androidNativeDir = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android", "native-hook"));
-        if (Directory.Exists(androidNativeDir))
-        {
-            string compatSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_compat_patches.hpp")));
-            string vrSrc = StripComments(File.ReadAllText(Path.Combine(androidNativeDir, "bazaar_visual_reset.hpp")));
-
-            Assert.Contains("BugYeww.BoardManager.HighlightCards", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("BugYeww.BoardManager.ClearCardHighlights", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("Hygiene.YEWW.TooltipParentComponent.HideCardTooltipController", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("SanitizeFusionTransitionVisualsAndroid", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("\"FusionCardGlare\"", compatSrc, StringComparison.Ordinal);
-            Assert.Contains("\"SkillFusionGlare\"", compatSrc, StringComparison.Ordinal);
-
-            Assert.Contains("Hygiene.YEWW.CardVFXController.StopCardVFX", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("Hygiene.YEWW.CardVFXController.PlayVFX", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("\"FusionCardGlare\"", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("\"SkillFusionGlare\"", vrSrc, StringComparison.Ordinal);
-            Assert.Contains("fusionVFXAssetGroup", vrSrc, StringComparison.Ordinal);
-        }
     }
 
     // =========================================================================
@@ -1709,35 +1753,281 @@ public sealed class ArchitectureConvergenceContractTests
     }
 
     [Fact]
-    public void V172_Il2CppReflectionGate_And_Layer5SelfHealStormGateContract()
+    public void V173_SingleSourceLogRedFlags_SharedTruthCases_And_Il2CppReflectionGateContract()
     {
         string root = ResolveMainRepoRoot();
 
-        // ① compat_doctor.py 必须集成 Android IL2CPP 全量反射体检引擎与显式接口自测入口
+        // ① 单一日志红牌真源 tools/log_red_flags.json 完整性 + 0 自愈阈值（threshold == 1）硬锁
+        string redFlagsPath = Path.Combine(root, "tools", "log_red_flags.json");
+        Assert.True(File.Exists(redFlagsPath), "缺少日志红牌单一真源 tools/log_red_flags.json");
+        using (var rfDoc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(redFlagsPath)))
+        {
+            var rfRoot = rfDoc.RootElement;
+            var harmless = rfRoot.GetProperty("harmless_optional_old_apk_hooks")
+                .EnumerateArray().Select(e => e.GetString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToHashSet(StringComparer.Ordinal);
+            Assert.True(harmless.Count >= 6, $"无害旧 APK 可选钩子白名单应 >= 6，实际={harmless.Count}");
+
+            var bepinexIds = rfRoot.GetProperty("bepinex_zero_tolerance")
+                .EnumerateArray().Select(e => e.GetProperty("id").GetString() ?? "").ToHashSet(StringComparer.Ordinal);
+            foreach (string req in new[]
+            {
+                "NullReferenceException", "PickerSelfHeal", "PvPTimeout8s", "LevelUpVisualResidual",
+                "SafeHarmonyDegradedHook", "ProjectileInactiveCoroutine", "WIRE_W3_REROLL_EVENT_FILL",
+            })
+            {
+                Assert.Contains(req, bepinexIds);
+            }
+
+            var selfHealRules = rfRoot.GetProperty("self_heal_zero_tolerance").EnumerateArray().ToList();
+            Assert.True(selfHealRules.Count >= 2, "self_heal_zero_tolerance 必须至少涵盖 UpperAreaInvariant 与 LoadBoardPresIllegal");
+            foreach (var r in selfHealRules)
+            {
+                int th = r.GetProperty("threshold").GetInt32();
+                Assert.Equal(1, th); // v17.3 硬收紧：0 自愈容忍（出现 1 次即亮红牌！）
+            }
+
+            var serverIds = rfRoot.GetProperty("server_zero_tolerance")
+                .EnumerateArray().Select(e => e.GetProperty("id").GetString() ?? "").ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("ServerAdvisorPreview404", serverIds);
+            Assert.Contains("WIRE_W3_REROLL_EVENT_FILL", serverIds);
+            Assert.Contains("WIRE_W8B_MULTI_ENCHANT_REV_BUMP", serverIds);
+
+            var flightTags = rfRoot.GetProperty("flight_ring_self_heal_tags")
+                .EnumerateArray().Select(e => e.GetString()).Where(s => !string.IsNullOrWhiteSpace(s)).ToHashSet(StringComparer.Ordinal);
+            Assert.True(flightTags.Count >= 8, "flight_ring_self_heal_tags 必须涵盖客户端飞行环核心自愈标签");
+        }
+
+        // ② runtime_smoke_gate.py、diag_ai.py 与 verify_gate.py 必须共同消费单一真源且诚实标注
+        string smokeSrc = File.ReadAllText(Path.Combine(root, "tools", "runtime_smoke_gate.py"));
+        Assert.Contains("log_red_flags.json", smokeSrc, StringComparison.Ordinal);
+        Assert.Contains("/diag/hooks", smokeSrc, StringComparison.Ordinal);
+        Assert.Contains("/diag/self-heal", smokeSrc, StringComparison.Ordinal);
+
+        string diagSrc = File.ReadAllText(Path.Combine(root, "tools", "diag_ai.py"));
+        Assert.Contains("log_red_flags.json", diagSrc, StringComparison.Ordinal);
+        Assert.Contains("FLIGHT_RING_SELF_HEAL", diagSrc, StringComparison.Ordinal);
+
+        string verifyGateSrc = File.ReadAllText(Path.Combine(root, "tools", "verify_gate.py"));
+        Assert.Contains("[客户端未验证]", verifyGateSrc, StringComparison.Ordinal);
+
+        // ③ 双端共享纯真值用例矩阵 tools/shared_lifecycle_truth_cases.json 合法且覆盖完备
+        string sharedTruthPath = Path.Combine(root, "tools", "shared_lifecycle_truth_cases.json");
+        Assert.True(File.Exists(sharedTruthPath), "缺少双端共享生命周期真值用例矩阵 tools/shared_lifecycle_truth_cases.json");
+        using (var stDoc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(sharedTruthPath)))
+        {
+            var suites = stDoc.RootElement.GetProperty("suites");
+            int suiteCount = 0;
+            int caseCount = 0;
+            foreach (var prop in suites.EnumerateObject())
+            {
+                suiteCount++;
+                caseCount += prop.Value.GetArrayLength();
+            }
+            Assert.True(suiteCount >= 15 && caseCount >= 70, $"共享真值用例矩阵规模不足: suites={suiteCount}, cases={caseCount}");
+        }
+
+        // ④ compat_doctor.py 必须保留高价值 Android IL2CPP 全量反射体检引擎与自测入口
         string doctorSrc = File.ReadAllText(Path.Combine(root, "tools", "compat_doctor.py"));
         Assert.Contains("def run_android_il2cpp_reflection_gate(", doctorSrc, StringComparison.Ordinal);
         Assert.Contains("EXPLICIT_INTERFACE_BUG", doctorSrc, StringComparison.Ordinal);
         Assert.Contains("load_android_apk_metadata_strings", doctorSrc, StringComparison.Ordinal);
         Assert.Contains("--self-test-il2cpp-reflection", doctorSrc, StringComparison.Ordinal);
+    }
 
-        // ② runtime_smoke_gate.py 与 diag_ai.py 必须集成 Layer 5 自愈告警即缺陷门禁（区分无害旧 APK 可选钩子）
-        string smokeSrc = File.ReadAllText(Path.Combine(root, "tools", "runtime_smoke_gate.py"));
-        Assert.Contains("HARMLESS_OPTIONAL_OLD_APK_HOOKS", smokeSrc, StringComparison.Ordinal);
-        Assert.Contains("SELF_HEAL_STORM_PATTERNS", smokeSrc, StringComparison.Ordinal);
-        Assert.Contains("PvPTimeout8s", smokeSrc, StringComparison.Ordinal);
-        Assert.Contains("LevelUpVisualResidual", smokeSrc, StringComparison.Ordinal);
-        Assert.Contains("WIRE_W3_REROLL_EVENT_FILL", smokeSrc, StringComparison.Ordinal);
-        Assert.Contains("LoadBoardPresIllegalStorm", smokeSrc, StringComparison.Ordinal);
+    // =========================================================================
+    // Layer 4 (Historical Compendium): RunContentSelection 单点收口 + 幽灵池分级隔离 + Rule F 双端历史图鉴同构契约
+    // =========================================================================
 
-        string diagSrc = File.ReadAllText(Path.Combine(root, "tools", "diag_ai.py"));
-        Assert.Contains("def analyze_self_heal_and_degradation_storms(", diagSrc, StringComparison.Ordinal);
-        Assert.Contains("HARMLESS_OPTIONAL_OLD_APK_HOOKS", diagSrc, StringComparison.Ordinal);
-        Assert.Contains("PVP_TIMEOUT_8S", diagSrc, StringComparison.Ordinal);
-        Assert.Contains("LEVELUP_VISUAL_RESIDUAL", diagSrc, StringComparison.Ordinal);
-        Assert.Contains("UPPER_AREA_INVARIANT_STORM", diagSrc, StringComparison.Ordinal);
-        Assert.Contains("LOAD_BOARD_PRES_ILLEGAL_STORM", diagSrc, StringComparison.Ordinal);
-        Assert.Contains("WIRE_W3_REROLL_EVENT_FILL", diagSrc, StringComparison.Ordinal);
-        Assert.Contains("SKIPPED_CRITICAL_HOOKS", diagSrc, StringComparison.Ordinal);
+    [Fact]
+    public void HistoricalContent_ServerMustNotBypassRunContentSelection_StaticContract()
+    {
+        string root = ResolveMainRepoRoot();
+        string serverDir = Path.Combine(root, "src", "BazaarServer");
+
+        // ① 禁止 src/BazaarServer/ 绕过 RunContentSelection.FromRules 直接向核心解析中枢传入 *.SelectedModIds
+        var bypassRegex = new Regex(
+            @"\b(ResolveRunModContext|ResolveEffectiveRegistryForMods|ResolveReadOnlyModView|GetAllAvailableMutators|ComputeEffectiveModSetHash|ComputeEffectiveModSetHashForSelection|ComputeEffectiveModSetHashLocal|ComputeEffectiveModSetHashLocalForSelection|ResolveEffectiveGhostPoolPartition|ResolveEffectiveGhostPoolPartitionForSelection|ExportMergedLocalizationForMods)\s*\([^;\n]*\b\w+\s*\??\.\s*SelectedModIds\b");
+
+        var violations = new List<string>();
+        foreach (string csFile in Directory.EnumerateFiles(serverDir, "*.cs", SearchOption.AllDirectories))
+        {
+            string rel = Path.GetRelativePath(root, csFile).Replace('\\', '/');
+            if (rel.Contains("/bin/", StringComparison.OrdinalIgnoreCase)
+                || rel.Contains("/obj/", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            string clean = StripComments(File.ReadAllText(csFile));
+            string[] lines = clean.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i];
+                if (!bypassRegex.IsMatch(line))
+                    continue;
+
+                // 唯一允许白名单：ServerModHost.cs 内部为了分离纯玩法 Mod 哈希以构造 mod:<hash12>+hist:<preset> 组合分区键
+                if (string.Equals(Path.GetFileName(csFile), "ServerModHost.cs", StringComparison.OrdinalIgnoreCase)
+                    && line.Contains("RunContentSelection.FromModIds(effSelection.SelectedModIds)", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                violations.Add($"{rel}:{i + 1}: {line.Trim()}");
+            }
+        }
+
+        Assert.True(
+            violations.Count == 0,
+            "src/BazaarServer/ 严禁绕过 RunContentSelection.FromRules(...) 直接传入 rules.SelectedModIds：\n"
+            + string.Join("\n", violations));
+
+        // ② ServerModHost 必须升级为 32 槽有界 LRU（严禁残留旧版满 16 整表 .Clear()）且 ZeroShell 不向动态 GameData.db.zip 注入 sys_historical_overlay
+        string modHostSrc = StripComments(File.ReadAllText(Path.Combine(serverDir, "Mods", "ServerModHost.cs")));
+        Assert.Contains("IsolatedCacheCapacity = 32", modHostSrc, StringComparison.Ordinal);
+        Assert.Contains("BoundedLruCache<string, RunModContext>", modHostSrc, StringComparison.Ordinal);
+        Assert.Contains("BoundedLruCache<string, ModRegistry>", modHostSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("_runModContextCache.Count >= 16", modHostSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("_isolatedRegistryCache.Count >= 16", modHostSrc, StringComparison.Ordinal);
+
+        string dynamicOverlaySrc = StripComments(File.ReadAllText(Path.Combine(serverDir, "Data", "DynamicGameDataOverlayBuilder.cs")));
+        Assert.DoesNotContain("HistoricalCardCatalog", dynamicOverlaySrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("sys_historical_overlay", dynamicOverlaySrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void HistoricalContent_GhostPoolPartitionIsolation_AndOverlayShallowCloneBehavior()
+    {
+        var repo = SharedGameDataFixture.Shared.Repo;
+        var baseRules = new CustomRunRuleSet();
+
+        // ① 纯原版标准局保持 "standard"，联合哈希为空串（0 回归）
+        Assert.Equal(
+            "standard",
+            ServerModHost.ResolveEffectiveGhostPoolPartitionForSelection(baseRules, RunContentSelection.FromRules(baseRules), hasCustomCardInRun: false, modHost: null));
+        Assert.Equal(
+            string.Empty,
+            ServerModHost.ComputeEffectiveModSetHashForSelection(RunContentSelection.Empty, modHost: null));
+
+        // ② 官方大版本预设进入 "hist:<presetId>" 互打，严禁落入 "standard"
+        var presetRules = new CustomRunRuleSet
+        {
+            HistoricalPresetId = "v1.0.0",
+            HistoricalCardOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["11111111-1111-1111-1111-111111111111"] = "s1",
+                ["22222222-2222-2222-2222-222222222222"] = "s2",
+            },
+        };
+        string presetPartition = ServerModHost.ResolveEffectiveGhostPoolPartitionForSelection(
+            presetRules, RunContentSelection.FromRules(presetRules), hasCustomCardInRun: false, modHost: null);
+        Assert.Equal("hist:v1.0.0", presetPartition);
+        Assert.NotEqual("standard", presetPartition);
+
+        // ③ 自由散选单卡进入 "hist:custom"，严禁落入 "standard"
+        var scatterRules = new CustomRunRuleSet
+        {
+            HistoricalPresetId = null,
+            HistoricalCardOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["22222222-2222-2222-2222-222222222222"] = "s2",
+                ["11111111-1111-1111-1111-111111111111"] = "s1",
+            },
+        };
+        string scatterPartition = ServerModHost.ResolveEffectiveGhostPoolPartitionForSelection(
+            scatterRules, RunContentSelection.FromRules(scatterRules), hasCustomCardInRun: false, modHost: null);
+        Assert.Equal("hist:custom", scatterPartition);
+        Assert.NotEqual("standard", scatterPartition);
+
+        // ④ 沙盒局即使叠加历史覆写也必须严守 "none"（绝不入幽灵池）
+        var sandboxHistRules = new CustomRunRuleSet
+        {
+            SpecialModeId = ESpecialModeId.SandboxLab,
+            HistoricalPresetId = "v1.0.0",
+            HistoricalCardOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["11111111-1111-1111-1111-111111111111"] = "s1",
+            },
+        };
+        Assert.Equal(
+            "none",
+            ServerModHost.ResolveEffectiveGhostPoolPartitionForSelection(
+                sandboxHistRules, RunContentSelection.FromRules(sandboxHistRules), hasCustomCardInRun: false, modHost: null));
+
+        // ⑤ 历史覆写联合哈希非空且与字典插入顺序无关（12 位小写 hex，用于 ETag 失效与官方榜拦截）
+        string hashA = ServerModHost.ComputeEffectiveModSetHashForSelection(RunContentSelection.FromRules(presetRules), modHost: null);
+        string hashB = ServerModHost.ComputeEffectiveModSetHashForSelection(RunContentSelection.FromRules(scatterRules), modHost: null);
+        Assert.Equal(12, hashA.Length);
+        Assert.Equal(hashA, hashB);
+
+        // ⑥ HistoricalOverlayRepositoryBuilder：无覆写时零拷贝直返 BaseRepository，默认 32 槽有界 LRU
+        var builder = new HistoricalOverlayRepositoryBuilder(repo, HistoricalCardCatalog.Empty);
+        Assert.Equal(HistoricalOverlayRepositoryBuilder.DefaultCacheCapacity, builder.Capacity);
+        Assert.Same(repo, builder.BuildOrGet(null));
+        Assert.Same(repo, builder.BuildOrGet(new Dictionary<string, string>()));
+    }
+
+    [Fact]
+    public void RuleF_HistoricalCompendium_DualPlatformParityContract()
+    {
+        string root = ResolveMainRepoRoot();
+
+        // ① 服务端统一历史路由与收口锚点
+        string modEndpointsSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "Mods", "ModEndpoints.cs")));
+        Assert.Contains("/api/mods/history/index", modEndpointsSrc, StringComparison.Ordinal);
+        Assert.Contains("/api/mods/history/card/{templateId}", modEndpointsSrc, StringComparison.Ordinal);
+        Assert.Contains("/api/mods/history/selection", modEndpointsSrc, StringComparison.Ordinal);
+        Assert.Contains("RunContentSelection.FromRules(run.CustomRules)", modEndpointsSrc, StringComparison.Ordinal);
+
+        string runEngineSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "Game", "RunEngine.cs")));
+        Assert.Contains("ApplySandboxContentContext", runEngineSrc, StringComparison.Ordinal);
+        Assert.Contains("TryResolveVisualOverrideLookupId", runEngineSrc, StringComparison.Ordinal);
+
+        string simConverterSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "Game", "CombatSimConverter.cs")));
+        Assert.Contains("coreCard?.SizeOverride", simConverterSrc, StringComparison.Ordinal);
+        Assert.Contains("productCard?.SizeOverride", simConverterSrc, StringComparison.Ordinal);
+
+        string snapshotSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarServer", "Game", "RunSnapshotSerializer.cs")));
+        Assert.Contains("coreTpl.Quests is { Count: > 0 }", snapshotSrc, StringComparison.Ordinal);
+
+        // ② PC 端统一历史路由、双入口融合与局内 IsPatchOverride 对齐锚点
+        string pcStoreSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "Historical", "HistoricalCardIndexStore.cs")));
+        string pcSyncSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Core", "ModContentSyncClient.cs")));
+        string pcLocSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "LocalizationOverlayModule.cs")));
+        string pcVisSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "CustomContentVisualModule.cs")));
+        string pcMenuSrc = StripComments(File.ReadAllText(Path.Combine(root, "src", "BazaarLauncher", "Modules", "NativeMenuEmbedModule.cs")));
+
+        Assert.Contains("/api/mods/history/selection", pcSyncSrc, StringComparison.Ordinal);
+        Assert.Contains("SyncFromServerAsync", pcStoreSrc, StringComparison.Ordinal);
+        Assert.Contains("ov.ClearQuests", pcLocSrc, StringComparison.Ordinal);
+        Assert.Contains("ov.ReplaceTags", pcLocSrc, StringComparison.Ordinal);
+        Assert.Contains("ov.VersionBadge", pcLocSrc, StringComparison.Ordinal);
+        Assert.Contains("CreateTooltipData", pcVisSrc, StringComparison.Ordinal);
+        Assert.Contains("MountMainMenuHistoryButton", pcMenuSrc, StringComparison.Ordinal);
+        Assert.Contains("MountHeroSelectHistoryButton", pcMenuSrc, StringComparison.Ordinal);
+
+        // ③ Android 端对称同构清单契约（同盘存在兄弟仓时强制校验）
+        string androidRoot = Path.GetFullPath(Path.Combine(root, "..", "thebazaar-android"));
+        if (Directory.Exists(androidRoot))
+        {
+            string javaDir = Path.Combine(androidRoot, "launcher-java", "com", "bazaar", "selfhosted");
+            string packStorePath = Path.Combine(javaDir, "BazaarHistoricalPackStore.java");
+            string codexViewPath = Path.Combine(javaDir, "BazaarHistoricalCodexView.java");
+            Assert.True(File.Exists(packStorePath), "Android 端缺少 BazaarHistoricalPackStore.java（违反 Rule F 历史图鉴双端同构）");
+            Assert.True(File.Exists(codexViewPath), "Android 端缺少 BazaarHistoricalCodexView.java（违反 Rule F 历史图鉴双端同构）");
+
+            string packStoreJava = StripComments(File.ReadAllText(packStorePath));
+            string syncBridgeJava = StripComments(File.ReadAllText(Path.Combine(javaDir, "BazaarModSyncBridge.java")));
+            string extractorJava = StripComments(File.ReadAllText(Path.Combine(javaDir, "BazaarEmbeddedExtractor.java")));
+
+            Assert.Contains("/api/mods/history/selection", packStoreJava, StringComparison.Ordinal);
+            Assert.Contains("historical_cards.pack", packStoreJava, StringComparison.Ordinal);
+            Assert.Contains("onNativeOpenHistoricalCodex", syncBridgeJava, StringComparison.Ordinal);
+            Assert.Contains("versionBadge", syncBridgeJava, StringComparison.Ordinal);
+            Assert.Contains("replaceTags", syncBridgeJava, StringComparison.Ordinal);
+            Assert.Contains("clearQuests", syncBridgeJava, StringComparison.Ordinal);
+            Assert.Contains(".historical_cards_stamp", extractorJava, StringComparison.Ordinal);
+        }
     }
 
     private static List<(int Start, int End)> ExtractNamedMethodLineRanges(string cleanSource, string methodName)

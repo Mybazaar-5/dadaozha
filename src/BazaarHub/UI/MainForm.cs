@@ -90,8 +90,8 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
+        SuspendLayout();
         _cloudSaveService = new CloudSaveSyncService(_saveTransferHttp);
-        AutoScaleMode = AutoScaleMode.Dpi;
         Text = $"大盗扎自建服启动器 · BazaarHub v{LauncherConstants.HubVersion}";
         (_brandIconBitmap, _appWindowIcon) = LoadEmbeddedBrandIcons();
         if (_appWindowIcon != null)
@@ -99,8 +99,8 @@ public sealed class MainForm : Form
             Icon = _appWindowIcon;
         }
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(1060, 680);
-        Size = new Size(1240, 780);
+        MinimumSize = new Size(960, 600);
+        Size = new Size(1220, 760);
         BackColor = HubTheme.BgWindow;
         ForeColor = HubTheme.TextPrimary;
         Font = HubTheme.FontBody;
@@ -117,7 +117,7 @@ public sealed class MainForm : Form
             Margin = new Padding(0)
         };
         HubTheme.EnableDoubleBuffer(mainSplit);
-        mainSplit.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 236));
+        mainSplit.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 240));
         mainSplit.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         // ── 1. 左侧黑曜石现代导航栏 ──────────────────────────────────────
@@ -175,18 +175,33 @@ public sealed class MainForm : Form
         var footerWrap = new Panel
         {
             Dock = DockStyle.Bottom,
-            Height = 114,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             BackColor = HubTheme.BgSidebar,
             Padding = new Padding(12, 8, 12, 12)
         };
         var footerCard = new GoldCardPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             CornerRadius = 10,
             CardBackColor = ColorTranslator.FromHtml("#10141D"),
             CardTopColor = ColorTranslator.FromHtml("#141925"),
             Padding = new Padding(12, 10, 12, 10)
         };
+
+        var footerStack = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 3,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+        footerStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
         _lblSidebarMode = new Label
         {
@@ -195,8 +210,8 @@ public sealed class MainForm : Form
             ForeColor = HubTheme.GoldLight,
             BackColor = Color.Transparent,
             Dock = DockStyle.Top,
-            Height = 20,
-            AutoEllipsis = true
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 4)
         };
         _lblSidebarGame = new Label
         {
@@ -205,8 +220,8 @@ public sealed class MainForm : Form
             ForeColor = HubTheme.TextSecondary,
             BackColor = Color.Transparent,
             Dock = DockStyle.Top,
-            Height = 20,
-            AutoEllipsis = true
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 6)
         };
         var lblVersionFooter = new Label
         {
@@ -214,12 +229,14 @@ public sealed class MainForm : Form
             Font = HubTheme.FontCaption,
             ForeColor = HubTheme.TextMuted,
             BackColor = Color.Transparent,
-            Dock = DockStyle.Bottom,
-            Height = 16
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            Margin = new Padding(0)
         };
-        footerCard.Controls.Add(lblVersionFooter);
-        footerCard.Controls.Add(_lblSidebarGame);
-        footerCard.Controls.Add(_lblSidebarMode);
+        footerStack.Controls.Add(_lblSidebarMode, 0, 0);
+        footerStack.Controls.Add(_lblSidebarGame, 0, 1);
+        footerStack.Controls.Add(lblVersionFooter, 0, 2);
+        footerCard.Controls.Add(footerStack);
         footerWrap.Controls.Add(footerCard);
 
         // 侧边栏社区与自愿赞助快捷入口（固定位于底部状态卡正上方，全页面常驻可见）
@@ -228,7 +245,8 @@ public sealed class MainForm : Form
         var communityWrap = new Panel
         {
             Dock = DockStyle.Bottom,
-            Height = 88,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             BackColor = HubTheme.BgSidebar,
             Padding = new Padding(12, 4, 12, 4)
         };
@@ -299,15 +317,17 @@ public sealed class MainForm : Form
         };
         HubTheme.EnableDoubleBuffer(rightArea);
         rightArea.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        rightArea.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+        rightArea.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         rightArea.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        // 顶部全局状态条
+        // 顶部全局状态条（弹性高度，支持 100%~250% 高 DPI 零裁切）
         var topBar = new Panel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             BackColor = HubTheme.Surface0,
-            Padding = new Padding(22, 0, 22, 0),
+            Padding = new Padding(18, 10, 18, 10),
             Margin = new Padding(0)
         };
         HubTheme.EnableDoubleBuffer(topBar);
@@ -319,7 +339,9 @@ public sealed class MainForm : Form
 
         var topBarGrid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -331,11 +353,13 @@ public sealed class MainForm : Form
         // 左侧醒目 PTR 测试服分支提示胶囊（红线必保）
         var topLeftFlow = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             BackColor = Color.Transparent,
-            Padding = new Padding(0, 12, 0, 0),
+            Padding = new Padding(0),
             Margin = new Padding(0)
         };
 
@@ -343,7 +367,7 @@ public sealed class MainForm : Form
         {
             Height = 27,
             Interactive = true,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 1, 8, 1)
         };
         _topPtrPill.SetState(
             PillTone.Amber,
@@ -359,25 +383,26 @@ public sealed class MainForm : Form
         // 右侧全局状态胶囊组（节点连通灯 + 游戏路径状态 + 版本号）
         var topRightFlow = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
             BackColor = Color.Transparent,
-            Padding = new Padding(8, 12, 0, 0),
+            Padding = new Padding(8, 0, 0, 0),
             Margin = new Padding(0)
         };
 
-        _topServerPill = new StatusPill { Height = 27, Interactive = true, Margin = new Padding(0, 0, 8, 0) };
+        _topServerPill = new StatusPill { Height = 27, Interactive = true, Margin = new Padding(0, 1, 8, 1) };
         _topServerPill.SetState(PillTone.Neutral, "节点探测中", showDot: true);
         _topServerPill.Click += async (_, _) => await RefreshAllServerProbesAsync();
         _toolTip.SetToolTip(_topServerPill, "点击立即重新探测所有服务器节点延迟与在线状态");
 
-        _topGamePill = new StatusPill { Height = 27, Interactive = true, Margin = new Padding(0, 0, 8, 0) };
+        _topGamePill = new StatusPill { Height = 27, Interactive = true, Margin = new Padding(0, 1, 8, 1) };
         _topGamePill.SetState(PillTone.Neutral, "检测目录中", showDot: true);
         _topGamePill.Click += (_, _) => SelectPage(0);
 
-        _topVersionPill = new StatusPill { Height = 27, Margin = new Padding(0) };
+        _topVersionPill = new StatusPill { Height = 27, Margin = new Padding(0, 1, 0, 1) };
         _topVersionPill.SetState(PillTone.Gold, $"v{LauncherConstants.HubVersion}", showDot: false);
 
         topRightFlow.Controls.Add(_topServerPill);
@@ -408,6 +433,17 @@ public sealed class MainForm : Form
         mainSplit.Controls.Add(sidebar, 0, 0);
         mainSplit.Controls.Add(rightArea, 1, 0);
         Controls.Add(mainSplit);
+
+        AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ResumeLayout(false);
+        PerformLayout();
+
+        HubDpiLayout.ApplyClampedBounds(
+            this,
+            logicalPreferredSize: new Size(1220, 760),
+            logicalMinSize: new Size(960, 600),
+            isClientSize: false);
 
         SelectPage(0);
 
@@ -514,6 +550,7 @@ public sealed class MainForm : Form
         _launchPage.ExportSaveBackupRequested += async () => await ExportSaveBackupAsync();
         _launchPage.ImportSaveBackupRequested += async () => await ImportSaveBackupAsync();
         _launchPage.CloudSaveRequested += OpenCloudSaveDialog;
+        _launchPage.AutoSyncCloudSaveToggled += HandleAutoSyncCloudSaveToggled;
         _launchPage.SaveTransferRequested += OpenSaveTransferDialog;
         _launchPage.CheckOnlineUpdateRequested += async () => await CheckAndApplyOnlineUpdateAsync();
         _launchPage.OpenSaveDirRequested += OpenSaveStateDirectory;
@@ -665,6 +702,7 @@ public sealed class MainForm : Form
         {
             AppendLog($"[信息] 大盗扎自建服启动器 BazaarHub v{LauncherConstants.HubVersion} 已就绪（需使用 Steam 官方测试服 PTR 分支客户端）。");
             _preferences = _configService.LoadHubPreferences();
+            _launchPage.SetAutoSyncCloudSaveChecked(_preferences.AutoSyncCloudSave);
             _perfPage.LoadOptions(_preferences.PerformanceOptions);
 
             LocateGame(forceFullScan: false);
@@ -1109,6 +1147,7 @@ public sealed class MainForm : Form
                 _launchPage.UpdateSavedServerDropdown(_preferences.SavedCustomServers, normalizedCustom);
             }
             _preferences.AutoSyncBeforeLaunch = _launchPage.AutoSyncBeforeLaunch;
+            _preferences.AutoSyncCloudSave = _launchPage.AutoSyncCloudSave;
             _preferences.RememberedSelfHostedBypassSteam = _launchPage.RememberedSelfHostedBypassSteam;
             _preferences.PerformanceOptions = _perfPage.CollectOptions();
             SavePreferencesQuietly();
@@ -1337,17 +1376,36 @@ public sealed class MainForm : Form
                 return;
             }
 
+            if (mode != ServerMode.PureOfficial && _preferences.AutoSyncCloudSave)
+            {
+                bool canLaunchAfterCloudSync = await TryAutoPullCloudSaveBeforeLaunchAsync(mode, serverBase, _formCts.Token);
+                if (!canLaunchAfterCloudSync || IsClosingOrDisposed)
+                {
+                    _launchPage.SetLaunchBusy(false, "已取消启动。", 0);
+                    return;
+                }
+            }
+
             _launchPage.SetLaunchBusy(true, "正在启动《The Bazaar》客户端...", 95);
             RefreshActivePresetAndSyncToGame(gameDir, serverBase);
+            string capturedServerBase = serverBase;
+            ServerMode capturedMode = mode;
             Process gameProc = _standaloneHost.LaunchGameAndWatch(
                 gameDir,
                 perfOptions,
                 stopServerOnGameExit: mode == ServerMode.LocalStandalone,
-                log: AppendLog);
+                log: AppendLog,
+                beforeStopServerOnGameExitAsync: mode != ServerMode.PureOfficial
+                    ? (exitCode => HandleAutoUploadCloudSaveAfterGameExitAsync(capturedMode, capturedServerBase, exitCode))
+                    : null);
 
             string launchOk = mode == ServerMode.LocalStandalone
-                ? $"游戏已启动（PID={gameProc.Id}），本地单机服托管运行中，退出游戏后将自动停服。"
-                : $"游戏已启动（PID={gameProc.Id}），祝你在大盗扎旗开得胜！";
+                ? (_preferences.AutoSyncCloudSave
+                    ? $"游戏已启动（PID={gameProc.Id}），退出游戏后将自动安全同步云存档并停止单机服。"
+                    : $"游戏已启动（PID={gameProc.Id}），本地单机服托管运行中，退出游戏后将自动停服。")
+                : (_preferences.AutoSyncCloudSave
+                    ? $"游戏已启动（PID={gameProc.Id}），退出游戏后将自动检查并同步云存档。"
+                    : $"游戏已启动（PID={gameProc.Id}），祝你在大盗扎旗开得胜！");
             _launchPage.SetLaunchBusy(false, launchOk, 100);
             AppendLog($"[成功] {launchOk}");
         }
@@ -2848,6 +2906,473 @@ public sealed class MainForm : Form
         }
     }
 
+    private void HandleAutoSyncCloudSaveToggled(bool enabled)
+    {
+        if (IsClosingOrDisposed) return;
+
+        if (enabled && _cloudSaveService.TryLoadSession() == null)
+        {
+            _launchPage.SetAutoSyncCloudSaveChecked(false);
+            _preferences.AutoSyncCloudSave = false;
+            SavePreferencesQuietly();
+
+            DialogResult goLogin = MessageBox.Show(
+                this,
+                "开启「自动同步云存档」前，请先登录你的云存档账号。\n\n是否现在打开云存档窗口登录？",
+                "请先登录云存档",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+            if (goLogin == DialogResult.Yes && !IsClosingOrDisposed)
+            {
+                OpenCloudSaveDialog();
+            }
+            return;
+        }
+
+        SetAutoSyncCloudSavePreference(enabled);
+    }
+
+    private void SetAutoSyncCloudSavePreference(bool enabled)
+    {
+        _preferences.AutoSyncCloudSave = enabled;
+        _launchPage.SetAutoSyncCloudSaveChecked(enabled);
+        SavePreferencesQuietly();
+        AppendLog(enabled
+            ? "[云存档] 已开启「自动同步云存档」（开局前自动检查云端新档，退出后自动上传本机进度，冲突时先询问）。"
+            : "[云存档] 已关闭「自动同步云存档」。");
+    }
+
+    private async Task<LocalSaveMetadataSnapshot> ProbeLocalSaveMetadataAsync(
+        ServerMode mode,
+        string? activeServerBase,
+        CancellationToken ct)
+    {
+        string playerName = _launchPage.PlayerNameInput;
+        (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+        string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, log: null);
+        (bool hasLocalDb, DateTimeOffset? dbModifiedUtc) = CloudSaveSyncService.ProbeLocalStateDirectory(stateDir);
+
+        CloudSaveSummary? summary = null;
+        if (!string.IsNullOrWhiteSpace(activeServerBase) &&
+            (mode is ServerMode.PresetRemote or ServerMode.CustomServer || _standaloneHost.IsManagedServerRunning))
+        {
+            summary = await CloudSaveSyncService.TryFetchLocalSaveSummaryFromServerAsync(
+                _saveBackupHttp,
+                activeServerBase,
+                playerName,
+                ct);
+        }
+
+        bool hasLocalSave = hasLocalDb || (summary != null && summary.HasAnyProgress);
+        return new LocalSaveMetadataSnapshot
+        {
+            HasLocalSave = hasLocalSave,
+            LocalModifiedAtUtc = dbModifiedUtc,
+            Summary = summary ?? new CloudSaveSummary()
+        };
+    }
+
+    private async Task<bool> TryAutoPullCloudSaveBeforeLaunchAsync(
+        ServerMode mode,
+        string activeServerBase,
+        CancellationToken ct)
+    {
+        CloudSaveSession? session = _cloudSaveService.TryLoadSession();
+        if (session == null || !_preferences.AutoSyncCloudSave)
+        {
+            return true;
+        }
+
+        _launchPage.SetLaunchBusy(true, "正在检查云端最新存档...", 88);
+        try
+        {
+            using var statusCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            statusCts.CancelAfter(TimeSpan.FromSeconds(8));
+
+            CloudSaveStatusResult status = await _cloudSaveService.GetStatusAsync(statusCts.Token);
+            if (IsClosingOrDisposed) return false;
+
+            if (status.AuthExpired)
+            {
+                AppendLog("[云存档] 自动同步提示：云存档登录已过期，本次跳过自动同步，可直接进入游戏。");
+                return true;
+            }
+            if (!status.Ok)
+            {
+                AppendLog($"[云存档] 启动前检查云端存档未连通，已跳过自动同步继续启动：{status.Message}");
+                return true;
+            }
+
+            LocalSaveMetadataSnapshot localMeta = await ProbeLocalSaveMetadataAsync(mode, activeServerBase, statusCts.Token);
+            if (IsClosingOrDisposed) return false;
+
+            AutoSyncDecision<AutoSyncPullAction> decision = CloudSaveAutoSyncPolicy.EvaluatePreLaunchPull(
+                autoSyncEnabled: true,
+                session: session,
+                cloudLatest: status.Latest,
+                local: localMeta);
+
+            AppendLog($"[云存档] 开局前自动同步判定：{decision.Action}（{decision.ReasonCode}）");
+
+            if (decision.Action is AutoSyncPullAction.SkipDisabled or AutoSyncPullAction.SkipNoCloudSave or AutoSyncPullAction.SkipUpToDate)
+            {
+                return true;
+            }
+
+            bool shouldDownload;
+            if (decision.Action == AutoSyncPullAction.AutoDownload)
+            {
+                shouldDownload = true;
+            }
+            else
+            {
+                int choice = ShowAutoSyncPreLaunchConflictDialog(status.Latest!, localMeta, decision.FriendlyMessage);
+                if (choice == 2) return false; // 取消启动
+                shouldDownload = choice == 0;  // 0=下载云端覆盖本机，1=保留本机继续
+            }
+
+            if (!shouldDownload)
+            {
+                AppendLog("[云存档] 玩家选择保留本机存档继续启动游戏。");
+                return true;
+            }
+
+            _launchPage.SetLaunchBusy(true, "正在备份本机并同步云端最新存档...", 90);
+            (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+            string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, log: null);
+            string prePullSnap = SaveBackupService.TryCreateAutoLocalSnapshot(stateDir, _launchPage.PlayerNameInput, "auto_before_pull");
+            if (!string.IsNullOrEmpty(prePullSnap))
+            {
+                AppendLog($"[云存档] 已自动留存本机同步前备份：{Path.GetFileName(prePullSnap)}");
+            }
+
+            string tempZipPath = Path.Combine(Path.GetTempPath(), $"bazaar_autosync_pull_{Guid.NewGuid():N}{SaveBackupService.BackupFileExtension}");
+            try
+            {
+                CloudSaveDownloadResult dlRes = await _cloudSaveService.DownloadCloudSaveAsync("latest", tempZipPath, ct);
+                if (!dlRes.Ok)
+                {
+                    AppendLog($"[云存档] 开局前自动拉取失败：{dlRes.Message}");
+                    DialogResult cont = MessageBox.Show(
+                        this,
+                        $"自动同步云端存档未成功：{dlRes.Message}\n\n是否使用当前本机存档继续启动游戏？",
+                        "云存档自动同步提示",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+                    return cont == DialogResult.Yes;
+                }
+
+                SaveBackupInspectionResult inspect = SaveBackupService.InspectAndValidateBackupZip(tempZipPath);
+                if (!inspect.IsValid)
+                {
+                    AppendLog($"[云存档] 下载的云端存档校验未通过：{inspect.ErrorMessage}");
+                    DialogResult cont = MessageBox.Show(
+                        this,
+                        "下载的云端存档核对未通过，本机存档未受影响。\n\n是否使用当前本机存档继续启动游戏？",
+                        "云存档自动同步提示",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+                    return cont == DialogResult.Yes;
+                }
+
+                SaveBackupOperationResult? importRes = await ImportValidatedSaveZipAsync(tempZipPath, inspect, ct);
+                if (importRes == null || !importRes.Success)
+                {
+                    string failMsg = importRes?.Message ?? "恢复云端存档未完成。";
+                    AppendLog($"[云存档] 开局前恢复失败：{failMsg}");
+                    DialogResult cont = MessageBox.Show(
+                        this,
+                        $"同步云端存档到本机失败：{failMsg}\n\n原有本机存档未受影响，是否继续启动游戏？",
+                        "云存档自动同步提示",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning);
+                    return cont == DialogResult.Yes;
+                }
+
+                CloudSaveSummary syncedSummary = status.Latest?.Summary.HasKnownStats == true
+                    ? status.Latest.Summary
+                    : CloudSaveSyncService.ExtractSummaryFromBackupZip(tempZipPath);
+                if (status.Latest != null && status.Latest.Revision > 0)
+                {
+                    _cloudSaveService.UpdateLastSyncedBaseline(status.Latest.Revision, syncedSummary, DateTimeOffset.UtcNow);
+                }
+                _launchPage.SetCloudSaveHasNewerBadge(false, null);
+                RefreshSaveDirectoryDisplay();
+                AppendLog($"[云存档] 开局前已自动同步云端最新存档（版本 #{status.Latest?.Revision ?? 0}）。");
+                return true;
+            }
+            finally
+            {
+                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
+            }
+        }
+        catch (OperationCanceledException) when (IsClosingOrDisposed)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[云存档] 开局前自动同步异常，已跳过继续启动：{ex.Message}");
+            return true;
+        }
+    }
+
+    /// <summary>返回 0=使用云端存档，1=保留本机继续，2=取消启动。</summary>
+    private int ShowAutoSyncPreLaunchConflictDialog(
+        CloudSaveSlotInfo cloudLatest,
+        LocalSaveMetadataSnapshot localMeta,
+        string reason)
+    {
+        string localTime = localMeta.LocalModifiedAtUtc.HasValue
+            ? localMeta.LocalModifiedAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+            : "未知时间";
+        string localProgress = localMeta.Summary.HasKnownStats
+            ? localMeta.Summary.FormatDisplayLine()
+            : (localMeta.HasLocalSave ? "本机已有存档记录" : "本机暂无存档");
+
+        var btnUseCloud = new TaskDialogButton("使用云端存档（自动备份本机）");
+        var btnKeepLocal = new TaskDialogButton("保留本机存档继续启动");
+        var btnCancel = new TaskDialogButton("取消启动");
+
+        var page = new TaskDialogPage
+        {
+            Caption = "云存档同步确认",
+            Heading = "本机和云端存档存在差异，请选择保留哪一份",
+            Text =
+                $"{reason}\n\n" +
+                $"• 云端存档：{cloudLatest.FormatLocalTime()} · {cloudLatest.FormatDeviceDisplay()}\n" +
+                $"  进度：{cloudLatest.Summary.FormatDisplayLine()}\n" +
+                $"• 本机存档：{localTime}\n" +
+                $"  进度：{localProgress}",
+            Icon = TaskDialogIcon.Warning,
+            DefaultButton = btnKeepLocal,
+            AllowCancel = true,
+            Buttons = { btnUseCloud, btnKeepLocal, btnCancel }
+        };
+
+        TaskDialogButton clicked = TaskDialog.ShowDialog(this, page);
+        if (clicked == btnUseCloud) return 0;
+        if (clicked == btnKeepLocal) return 1;
+        return 2;
+    }
+
+    private async Task HandleAutoUploadCloudSaveAfterGameExitAsync(
+        ServerMode mode,
+        string activeServerBase,
+        int exitCode)
+    {
+        if (IsClosingOrDisposed || !_preferences.AutoSyncCloudSave || _isBusySaveOperation)
+        {
+            return;
+        }
+
+        CloudSaveSession? session = _cloudSaveService.TryLoadSession();
+        if (session == null)
+        {
+            return;
+        }
+
+        _isBusySaveOperation = true;
+        try
+        {
+            // 等待服务端落盘收尾
+            await Task.Delay(500, _formCts.Token);
+            if (IsClosingOrDisposed) return;
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_formCts.Token);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(45));
+
+            CloudSaveStatusResult status = await _cloudSaveService.GetStatusAsync(timeoutCts.Token);
+            if (IsClosingOrDisposed) return;
+            if (!status.Ok)
+            {
+                AppendLog($"[云存档] 游戏退出后检查云端状态失败，本次未自动上传：{status.Message}");
+                return;
+            }
+
+            string playerName = string.Empty;
+            if (IsHandleCreated && !IsClosingOrDisposed)
+            {
+                try { playerName = (string)Invoke(() => _launchPage.PlayerNameInput); } catch { }
+            }
+
+            (string? serverDir, string? dataDir) = _standaloneHost.TryResolveBundledServerAndDataDirs();
+            string stateDir = StandaloneServerHost.ResolveAndMigrateStateDirectory(serverDir, dataDir, log: null);
+            (bool hasLocalDb, DateTimeOffset? dbModifiedUtc) = CloudSaveSyncService.ProbeLocalStateDirectory(stateDir);
+            CloudSaveSummary? serverSummary = !string.IsNullOrWhiteSpace(activeServerBase)
+                ? await CloudSaveSyncService.TryFetchLocalSaveSummaryFromServerAsync(_saveBackupHttp, activeServerBase, playerName, timeoutCts.Token)
+                : null;
+
+            var localMeta = new LocalSaveMetadataSnapshot
+            {
+                HasLocalSave = hasLocalDb || (serverSummary != null && serverSummary.HasAnyProgress),
+                LocalModifiedAtUtc = dbModifiedUtc,
+                Summary = serverSummary ?? new CloudSaveSummary()
+            };
+
+            AutoSyncDecision<AutoSyncUploadAction> decision = CloudSaveAutoSyncPolicy.EvaluatePostExitUpload(
+                autoSyncEnabled: true,
+                session: session,
+                cloudLatest: status.Latest,
+                local: localMeta);
+
+            AppendLog($"[云存档] 退出后自动上传判定：{decision.Action}（{decision.ReasonCode}）");
+
+            if (decision.Action is AutoSyncUploadAction.SkipDisabled or AutoSyncUploadAction.SkipNoLocalSave or AutoSyncUploadAction.SkipNoLocalChanges)
+            {
+                return;
+            }
+
+            bool forceOverwrite = false;
+            long? expectedBaseRev = session.LastSyncedRevision;
+
+            if (decision.Action == AutoSyncUploadAction.AskUserConflict)
+            {
+                bool userApproved = AskPostExitConflictOverwriteOnUiThread(status.Latest, localMeta, decision.FriendlyMessage);
+                if (!userApproved || IsClosingOrDisposed)
+                {
+                    AppendLog("[云存档] 退出后检测到云端冲突，玩家选择暂不上传以保护云端存档。");
+                    return;
+                }
+                forceOverwrite = true;
+                expectedBaseRev = status.Latest?.Revision ?? session.LastSyncedRevision;
+            }
+
+            // 上传前先在本地留存自动快照
+            string preUpSnap = SaveBackupService.TryCreateAutoLocalSnapshot(stateDir, playerName, "auto_before_upload");
+            if (!string.IsNullOrEmpty(preUpSnap))
+            {
+                AppendLog($"[云存档] 上传前已留存本机备份：{Path.GetFileName(preUpSnap)}");
+            }
+
+            string tempZipPath = Path.Combine(Path.GetTempPath(), $"bazaar_autosync_up_{Guid.NewGuid():N}{SaveBackupService.BackupFileExtension}");
+            try
+            {
+                SaveBackupOperationResult exportRes = !string.IsNullOrWhiteSpace(activeServerBase) &&
+                    (mode is ServerMode.PresetRemote or ServerMode.CustomServer || _standaloneHost.IsManagedServerRunning)
+                    ? await SaveBackupService.ExportFromServerAsync(_saveBackupHttp, activeServerBase, playerName, tempZipPath, timeoutCts.Token)
+                    : SaveBackupService.ExportOfflineStandaloneBackup(stateDir, tempZipPath, _preferences, playerName, LauncherConstants.HubVersion);
+
+                if (!exportRes.Success)
+                {
+                    AppendLog($"[云存档] 退出后导出待上传存档失败：{exportRes.Message}");
+                    return;
+                }
+
+                CloudSaveSummary effectiveSummary = localMeta.Summary.HasKnownStats
+                    ? localMeta.Summary
+                    : CloudSaveSyncService.ExtractSummaryFromBackupZip(tempZipPath);
+
+                CloudSaveUploadResult uploadRes = await _cloudSaveService.UploadCloudSaveAsync(
+                    tempZipPath,
+                    expectedBaseRevision: expectedBaseRev,
+                    forceOverwrite: forceOverwrite,
+                    summary: effectiveSummary,
+                    ct: timeoutCts.Token);
+
+                if (uploadRes.IsConflict && !forceOverwrite && !IsClosingOrDisposed)
+                {
+                    CloudSaveSlotInfo? remoteLatest = uploadRes.Latest ?? status.Latest;
+                    bool userApproved = AskPostExitConflictOverwriteOnUiThread(
+                        remoteLatest,
+                        new LocalSaveMetadataSnapshot
+                        {
+                            HasLocalSave = true,
+                            LocalModifiedAtUtc = DateTimeOffset.UtcNow,
+                            Summary = effectiveSummary
+                        },
+                        "刚才另一台设备上传了新存档，为避免覆盖已暂停自动上传。");
+                    if (userApproved && !IsClosingOrDisposed)
+                    {
+                        uploadRes = await _cloudSaveService.UploadCloudSaveAsync(
+                            tempZipPath,
+                            expectedBaseRevision: remoteLatest?.Revision,
+                            forceOverwrite: true,
+                            summary: effectiveSummary,
+                            ct: timeoutCts.Token);
+                    }
+                    else
+                    {
+                        AppendLog("[云存档] 检测到并发新档，已取消本次自动上传以保护云端存档。");
+                        return;
+                    }
+                }
+
+                if (uploadRes.Ok)
+                {
+                    AppendLog($"[云存档] 游戏退出后已自动上传最新存档到云端（版本 #{uploadRes.Revision}）。");
+                    if (IsHandleCreated && !IsClosingOrDisposed)
+                    {
+                        try
+                        {
+                            BeginInvoke(() =>
+                            {
+                                if (!IsClosingOrDisposed)
+                                {
+                                    _launchPage.SetCloudSaveHasNewerBadge(false, null);
+                                    _launchPage.SetLaunchBusy(false, "游戏已退出，最新进度已自动上传到云端。", 100);
+                                }
+                            });
+                        }
+                        catch { }
+                    }
+                }
+                else
+                {
+                    AppendLog($"[云存档] 退出后自动上传未成功：{uploadRes.Message}");
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[云存档] 退出后自动上传异常：{ex.Message}");
+        }
+        finally
+        {
+            _isBusySaveOperation = false;
+        }
+    }
+
+    private bool AskPostExitConflictOverwriteOnUiThread(
+        CloudSaveSlotInfo? cloudLatest,
+        LocalSaveMetadataSnapshot localMeta,
+        string reason)
+    {
+        if (IsClosingOrDisposed || !IsHandleCreated) return false;
+        try
+        {
+            return (bool)Invoke(() =>
+            {
+                if (IsClosingOrDisposed) return false;
+                string cloudInfo = cloudLatest != null
+                    ? $"• 云端存档：{cloudLatest.FormatLocalTime()} · {cloudLatest.FormatDeviceDisplay()}\n  进度：{cloudLatest.Summary.FormatDisplayLine()}"
+                    : "• 云端已有其他设备的存档";
+                string localInfo = $"• 本机存档：{localMeta.Summary.FormatDisplayLine()}";
+
+                DialogResult res = MessageBox.Show(
+                    this,
+                    $"{reason}\n\n{cloudInfo}\n{localInfo}\n\n" +
+                    "是否仍要用当前电脑的存档覆盖云端？（原云端存档会自动保留在「上一版」，随时可恢复）",
+                    "自动同步云存档冲突确认",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2);
+                return res == DialogResult.Yes;
+            });
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void OpenCloudSaveDialog()
     {
         if (IsClosingOrDisposed || _isBusySaveOperation) return;
@@ -2855,9 +3380,17 @@ public sealed class MainForm : Form
         using var dlg = new CloudSaveDialog(
             cloudSaveService: _cloudSaveService,
             defaultUsername: _launchPage.PlayerNameInput,
+            initialAutoSyncEnabled: _preferences.AutoSyncCloudSave,
             resolveServerBase: ResolveCloudSaveServerBase,
             onUploadAsync: UploadCurrentSaveToCloudAsync,
             onRestoreAsync: RestoreSaveFromCloudAsync,
+            onAutoSyncChanged: enabled =>
+            {
+                if (!IsClosingOrDisposed)
+                {
+                    SetAutoSyncCloudSavePreference(enabled);
+                }
+            },
             onNewerBadgeChanged: (hasNewer, tip) =>
             {
                 if (!IsClosingOrDisposed)
@@ -3047,6 +3580,13 @@ public sealed class MainForm : Form
             RefreshSaveDirectoryDisplay();
             if (importRes.Success)
             {
+                if (!isPrevious && dlRes.SlotInfo != null && dlRes.SlotInfo.Revision > 0)
+                {
+                    CloudSaveSummary restoredSum = dlRes.SlotInfo.Summary.HasKnownStats
+                        ? dlRes.SlotInfo.Summary
+                        : CloudSaveSyncService.ExtractSummaryFromBackupZip(tempZipPath);
+                    _cloudSaveService.UpdateLastSyncedBaseline(dlRes.SlotInfo.Revision, restoredSum, DateTimeOffset.UtcNow);
+                }
                 if (!isPrevious && !IsClosingOrDisposed)
                 {
                     _launchPage.SetCloudSaveHasNewerBadge(false, null);
@@ -3531,9 +4071,9 @@ public sealed class MainForm : Form
     {
         public OnlineUpdateConfirmDialog(OssUpdateCheckResult check, bool hasGameDir, bool needsGameDir)
         {
-            AutoScaleMode = AutoScaleMode.Dpi;
+            SuspendLayout();
             Text = $"发现新版本 v{check.LatestVersion}";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
@@ -3543,7 +4083,7 @@ public sealed class MainForm : Form
             ForeColor = HubTheme.TextPrimary;
             Font = HubTheme.FontBody;
             DoubleBuffered = true;
-            ClientSize = new Size(560, 400);
+            ClientSize = new Size(580, 420);
 
             HandleCreated += (_, _) => HubTheme.ApplyDarkWindowChrome(this);
             KeyDown += (_, e) =>
@@ -3568,7 +4108,7 @@ public sealed class MainForm : Form
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             var lblTitle = new Label
             {
@@ -3594,9 +4134,9 @@ public sealed class MainForm : Form
                 Font = HubTheme.FontSmall,
                 ForeColor = needsGameDir && !hasGameDir ? HubTheme.StatusYellow : HubTheme.TextSecondary,
                 AutoSize = true,
-                MaximumSize = new Size(516, 0),
                 Margin = new Padding(0, 0, 0, 12)
             };
+            HubDpiLayout.BindResponsiveWrap(lblSummary, root);
 
             var notesCard = new GoldCardPanel
             {
@@ -3625,21 +4165,25 @@ public sealed class MainForm : Form
 
             var btnRow = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 3,
                 RowCount = 1,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0)
             };
             btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118));
-            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 136));
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            btnRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             var btnLater = new GoldButton
             {
                 Text = "稍后再说",
                 Variant = GoldButtonVariant.SubtleDark,
-                Dock = DockStyle.Fill,
+                AutoSize = true,
+                LogicalMinWidth = 108,
+                LogicalMinHeight = 38,
                 Margin = new Padding(0, 2, 10, 2)
             };
             btnLater.Click += (_, _) =>
@@ -3653,7 +4197,9 @@ public sealed class MainForm : Form
                 Text = "立即更新",
                 Variant = GoldButtonVariant.PrimaryGold,
                 Icon = HubIconKind.Download,
-                Dock = DockStyle.Fill,
+                AutoSize = true,
+                LogicalMinWidth = 126,
+                LogicalMinHeight = 38,
                 Margin = new Padding(0, 2, 0, 2)
             };
             btnUpdate.Click += (_, _) =>
@@ -3670,6 +4216,17 @@ public sealed class MainForm : Form
             root.Controls.Add(notesCard, 0, 2);
             root.Controls.Add(btnRow, 0, 3);
             Controls.Add(root);
+
+            AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ResumeLayout(false);
+            PerformLayout();
+
+            HubDpiLayout.ApplyClampedBounds(
+                this,
+                logicalPreferredSize: new Size(580, 420),
+                logicalMinSize: new Size(460, 340),
+                isClientSize: true);
         }
     }
 
@@ -3702,13 +4259,13 @@ public sealed class MainForm : Form
             Func<CancellationToken, Task<SaveTransferSendResult>> onSendAsync,
             Func<string, CancellationToken, Task<(bool Ok, string Message)>> onReceiveAsync)
         {
+            SuspendLayout();
             _onSendAsync = onSendAsync;
             _onReceiveAsync = onReceiveAsync;
             _codeBigFont = new Font(HubTheme.FontMono.FontFamily, 18f, FontStyle.Bold);
 
-            AutoScaleMode = AutoScaleMode.Dpi;
             Text = "口令传存档";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
@@ -3718,7 +4275,7 @@ public sealed class MainForm : Form
             ForeColor = HubTheme.TextPrimary;
             Font = HubTheme.FontBody;
             DoubleBuffered = true;
-            ClientSize = new Size(580, 500);
+            ClientSize = new Size(600, 540);
 
             HandleCreated += (_, _) => HubTheme.ApplyDarkWindowChrome(this);
             KeyDown += (_, e) =>
@@ -3733,7 +4290,7 @@ public sealed class MainForm : Form
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 5,
+                RowCount = 4,
                 BackColor = HubTheme.BgWindow,
                 Padding = new Padding(20, 18, 20, 16),
                 Margin = new Padding(0)
@@ -3741,10 +4298,9 @@ public sealed class MainForm : Form
             HubTheme.EnableDoubleBuffer(root);
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             // 头部说明
             var headerPanel = new Panel
@@ -3753,7 +4309,7 @@ public sealed class MainForm : Form
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 BackColor = Color.Transparent,
-                Margin = new Padding(0, 0, 0, 12)
+                Margin = new Padding(0, 0, 0, 10)
             };
             var lblHeaderTitle = new Label
             {
@@ -3770,11 +4326,29 @@ public sealed class MainForm : Form
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.TextSecondary,
                 Dock = DockStyle.Top,
-                AutoSize = true,
-                MaximumSize = new Size(534, 0)
+                AutoSize = true
             };
+            HubDpiLayout.BindResponsiveWrap(lblHeaderSub, headerPanel);
             headerPanel.Controls.Add(lblHeaderSub);
             headerPanel.Controls.Add(lblHeaderTitle);
+
+            // 可滚动内容舞台（确保 4K 250% 或小屏展开口令后仍可完整操作全部按钮）
+            var bodyScroll = new DarkScrollPanel
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 0, 0, 8),
+                Padding = new Padding(0, 0, 4, 0)
+            };
+            var bodyStack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0)
+            };
+            bodyStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
             // 卡片 1：发送到手机 / 其他电脑
             var sendCard = new GoldCardPanel
@@ -3801,40 +4375,55 @@ public sealed class MainForm : Form
             var sendTopRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 40,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0, 0, 0, 6)
             };
             sendTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            sendTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148));
+            sendTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-            var sendTitleWrap = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
-            sendTitleWrap.Controls.Add(new Label
+            var sendTitleWrap = new TableLayoutPanel
             {
-                Text = "上传当前存档并生成 12 位口令，发给另一台设备即可导入。",
-                Font = HubTheme.FontSmall,
-                ForeColor = HubTheme.TextSecondary,
-                Dock = DockStyle.Bottom,
-                Height = 18,
-                AutoEllipsis = true
-            });
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 10, 0)
+            };
+            sendTitleWrap.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             sendTitleWrap.Controls.Add(new Label
             {
                 Text = "发送到手机 / 其他电脑",
                 Font = HubTheme.FontSectionTitle,
                 ForeColor = HubTheme.TextPrimary,
-                Dock = DockStyle.Top,
-                Height = 20
-            });
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, 2)
+            }, 0, 0);
+            var lblSendDesc = new Label
+            {
+                Text = "上传当前存档并生成 12 位口令，发给另一台设备即可导入。",
+                Font = HubTheme.FontSmall,
+                ForeColor = HubTheme.TextSecondary,
+                AutoSize = true,
+                Margin = new Padding(0)
+            };
+            HubDpiLayout.BindResponsiveWrap(lblSendDesc, sendTitleWrap);
+            sendTitleWrap.Controls.Add(lblSendDesc, 0, 1);
 
             _btnSend = new GoldButton
             {
                 Text = "生成口令",
                 Variant = GoldButtonVariant.PrimaryGold,
                 Icon = HubIconKind.Upload,
-                Dock = DockStyle.Fill,
+                AutoSize = true,
+                LogicalMinWidth = 120,
+                LogicalMinHeight = 38,
+                Anchor = AnchorStyles.Right,
                 Margin = new Padding(8, 2, 0, 2)
             };
             _btnSend.Click += async (_, _) => await HandleSendClickAsync();
@@ -3847,39 +4436,56 @@ public sealed class MainForm : Form
             _sendCodePanel = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 86,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Visible = false,
                 BackColor = HubTheme.BgInput,
                 Padding = new Padding(12, 8, 12, 8),
                 Margin = new Padding(0, 6, 0, 0)
             };
-            var codeRow = new TableLayoutPanel
+            var codeStack = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 42,
-                ColumnCount = 2,
-                RowCount = 1,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 2,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0)
             };
+            codeStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
+            var codeRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = Color.Transparent,
+                Margin = new Padding(0, 0, 0, 4)
+            };
             codeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            codeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
+            codeRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             _lblTransferCode = new Label
             {
                 Text = string.Empty,
                 Font = _codeBigFont,
                 ForeColor = HubTheme.GoldBright,
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleLeft
+                AutoSize = true,
+                Anchor = AnchorStyles.Left
             };
             _btnCopyCode = new GoldButton
             {
                 Text = "一键复制",
                 Variant = GoldButtonVariant.OutlineGold,
                 Icon = HubIconKind.Copy,
-                Dock = DockStyle.Fill,
-                Margin = new Padding(8, 3, 0, 3)
+                AutoSize = true,
+                LogicalMinWidth = 108,
+                LogicalMinHeight = 36,
+                Anchor = AnchorStyles.Right,
+                Margin = new Padding(8, 2, 0, 2)
             };
             _btnCopyCode.Click += (_, _) => CopyGeneratedCode();
             _copyResetTimer.Tick += (_, _) =>
@@ -3900,14 +4506,13 @@ public sealed class MainForm : Form
                 Text = "24 小时内有效，对方输入此口令即可直接导入并保留排位。",
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.StatusGreen,
-                Dock = DockStyle.Bottom,
-                Height = 22,
-                TextAlign = ContentAlignment.MiddleLeft,
-                AutoEllipsis = true
+                AutoSize = true
             };
+            HubDpiLayout.BindResponsiveWrap(_lblSendHint, codeStack);
 
-            _sendCodePanel.Controls.Add(_lblSendHint);
-            _sendCodePanel.Controls.Add(codeRow);
+            codeStack.Controls.Add(codeRow, 0, 0);
+            codeStack.Controls.Add(_lblSendHint, 0, 1);
+            _sendCodePanel.Controls.Add(codeStack);
             sendLayout.Controls.Add(_sendCodePanel);
             sendCard.Controls.Add(sendLayout);
 
@@ -3919,7 +4524,7 @@ public sealed class MainForm : Form
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 CornerRadius = 10,
                 Padding = new Padding(16, 14, 16, 14),
-                Margin = new Padding(0, 0, 0, 12)
+                Margin = new Padding(0, 0, 0, 4)
             };
             var recvLayout = new TableLayoutPanel
             {
@@ -3940,31 +4545,34 @@ public sealed class MainForm : Form
                 AutoSize = true,
                 Margin = new Padding(0, 0, 0, 4)
             });
-            recvLayout.Controls.Add(new Label
+            var lblRecvHint = new Label
             {
                 Text = "输入另一台设备生成的 12 位口令，下载并核对后即可直接导入并保留排位。",
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.TextSecondary,
                 AutoSize = true,
-                MaximumSize = new Size(504, 0),
                 Margin = new Padding(0, 0, 0, 10)
-            });
+            };
+            HubDpiLayout.BindResponsiveWrap(lblRecvHint, recvLayout);
+            recvLayout.Controls.Add(lblRecvHint);
 
             var recvInputRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 38,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0)
             };
             recvInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            recvInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 132));
+            recvInputRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             _txtReceiveCode = new GoldTextBox
             {
                 Dock = DockStyle.Fill,
+                Height = 38,
                 PlaceholderText = "例如：K7M9P4-482916",
                 Margin = new Padding(0, 1, 8, 1)
             };
@@ -3973,7 +4581,9 @@ public sealed class MainForm : Form
                 Text = "接收并导入",
                 Variant = GoldButtonVariant.OutlineGold,
                 Icon = HubIconKind.Download,
-                Dock = DockStyle.Fill,
+                AutoSize = true,
+                LogicalMinWidth = 122,
+                LogicalMinHeight = 38,
                 Margin = new Padding(0, 1, 0, 1)
             };
             _btnReceive.Click += async (_, _) => await HandleReceiveClickAsync();
@@ -3983,45 +4593,64 @@ public sealed class MainForm : Form
             recvLayout.Controls.Add(recvInputRow);
             recvCard.Controls.Add(recvLayout);
 
+            bodyStack.Controls.Add(sendCard);
+            bodyStack.Controls.Add(recvCard);
+            bodyScroll.Controls.Add(bodyStack);
+
             // 状态消息区
             _lblStatus = new Label
             {
                 Text = "提示：导入存档前请先关闭游戏，系统会自动备份旧存档。",
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.TextSecondary,
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.TopLeft,
-                Padding = new Padding(2, 4, 2, 4)
+                AutoSize = true,
+                Padding = new Padding(2, 4, 2, 6),
+                Margin = new Padding(0, 0, 0, 6)
             };
+            HubDpiLayout.BindResponsiveWrap(_lblStatus, root);
 
             // 底部按钮栏
             var footerRow = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0)
             };
             footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
+            footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             _btnClose = new GoldButton
             {
                 Text = "关闭",
                 Variant = GoldButtonVariant.SubtleDark,
-                Dock = DockStyle.Fill,
+                AutoSize = true,
+                LogicalMinWidth = 100,
+                LogicalMinHeight = 38,
                 Margin = new Padding(0, 2, 0, 2)
             };
             _btnClose.Click += (_, _) => Close();
             footerRow.Controls.Add(_btnClose, 1, 0);
 
             root.Controls.Add(headerPanel, 0, 0);
-            root.Controls.Add(sendCard, 0, 1);
-            root.Controls.Add(recvCard, 0, 2);
-            root.Controls.Add(_lblStatus, 0, 3);
-            root.Controls.Add(footerRow, 0, 4);
+            root.Controls.Add(bodyScroll, 0, 1);
+            root.Controls.Add(_lblStatus, 0, 2);
+            root.Controls.Add(footerRow, 0, 3);
             Controls.Add(root);
+
+            AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ResumeLayout(false);
+            PerformLayout();
+
+            HubDpiLayout.ApplyClampedBounds(
+                this,
+                logicalPreferredSize: new Size(600, 540),
+                logicalMinSize: new Size(480, 420),
+                isClientSize: true);
 
             FormClosing += (_, _) =>
             {
@@ -4157,7 +4786,8 @@ public sealed class MainForm : Form
     }
 
     /// <summary>
-    /// 「☁️ 云存档」暗金弹窗（极简人话，零工程术语：支持单密码一键登录、云端进度摘要、上传/恢复与回滚上一版）。
+    /// 「☁️ 云存档」暗金弹窗（极简人话，零工程术语：支持单密码一键登录、云端进度摘要、自动同步开关、上传/恢复与回滚上一版；
+    /// 全 DPI 弹性布局 + 滚动容器兜底，确保 1080p/2K/4K 100%~250% 缩放下零裁切、全部按钮完整可点）。
     /// </summary>
     private sealed class CloudSaveDialog : Form
     {
@@ -4166,10 +4796,11 @@ public sealed class MainForm : Form
         private readonly Func<string?> _resolveServerBase;
         private readonly Func<CloudSaveSlotInfo?, Func<string, string, bool>, CancellationToken, Task<CloudSaveUploadResult>> _onUploadAsync;
         private readonly Func<string, CloudSaveSlotInfo?, Func<string, string, bool>, CancellationToken, Task<(bool Ok, bool AuthExpired, string Message)>> _onRestoreAsync;
+        private readonly Action<bool> _onAutoSyncChanged;
         private readonly Action<bool, string?> _onNewerBadgeChanged;
         private readonly CancellationTokenSource _dialogCts = new();
 
-        private readonly Panel _contentStage;
+        private readonly DarkScrollPanel _contentStage;
         private readonly Panel _loginView;
         private readonly Panel _accountView;
 
@@ -4187,6 +4818,7 @@ public sealed class MainForm : Form
         private readonly Label _lblLatestTimeDevice;
         private readonly Label _lblLatestProgress;
         private readonly Label _lblPreviousSummary;
+        private readonly GoldToggleSwitch _chkAutoSyncSwitch;
         private readonly GoldButton _btnUpload;
         private readonly GoldButton _btnRestoreLatest;
         private readonly GoldButton _btnRestorePrevious;
@@ -4198,25 +4830,29 @@ public sealed class MainForm : Form
         private CloudSaveSlotInfo? _latestSlot;
         private CloudSaveSlotInfo? _previousSlot;
         private bool _busy;
+        private bool _suppressAutoSyncToggle;
 
         public CloudSaveDialog(
             CloudSaveSyncService cloudSaveService,
             string? defaultUsername,
+            bool initialAutoSyncEnabled,
             Func<string?> resolveServerBase,
             Func<CloudSaveSlotInfo?, Func<string, string, bool>, CancellationToken, Task<CloudSaveUploadResult>> onUploadAsync,
             Func<string, CloudSaveSlotInfo?, Func<string, string, bool>, CancellationToken, Task<(bool Ok, bool AuthExpired, string Message)>> onRestoreAsync,
+            Action<bool> onAutoSyncChanged,
             Action<bool, string?> onNewerBadgeChanged)
         {
+            SuspendLayout();
             _service = cloudSaveService;
             _defaultUsername = (defaultUsername ?? string.Empty).Trim();
             _resolveServerBase = resolveServerBase;
             _onUploadAsync = onUploadAsync;
             _onRestoreAsync = onRestoreAsync;
+            _onAutoSyncChanged = onAutoSyncChanged;
             _onNewerBadgeChanged = onNewerBadgeChanged;
 
-            AutoScaleMode = AutoScaleMode.Dpi;
             Text = "☁️ 云存档";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
@@ -4226,7 +4862,7 @@ public sealed class MainForm : Form
             ForeColor = HubTheme.TextPrimary;
             Font = HubTheme.FontBody;
             DoubleBuffered = true;
-            ClientSize = new Size(560, 490);
+            ClientSize = new Size(600, 596);
 
             HandleCreated += (_, _) => HubTheme.ApplyDarkWindowChrome(this);
             KeyDown += (_, e) =>
@@ -4250,8 +4886,8 @@ public sealed class MainForm : Form
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             // 头部标题
             var headerPanel = new Panel
@@ -4268,9 +4904,9 @@ public sealed class MainForm : Form
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.TextSecondary,
                 Dock = DockStyle.Top,
-                AutoSize = true,
-                MaximumSize = new Size(512, 0)
+                AutoSize = true
             };
+            HubDpiLayout.BindResponsiveWrap(lblHeaderSub, headerPanel);
             var lblHeaderTitle = new Label
             {
                 Text = "☁️ 云存档",
@@ -4283,19 +4919,21 @@ public sealed class MainForm : Form
             headerPanel.Controls.Add(lblHeaderSub);
             headerPanel.Controls.Add(lblHeaderTitle);
 
-            // 中央双态舞台
-            _contentStage = new Panel
+            // 中央双态可滚动舞台（彻底杜绝 4K 200%/250% 下按钮被挤出底部无法点击）
+            _contentStage = new DarkScrollPanel
             {
                 Dock = DockStyle.Fill,
                 BackColor = Color.Transparent,
-                Margin = new Padding(0, 0, 0, 6)
+                Margin = new Padding(0, 0, 0, 8),
+                Padding = new Padding(0, 0, 4, 4)
             };
-            HubTheme.EnableDoubleBuffer(_contentStage);
 
             // ── 视图 1：未登录态 ──────────────────────────────────────────
             _loginView = new Panel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 BackColor = Color.Transparent,
                 Visible = false
             };
@@ -4334,7 +4972,7 @@ public sealed class MainForm : Form
             _txtUsername = new GoldTextBox
             {
                 Dock = DockStyle.Top,
-                Height = 36,
+                Height = 38,
                 Text = _defaultUsername,
                 PlaceholderText = "输入你的大盗扎昵称",
                 Margin = new Padding(0, 0, 0, 12)
@@ -4350,25 +4988,27 @@ public sealed class MainForm : Form
                 Margin = new Padding(0, 0, 0, 6)
             });
 
-            // 暗金边框密码输入行（支持密码遮罩与显示/隐藏切换）
+            // 暗金边框密码输入行（支持密码遮罩与显示/隐藏切换，AutoSize 列宽防截断）
             var pwdRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 36,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0, 0, 0, 16)
             };
             pwdRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            pwdRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 76));
+            pwdRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             bool pwdFocused = false;
             var pwdBoxWrap = new Panel
             {
                 Dock = DockStyle.Fill,
+                MinimumSize = new Size(0, 38),
                 BackColor = HubTheme.BgInput,
-                Padding = new Padding(10, 8, 10, 6),
+                Padding = new Padding(10, 8, 10, 8),
                 Margin = new Padding(0, 0, 8, 0)
             };
             pwdBoxWrap.Paint += (_, e) =>
@@ -4404,7 +5044,9 @@ public sealed class MainForm : Form
             {
                 Text = "显示",
                 Variant = GoldButtonVariant.SubtleDark,
-                Dock = DockStyle.Fill,
+                AutoSize = true,
+                LogicalMinWidth = 74,
+                LogicalMinHeight = 38,
                 Margin = new Padding(0)
             };
             _btnTogglePwd.Click += (_, _) =>
@@ -4424,22 +5066,24 @@ public sealed class MainForm : Form
                 Variant = GoldButtonVariant.PrimaryGold,
                 Font = HubTheme.FontSectionTitle,
                 Dock = DockStyle.Top,
-                Height = 42,
+                Height = 44,
+                LogicalMinHeight = 42,
                 CornerRadius = 8,
                 Margin = new Padding(0, 0, 0, 12)
             };
             _btnLogin.Click += async (_, _) => await HandleLoginClickAsync();
             loginLayout.Controls.Add(_btnLogin);
 
-            loginLayout.Controls.Add(new Label
+            var lblLoginHint = new Label
             {
                 Text = "没注册过直接输入就会自动创建，电脑和手机登同一个号就能一键同步。",
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.TextSecondary,
                 AutoSize = true,
-                MaximumSize = new Size(470, 0),
                 Margin = new Padding(0)
-            });
+            };
+            HubDpiLayout.BindResponsiveWrap(lblLoginHint, loginLayout);
+            loginLayout.Controls.Add(lblLoginHint);
 
             loginCard.Controls.Add(loginLayout);
             _loginView.Controls.Add(loginCard);
@@ -4447,37 +5091,43 @@ public sealed class MainForm : Form
             // ── 视图 2：已登录态 ──────────────────────────────────────────
             _accountView = new Panel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 BackColor = Color.Transparent,
                 Visible = false
             };
 
             var accountStack = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 1,
                 RowCount = 4,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0)
             };
             accountStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            accountStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
             accountStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             accountStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            accountStack.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            accountStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            accountStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            // 顶部账号行 + 轻量操作（刷新状态 / 退出登录）
+            // 顶部账号行 + 轻量操作（刷新状态 / 退出登录：AutoSize 列宽彻底杜绝「刷.../退...」）
             var acctTopRow = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 3,
                 RowCount = 1,
                 BackColor = Color.Transparent,
-                Margin = new Padding(0, 0, 0, 8)
+                Margin = new Padding(0, 0, 0, 10)
             };
             acctTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            acctTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88));
-            acctTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88));
+            acctTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            acctTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             _lblAccountTitle = new Label
             {
@@ -4492,8 +5142,10 @@ public sealed class MainForm : Form
             {
                 Text = "刷新状态",
                 Variant = GoldButtonVariant.SubtleDark,
-                Dock = DockStyle.Fill,
-                Margin = new Padding(4, 1, 4, 1)
+                AutoSize = true,
+                LogicalMinWidth = 92,
+                LogicalMinHeight = 34,
+                Margin = new Padding(6, 1, 6, 1)
             };
             _btnRefresh.Click += async (_, _) => await RefreshCloudStatusAsync();
 
@@ -4501,8 +5153,10 @@ public sealed class MainForm : Form
             {
                 Text = "退出登录",
                 Variant = GoldButtonVariant.SubtleDark,
-                Dock = DockStyle.Fill,
-                Margin = new Padding(4, 1, 0, 1)
+                AutoSize = true,
+                LogicalMinWidth = 92,
+                LogicalMinHeight = 34,
+                Margin = new Padding(0, 1, 0, 1)
             };
             _btnLogout.Click += (_, _) => HandleLogoutClick();
 
@@ -4520,7 +5174,7 @@ public sealed class MainForm : Form
                 Highlighted = true,
                 CornerRadius = 10,
                 Padding = new Padding(16, 12, 16, 12),
-                Margin = new Padding(0, 0, 0, 14)
+                Margin = new Padding(0, 0, 0, 12)
             };
             var summaryLayout = new TableLayoutPanel
             {
@@ -4536,7 +5190,8 @@ public sealed class MainForm : Form
             var summaryHeader = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 26,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = Color.Transparent,
@@ -4549,11 +5204,11 @@ public sealed class MainForm : Form
                 Text = "云端最新存档",
                 Font = HubTheme.FontCardTitle,
                 ForeColor = HubTheme.TextPrimary,
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleLeft
+                AutoSize = true,
+                Anchor = AnchorStyles.Left
             }, 0, 0);
 
-            _pillCloudState = new StatusPill { Height = 22, Margin = new Padding(8, 2, 0, 0) };
+            _pillCloudState = new StatusPill { Height = 24, Margin = new Padding(8, 0, 0, 0) };
             _pillCloudState.SetState(PillTone.Neutral, "读取中...", showDot: true);
             summaryHeader.Controls.Add(_pillCloudState, 1, 0);
             summaryLayout.Controls.Add(summaryHeader);
@@ -4564,9 +5219,9 @@ public sealed class MainForm : Form
                 Font = HubTheme.FontBody,
                 ForeColor = HubTheme.TextPrimary,
                 AutoSize = true,
-                MaximumSize = new Size(476, 0),
                 Margin = new Padding(0, 0, 0, 4)
             };
+            HubDpiLayout.BindResponsiveWrap(_lblLatestTimeDevice, summaryLayout);
             summaryLayout.Controls.Add(_lblLatestTimeDevice);
 
             _lblLatestProgress = new Label
@@ -4575,9 +5230,9 @@ public sealed class MainForm : Form
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.GoldLight,
                 AutoSize = true,
-                MaximumSize = new Size(476, 0),
                 Margin = new Padding(0, 0, 0, 6)
             };
+            HubDpiLayout.BindResponsiveWrap(_lblLatestProgress, summaryLayout);
             summaryLayout.Controls.Add(_lblLatestProgress);
 
             _lblPreviousSummary = new Label
@@ -4586,13 +5241,45 @@ public sealed class MainForm : Form
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.TextMuted,
                 AutoSize = true,
-                MaximumSize = new Size(476, 0),
                 Margin = new Padding(0)
             };
+            HubDpiLayout.BindResponsiveWrap(_lblPreviousSummary, summaryLayout);
             summaryLayout.Controls.Add(_lblPreviousSummary);
 
             summaryCard.Controls.Add(summaryLayout);
             accountStack.Controls.Add(summaryCard, 0, 1);
+
+            // 自动同步云存档设置卡（极简人话，默认关闭，开启后严格防冲突覆盖）
+            var autoSyncCard = new GoldCardPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                CornerRadius = 10,
+                Padding = new Padding(16, 8, 16, 8),
+                Margin = new Padding(0, 0, 0, 12)
+            };
+            _chkAutoSyncSwitch = new GoldToggleSwitch { Checked = initialAutoSyncEnabled };
+            _chkAutoSyncSwitch.CheckedChanged += (_, _) =>
+            {
+                if (_suppressAutoSyncToggle) return;
+                _onAutoSyncChanged(_chkAutoSyncSwitch.Checked);
+                if (_lblStatus is { IsDisposed: false })
+                {
+                    _lblStatus.Text = _chkAutoSyncSwitch.Checked
+                        ? "已开启自动同步：开局前检查云端新档，退出后自动上传（有冲突会先询问）。"
+                        : "已关闭自动同步，可随时使用下方按钮手动上传或恢复。";
+                    _lblStatus.ForeColor = _chkAutoSyncSwitch.Checked ? HubTheme.StatusGreen : HubTheme.TextSecondary;
+                }
+            };
+            var autoSyncRow = new SettingRowControl(
+                "自动同步云存档",
+                "开局前自动检查云端新档，退出后自动上传本机进度；有冲突时会先询问，不会悄悄覆盖旧档。",
+                _chkAutoSyncSwitch,
+                showDivider: false,
+                emphasizeTitle: true);
+            autoSyncCard.Controls.Add(autoSyncRow);
+            accountStack.Controls.Add(autoSyncCard, 0, 2);
 
             // 3 个大操作按钮（上传到云端 / 从云端恢复 / 恢复上一版）
             var actionsLayout = new TableLayoutPanel
@@ -4602,7 +5289,7 @@ public sealed class MainForm : Form
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 1,
                 BackColor = Color.Transparent,
-                Margin = new Padding(0)
+                Margin = new Padding(0, 0, 0, 4)
             };
             actionsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
@@ -4612,16 +5299,17 @@ public sealed class MainForm : Form
                 Variant = GoldButtonVariant.PrimaryGold,
                 Font = HubTheme.FontSectionTitle,
                 Dock = DockStyle.Top,
-                Height = 44,
+                Height = 46,
+                LogicalMinHeight = 44,
                 CornerRadius = 8,
-                Margin = new Padding(0, 0, 0, 8)
+                Margin = new Padding(0, 0, 0, 10)
             };
             _btnUpload.Click += async (_, _) => await HandleUploadClickAsync();
 
             var restoreRow = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 44,
+                Height = 46,
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = Color.Transparent,
@@ -4636,6 +5324,7 @@ public sealed class MainForm : Form
                 Variant = GoldButtonVariant.OutlineGold,
                 Font = HubTheme.FontSectionTitle,
                 Dock = DockStyle.Fill,
+                LogicalMinHeight = 44,
                 CornerRadius = 8,
                 Enabled = false,
                 Margin = new Padding(0, 0, 6, 0)
@@ -4648,6 +5337,7 @@ public sealed class MainForm : Form
                 Variant = GoldButtonVariant.SubtleDark,
                 Font = HubTheme.FontBodyBold,
                 Dock = DockStyle.Fill,
+                LogicalMinHeight = 44,
                 CornerRadius = 8,
                 Enabled = false,
                 Margin = new Padding(6, 0, 0, 0)
@@ -4659,40 +5349,45 @@ public sealed class MainForm : Form
 
             actionsLayout.Controls.Add(_btnUpload);
             actionsLayout.Controls.Add(restoreRow);
-            accountStack.Controls.Add(actionsLayout, 0, 2);
+            accountStack.Controls.Add(actionsLayout, 0, 3);
 
             _accountView.Controls.Add(accountStack);
 
             _contentStage.Controls.Add(_accountView);
             _contentStage.Controls.Add(_loginView);
 
-            // 底部提示与关闭按钮
+            // 底部提示与关闭按钮（支持自动折行，绝不截断红字报错）
             _lblStatus = new Label
             {
                 Text = "提示：云端存档会使用你的密码在本地加密保护，恢复前也会自动留存本机备份。",
                 Font = HubTheme.FontSmall,
                 ForeColor = HubTheme.TextSecondary,
-                Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.MiddleLeft,
-                AutoEllipsis = true
+                AutoSize = true,
+                Padding = new Padding(0, 4, 0, 6),
+                Margin = new Padding(0, 0, 0, 4)
             };
+            HubDpiLayout.BindResponsiveWrap(_lblStatus, root);
 
             var footerRow = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2,
                 RowCount = 1,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0)
             };
             footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
+            footerRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             _btnClose = new GoldButton
             {
                 Text = "关闭",
                 Variant = GoldButtonVariant.SubtleDark,
-                Dock = DockStyle.Fill,
+                AutoSize = true,
+                LogicalMinWidth = 100,
+                LogicalMinHeight = 38,
                 Margin = new Padding(0, 2, 0, 2)
             };
             _btnClose.Click += (_, _) => Close();
@@ -4703,6 +5398,17 @@ public sealed class MainForm : Form
             root.Controls.Add(_lblStatus, 0, 2);
             root.Controls.Add(footerRow, 0, 3);
             Controls.Add(root);
+
+            AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ResumeLayout(false);
+            PerformLayout();
+
+            HubDpiLayout.ApplyClampedBounds(
+                this,
+                logicalPreferredSize: new Size(600, 596),
+                logicalMinSize: new Size(500, 440),
+                isClientSize: true);
 
             Shown += async (_, _) => await InitializeViewAsync();
             FormClosing += (_, _) =>
@@ -4759,6 +5465,7 @@ public sealed class MainForm : Form
             _btnLogin.Enabled = !busy;
             _btnRefresh.Enabled = !busy;
             _btnLogout.Enabled = !busy;
+            _chkAutoSyncSwitch.Enabled = !busy;
             _btnUpload.Enabled = !busy;
             _btnRestoreLatest.Enabled = !busy && _latestSlot != null;
             _btnRestorePrevious.Enabled = !busy && _previousSlot != null;
@@ -4945,6 +5652,10 @@ public sealed class MainForm : Form
 
             string prevUser = _service.TryLoadSession()?.Username ?? _defaultUsername;
             _service.Logout();
+            _suppressAutoSyncToggle = true;
+            _chkAutoSyncSwitch.Checked = false;
+            _suppressAutoSyncToggle = false;
+            _onAutoSyncChanged(false);
             _onNewerBadgeChanged(false, null);
             SwitchToLoginView(prevUser, "已退出云存档登录。", HubTheme.TextSecondary);
         }

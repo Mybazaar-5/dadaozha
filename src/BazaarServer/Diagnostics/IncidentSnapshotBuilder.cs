@@ -1202,7 +1202,7 @@ public static class IncidentSnapshotBuilder
             {
                 try
                 {
-                    var avail = modHost.GetAllAvailableMutators(rules.SelectedModIds);
+                    var avail = modHost.GetAllAvailableMutators(BazaarCore.Mods.RunContentSelection.FromRules(rules));
                     if (avail.Count > 0)
                         extraMutators = avail.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
                 }

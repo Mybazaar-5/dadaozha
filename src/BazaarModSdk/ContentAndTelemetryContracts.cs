@@ -91,6 +91,9 @@ public sealed class CardVisualBinding
 
     /// <summary>VisualTarget == HeroPortrait 时的可选目标皮肤限定（空/"*"=全部，"default"=仅默认原皮，或具体皮肤名/GUID）。</summary>
     public string? HeroPortraitTargetSkinId { get; set; }
+
+    /// <summary>可选占格尺寸覆盖（Small / Medium / Large），用于历史版本或补丁改尺寸时同步校准 2D 预览比例。</summary>
+    public string? SizeOverride { get; set; }
 }
 
 /// <summary>
@@ -348,6 +351,18 @@ public sealed class CardTextOverride
 
     /// <summary>附加纯展示标签（不改动底层 Card.Tags，确保联机协议与第三方界面叠加层兼容）。</summary>
     public string[]? ExtraDisplayTags { get; set; }
+
+    /// <summary>为 true 时用 ExtraDisplayTags 完整替代原版可见标签集合（支持删光原版标签）；为 false 时执行追加合并。</summary>
+    public bool ReplaceTags { get; set; }
+
+    /// <summary>为 true 时屏蔽原版 20.3 静态任务表挂在该模板上的残留任务（如历史无任务版卡牌）。</summary>
+    public bool ClearQuests { get; set; }
+
+    /// <summary>可选历史版本标题角标（如 "v1.0.0"），局内悬浮详情标题末尾自动展示 [v1.0.0]。</summary>
+    public string? VersionBadge { get; set; }
+
+    /// <summary>可选占格尺寸覆盖（Small / Medium / Large），供局内 2D 预览比例与尺寸标签同步显示。</summary>
+    public string? SizeOverride { get; set; }
 
     /// <summary>五阶属性表（Bronze/Silver/Gold/Diamond/Legendary），供局内自定义卡升阶对比与详情预览精准渲染各阶数值。</summary>
     public Dictionary<string, Dictionary<string, double>>? TierAttributes { get; set; }

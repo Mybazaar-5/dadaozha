@@ -295,10 +295,33 @@ public static class HubTheme
         grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         grid.MultiSelect = false;
         grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-        grid.RowTemplate.Height = 34;
         grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
         grid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.Single;
-        grid.ColumnHeadersHeight = 34;
+
+        void ApplyScaledGridMetrics()
+        {
+            if (grid.IsDisposed) return;
+            int rowH = Scale(grid, 34);
+            int padX = Scale(grid, 10);
+            grid.RowTemplate.Height = rowH;
+            grid.ColumnHeadersHeight = rowH;
+            if (grid.ColumnHeadersDefaultCellStyle != null)
+            {
+                grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(padX, 0, padX, 0);
+            }
+            if (grid.DefaultCellStyle != null)
+            {
+                grid.DefaultCellStyle.Padding = new Padding(padX, 0, padX, 0);
+            }
+            if (grid.AlternatingRowsDefaultCellStyle != null)
+            {
+                grid.AlternatingRowsDefaultCellStyle.Padding = new Padding(padX, 0, padX, 0);
+            }
+            foreach (DataGridViewRow row in grid.Rows)
+            {
+                row.Height = rowH;
+            }
+        }
 
         grid.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
         {
@@ -308,7 +331,7 @@ public static class HubTheme
             SelectionBackColor = Surface0,
             SelectionForeColor = GoldLight,
             Alignment = DataGridViewContentAlignment.MiddleLeft,
-            Padding = new Padding(10, 0, 10, 0)
+            Padding = new Padding(Scale(grid, 10), 0, Scale(grid, 10), 0)
         };
 
         grid.DefaultCellStyle = new DataGridViewCellStyle
@@ -318,7 +341,7 @@ public static class HubTheme
             Font = FontBody,
             SelectionBackColor = ColorTranslator.FromHtml("#263042"),
             SelectionForeColor = GoldBright,
-            Padding = new Padding(10, 0, 10, 0)
+            Padding = new Padding(Scale(grid, 10), 0, Scale(grid, 10), 0)
         };
 
         grid.AlternatingRowsDefaultCellStyle = new DataGridViewCellStyle
@@ -328,8 +351,12 @@ public static class HubTheme
             Font = FontBody,
             SelectionBackColor = ColorTranslator.FromHtml("#263042"),
             SelectionForeColor = GoldBright,
-            Padding = new Padding(10, 0, 10, 0)
+            Padding = new Padding(Scale(grid, 10), 0, Scale(grid, 10), 0)
         };
+
+        ApplyScaledGridMetrics();
+        grid.HandleCreated += (_, _) => ApplyScaledGridMetrics();
+        grid.DpiChangedAfterParent += (_, _) => ApplyScaledGridMetrics();
     }
 
     /// <summary>

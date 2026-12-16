@@ -114,12 +114,9 @@ public static class EnchantmentConvergenceHub
                 || !string.Equals(prevExtraKey, curExtraKey, StringComparison.OrdinalIgnoreCase);
             bool contentChanged = !string.Equals(beforeFullKey, afterFullKey, StringComparison.OrdinalIgnoreCase);
 
-            if (!result.TinyApplied
-                && (primaryChanged || extraChanged || contentChanged)
-                && (maxSlots > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(prevExtraKey) || !string.IsNullOrEmpty(curExtraKey)))
+            if (!result.TinyApplied && (primaryChanged || extraChanged || contentChanged))
             {
-                if (run != null)
-                    run.VisualBindingsRevision++;
+                BumpRevisionForEnchantmentChange(run);
             }
 
             if (emitCardEnchantedEvent
@@ -202,11 +199,9 @@ public static class EnchantmentConvergenceHub
 
         bool dtoPrimaryChanged = prevEntryEnch != entry.Enchantment;
         bool dtoExtraChanged = !string.Equals(prevExtraKey, dtoCurExtraKey, StringComparison.OrdinalIgnoreCase);
-        if ((dtoPrimaryChanged || dtoExtraChanged)
-            && (maxSlots > 1 || !string.IsNullOrEmpty(prevExtraKey) || !string.IsNullOrEmpty(dtoCurExtraKey)))
+        if (dtoPrimaryChanged || dtoExtraChanged)
         {
-            if (run != null)
-                run.VisualBindingsRevision++;
+            BumpRevisionForEnchantmentChange(run);
         }
 
         if (emitCardEnchantedEvent && events != null && (dtoPrimaryChanged || dtoExtraChanged))
@@ -259,11 +254,9 @@ public static class EnchantmentConvergenceHub
             bool extraChanged = result.ExtraEnchantmentsChanged
                 || !string.Equals(prevExtraKey, curExtraKey, StringComparison.OrdinalIgnoreCase);
 
-            if ((primaryChanged || extraChanged)
-                && (maxSlots > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(prevExtraKey) || !string.IsNullOrEmpty(curExtraKey)))
+            if (primaryChanged || extraChanged)
             {
-                if (run != null)
-                    run.VisualBindingsRevision++;
+                BumpRevisionForEnchantmentChange(run);
             }
 
             if (emitCardEnchantedEvent && events != null && primaryChanged)
@@ -291,10 +284,9 @@ public static class EnchantmentConvergenceHub
         entry.CachedExtraEnchantments = null;
         entry.LastSyncedExtraEnchantmentsKey = string.Empty;
 
-        if (hadAny && (maxSlots > 1 || !string.IsNullOrEmpty(prevExtraKey)))
+        if (hadAny)
         {
-            if (run != null)
-                run.VisualBindingsRevision++;
+            BumpRevisionForEnchantmentChange(run);
         }
 
         if (emitCardEnchantedEvent && events != null && prevEntryEnch.HasValue)
@@ -384,11 +376,9 @@ public static class EnchantmentConvergenceHub
                 || !string.Equals(prevExtraKey, curExtraKey, StringComparison.OrdinalIgnoreCase);
             bool contentChanged = !string.Equals(beforeFullKey, afterFullKey, StringComparison.OrdinalIgnoreCase);
 
-            if ((primaryChanged || extraChanged || contentChanged)
-                && (maxSlots > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(prevExtraKey) || !string.IsNullOrEmpty(curExtraKey)))
+            if (primaryChanged || extraChanged || contentChanged)
             {
-                if (run != null)
-                    run.VisualBindingsRevision++;
+                BumpRevisionForEnchantmentChange(run);
             }
 
             return new EnchantmentMutationResult(
@@ -445,10 +435,9 @@ public static class EnchantmentConvergenceHub
         string dtoAfterKey = BuildFullEnchantmentContentKey(target);
         bool dtoChanged = !string.Equals(beforeFullKey, dtoAfterKey, StringComparison.OrdinalIgnoreCase);
 
-        if (dtoChanged && (maxSlots > 1 || !string.IsNullOrEmpty(prevExtraKey) || !string.IsNullOrEmpty(dtoExtraKey)))
+        if (dtoChanged)
         {
-            if (run != null)
-                run.VisualBindingsRevision++;
+            BumpRevisionForEnchantmentChange(run);
         }
 
         return new EnchantmentMutationResult(
@@ -517,11 +506,9 @@ public static class EnchantmentConvergenceHub
             });
         }
 
-        if ((primaryChanged || extraChanged)
-            && (maxSlots > 1 || core.ExtraEnchantments.Count > 0 || !string.IsNullOrEmpty(prevExtraKey) || !string.IsNullOrEmpty(curExtraKey)))
+        if (primaryChanged || extraChanged)
         {
-            if (run != null)
-                run.VisualBindingsRevision++;
+            BumpRevisionForEnchantmentChange(run);
         }
 
         return new EnchantmentMutationResult(
@@ -536,8 +523,8 @@ public static class EnchantmentConvergenceHub
 
     /// <summary>
     /// 统一登记新生成 / 变形 / 镜像克隆 / 批处理发牌条目的附魔与副附魔镜像：
-    /// 无论该卡是否为自定义 Mod 卡，只要存在副附魔即强制递增 <c>run.VisualBindingsRevision</c>，
-    /// 彻底根除纯原版多附魔新卡/变形卡漏推侧带的问题。
+    /// 只要存在副附魔，或在多附魔槽位局下存在任一非 Tiny 主附魔，即内在递增 <c>run.VisualBindingsRevision</c>，
+    /// 彻底消除纯原版单/多附魔新卡与变形卡依赖出口 W8b 兜底擦屁股的隐患。
     /// </summary>
     public static void RegisterEntryEnchantmentState(
         RunState? run,
@@ -547,7 +534,8 @@ public static class EnchantmentConvergenceHub
         if (entry == null)
             return;
 
-        bool hasMultiEnchant = false;
+        bool hasPrimaryEnchant;
+        bool hasMultiEnchant;
         if (entry.CoreCard != null)
         {
             var core = entry.CoreCard;
@@ -556,18 +544,47 @@ public static class EnchantmentConvergenceHub
                 ? new List<string>(core.PermanentExtraEnchantments)
                 : null;
             entry.LastSyncedExtraEnchantmentsKey = RunState.BuildExtraEnchantmentsKey(core);
+            hasPrimaryEnchant = entry.Enchantment.HasValue;
             hasMultiEnchant = core.ExtraEnchantments.Count > 0 || core.PermanentExtraEnchantments.Count > 0;
         }
         else
         {
             entry.LastSyncedExtraEnchantmentsKey = BuildCachedExtraEnchantmentsKey(entry);
+            hasPrimaryEnchant = entry.Enchantment.HasValue && entry.Enchantment.Value != EEnchantmentType.Tiny;
             hasMultiEnchant = entry.CachedExtraEnchantments is { Count: > 0 };
         }
 
-        if (bumpRevisionIfMultiEnchant && hasMultiEnchant && run != null)
+        if (bumpRevisionIfMultiEnchant
+            && run != null
+            && (hasMultiEnchant || (hasPrimaryEnchant && run.GetMaxEnchantmentSlots() > 1)))
         {
-            run.VisualBindingsRevision++;
+            BumpRevisionForEnchantmentChange(run);
         }
+    }
+
+    /// <summary>
+    /// 当玩家买入、卖掉或销毁一件带附魔的持有物品时，在附魔中枢内主动推进 <c>run.VisualBindingsRevision</c>
+    /// （供 <c>RunEngine</c> 买卖/移除路径调用，保证多附魔侧带指纹变化 100% 由源头递增，不依赖 W8b 出口补救）。
+    /// </summary>
+    public static bool NotifyOwnedEnchantmentOwnershipChanged(RunState? run, RunState.CardEntry? entry)
+    {
+        if (run == null || entry == null || entry.Type != ECardType.Item)
+            return false;
+        string fullKey = BuildFullEnchantmentContentKey(entry);
+        if (string.IsNullOrEmpty(fullKey))
+            return false;
+        if (run.GetMaxEnchantmentSlots() > 1 || fullKey.Contains('|'))
+        {
+            BumpRevisionForEnchantmentChange(run);
+            return true;
+        }
+        return false;
+    }
+
+    private static void BumpRevisionForEnchantmentChange(RunState? run)
+    {
+        if (run != null)
+            run.VisualBindingsRevision++;
     }
 
     /// <summary>
@@ -636,6 +653,14 @@ public static class EnchantmentConvergenceHub
                 CardSize.Medium => ECardSize.Medium,
                 _ => ECardSize.Small,
             };
+            if (core.IsTiny)
+            {
+                entry.Attributes[ECardAttributeType.Tiny] = 1;
+            }
+            else if (entry.Attributes.ContainsKey(ECardAttributeType.Tiny) && !core.BaseAttributes.ContainsKey("Tiny"))
+            {
+                entry.Attributes.Remove(ECardAttributeType.Tiny);
+            }
         }
 
         var expectedTags = new HashSet<ECardTag>();

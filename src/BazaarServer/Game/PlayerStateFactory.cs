@@ -1,3 +1,4 @@
+using BazaarCore.Combat;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
@@ -480,7 +481,45 @@ public static class PlayerStateFactory
         => string.Equals(encTpl?.ModBossType, "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Layer 1 唯一「镜中之我（DayStartPlayerMirror）」战斗修正器构造入口（供 <see cref="RunEngine"/> 与
+    /// <see cref="BazaarServer.Advisor.AdvisorService"/> 同源复用）：
+    /// 彻底剔除无尽爬塔（Day 11+ 1.5x~33x 血量 / 1.3x~13x 攻 / 28% CDR）、AllMini PvE 补偿、BossRush 波次缩放与
+    /// 单边 <see cref="CustomRunRuleSet.EnemyStatMultiplier"/>，仅保留双边对称突变词条与双方各自海克斯强化，
+    /// 根治 BUG-MVH8 无尽模式镜像倍率暴走与 999999 撞顶。
+    /// </summary>
+    public static CombatModifiers BuildMirrorBossCombatModifiers(
+        CustomRunRuleSet? rules,
+        int day,
+        IReadOnlyDictionary<string, MutatorMetadata>? customMutators = null,
+        IReadOnlyCollection<string>? p1HextechIds = null,
+        IReadOnlyCollection<string>? p2HextechIds = null)
+    {
+        int clampedDay = Math.Max(1, day);
+        CustomRunRuleSet? mirrorRules = null;
+        if (rules != null)
+        {
+            mirrorRules = rules.CloneNormalized(extraMutators: null, preserveUnregisteredMutators: true);
+            mirrorRules.EnemyStatMultiplier = 1.0;
+        }
+
+        return CombatModifiers.FromRulesAndDay(
+            mirrorRules,
+            clampedDay,
+            isBossRush: false,
+            isPve: false,
+            bossRushWave: 0,
+            isSymmetricHumanPvp: false,
+            endlessGhostSourceDay: clampedDay,
+            customMutators: customMutators,
+            activeHextechIds: p1HextechIds,
+            p2HextechIds: p2HextechIds);
+    }
+
+    /// <summary>
     /// Layer 1 同源只读克隆玩家快照用于开天镜像冻结或军师并发模拟（严格经 <see cref="CreateForMonster"/> 构造，不裸写 <c>new PlayerState(</c>）。
+    /// BUG-MVH8 根治：仅基于 <paramref name="source"/> 的非光环基础生命（<c>Attributes["HealthMax"]</c>）与非光环 Day/Hour 层按
+    /// <paramref name="hpMultiplier"/> 缩放，绝不把已包含腰带/典当行/技能光环乘区的有效 <c>source.HealthMax</c> 烘焙回基础血量，
+    /// 保证冻结克隆、镜像 Boss 构造与战前 <c>AuraEngine.RecalculateAuras</c> 严格幂等且永不重复叠乘光环。
     /// </summary>
     public static PlayerState ClonePlayerStateForMirrorSnapshot(
         PlayerState source,
@@ -490,7 +529,11 @@ public static class PlayerStateFactory
         string cardIdPrefix = "mir_")
     {
         ArgumentNullException.ThrowIfNull(source);
-        int scaledHp = Math.Max(1, (int)Math.Round(Math.Max(1, source.HealthMax) * (hpMultiplier > 0.01 ? hpMultiplier : 1.0)));
+        double effectiveHpMult = (double.IsFinite(hpMultiplier) && hpMultiplier > 0.01) ? hpMultiplier : 1.0;
+        double rawBaseHp = source.Attributes.TryGetValue("HealthMax", out double attrHp) && double.IsFinite(attrHp) && attrHp > 0
+            ? attrHp
+            : Math.Max(1.0, source.HealthMax);
+        int scaledHp = Math.Max(1, SafeMath.ToSafeInt(Math.Round(rawBaseHp * effectiveHpMult), 1, EndlessTowerScaler.MaxEnemyHealthCap));
 
         var clone = CreateForMonster(
             playerId: playerId,
@@ -505,6 +548,26 @@ public static class PlayerStateFactory
             maxEnchantmentSlots: source.MaxEnchantmentSlots,
             cards: source.Hand.Cards,
             skills: source.Skills);
+
+        clone.Day = source.Day;
+        clone.Hour = source.Hour;
+        clone.Wins = source.Wins;
+        clone.Losses = source.Losses;
+        clone.Hand.UnlockedMask = source.Hand.UnlockedMask;
+        clone.Stash.UnlockedMask = source.Stash.UnlockedMask;
+
+        // 保留其余永久基础属性（不覆盖已缩放的 HealthMax / Health，且严禁把 AuraAdd / AuraMult 写回永久层）
+        foreach (var (k, v) in source.Attributes)
+        {
+            if (string.IsNullOrWhiteSpace(k) || !double.IsFinite(v)) continue;
+            if (k.Equals("HealthMax", StringComparison.OrdinalIgnoreCase) || k.Equals("Health", StringComparison.OrdinalIgnoreCase))
+                continue;
+            clone.Attributes[k] = v;
+        }
+
+        // 复制非光环限时层（Hour / Day），若存在临时 HealthMax 加值则按同倍率缩放，确保多次克隆完全幂等
+        CopyNonAuraPlayerLayer(source.HourAdd, source.HourAdditiveMult, source.HourMult, effectiveHpMult, clone, isHourLayer: true);
+        CopyNonAuraPlayerLayer(source.DayAdd, source.DayAdditiveMult, source.DayMult, effectiveHpMult, clone, isHourLayer: false);
 
         int itIdx = 0;
         foreach (var item in source.Hand.Cards)
@@ -521,6 +584,32 @@ public static class PlayerStateFactory
 
         clone.PrepareForCombat();
         return clone;
+    }
+
+    private static void CopyNonAuraPlayerLayer(
+        Dictionary<string, double> srcAdd,
+        Dictionary<string, double> srcAdditiveMult,
+        Dictionary<string, double> srcMult,
+        double hpMult,
+        PlayerState target,
+        bool isHourLayer)
+    {
+        if (srcAdd.Count == 0 && srcAdditiveMult.Count == 0 && srcMult.Count == 0)
+            return;
+
+        Dictionary<string, double> effectiveAdd = srcAdd;
+        if (Math.Abs(hpMult - 1.0) > 1e-6 && srcAdd.TryGetValue("HealthMax", out double hpLayerAdd) && Math.Abs(hpLayerAdd) > 1e-9)
+        {
+            effectiveAdd = new Dictionary<string, double>(srcAdd, StringComparer.OrdinalIgnoreCase)
+            {
+                ["HealthMax"] = Math.Round(hpLayerAdd * hpMult),
+            };
+        }
+
+        if (isHourLayer)
+            PlayerLayerModifierBridge.ApplyHourLayer(target, effectiveAdd, srcMult, srcAdditiveMult);
+        else
+            PlayerLayerModifierBridge.ApplyDayLayer(target, effectiveAdd, srcMult, srcAdditiveMult);
     }
 
     /// <summary>

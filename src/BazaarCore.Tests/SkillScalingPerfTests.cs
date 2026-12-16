@@ -339,18 +339,23 @@ public sealed class SkillScalingPerfTests
     [Fact]
     public void Profile_AdvisorBoardAnalysis_With120Skills_AndAdaptiveSampling()
     {
-        // 验证高技能自适应采样档位（<40 零变化，40+ 与 80+ 阶梯降载护航 /commands）
+        // 验证高技能自适应采样档位（<40 零变化，40+/80+/120+/160+ 阶梯降载护航 /commands 与超深长局防超时）
         Assert.Equal(AdvisorService.DefaultBoardSamples, AdvisorService.ResolveAdaptiveBoardSamples(0));
         Assert.Equal(AdvisorService.DefaultBoardSamples, AdvisorService.ResolveAdaptiveBoardSamples(39));
         Assert.Equal(10, AdvisorService.ResolveAdaptiveBoardSamples(40));
         Assert.Equal(10, AdvisorService.ResolveAdaptiveBoardSamples(79));
         Assert.Equal(6, AdvisorService.ResolveAdaptiveBoardSamples(80));
-        Assert.Equal(6, AdvisorService.ResolveAdaptiveBoardSamples(150));
+        Assert.Equal(6, AdvisorService.ResolveAdaptiveBoardSamples(119));
+        Assert.Equal(3, AdvisorService.ResolveAdaptiveBoardSamples(120));
+        Assert.Equal(3, AdvisorService.ResolveAdaptiveBoardSamples(150));
+        Assert.Equal(2, AdvisorService.ResolveAdaptiveBoardSamples(160));
 
         Assert.Equal(AdvisorService.DefaultMonsterSamples, AdvisorService.ResolveAdaptiveMonsterSamples(0));
         Assert.Equal(AdvisorService.DefaultMonsterSamples, AdvisorService.ResolveAdaptiveMonsterSamples(39));
         Assert.Equal(24, AdvisorService.ResolveAdaptiveMonsterSamples(40));
-        Assert.Equal(12, AdvisorService.ResolveAdaptiveMonsterSamples(80));
+        Assert.Equal(8, AdvisorService.ResolveAdaptiveMonsterSamples(80));
+        Assert.Equal(4, AdvisorService.ResolveAdaptiveMonsterSamples(120));
+        Assert.Equal(2, AdvisorService.ResolveAdaptiveMonsterSamples(160));
 
         var shared = TestInfrastructure.SharedGameDataFixture.Shared;
         var sc = BuildHighSkillScenario(shared, 120, 0);

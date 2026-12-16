@@ -41,6 +41,7 @@ public sealed class QuickLaunchPage : UserControl
 
     private readonly StatusPill _pillSaveBadge;
     private readonly Label _lblSaveDirPath;
+    private readonly GoldToggleChip _chkAutoSyncCloudSave;
     private readonly GoldButton _btnCloudSave;
     private readonly GoldButton _btnSaveTransfer;
     private readonly GoldButton _btnExportSave;
@@ -55,6 +56,7 @@ public sealed class QuickLaunchPage : UserControl
     private bool _suppressSavedServerSelection;
     private bool _rememberedSelfHostedBypassSteam = true;
     private bool _suppressBypassSteamRemember;
+    private bool _suppressAutoSyncCloudEvent;
 
     public event Action? AutoLocateRequested;
     public event Action? BrowseGameDirRequested;
@@ -68,6 +70,7 @@ public sealed class QuickLaunchPage : UserControl
     public event Action? ExportSaveBackupRequested;
     public event Action? ImportSaveBackupRequested;
     public event Action? CloudSaveRequested;
+    public event Action<bool>? AutoSyncCloudSaveToggled;
     public event Action? SaveTransferRequested;
     public event Action? CheckOnlineUpdateRequested;
     public event Action? OpenSaveDirRequested;
@@ -76,7 +79,7 @@ public sealed class QuickLaunchPage : UserControl
 
     public QuickLaunchPage()
     {
-        AutoScaleMode = AutoScaleMode.Dpi;
+        SuspendLayout();
         BackColor = HubTheme.BgWindow;
         Dock = DockStyle.Fill;
         DoubleBuffered = true;
@@ -84,7 +87,7 @@ public sealed class QuickLaunchPage : UserControl
         var scroll = new DarkScrollPanel
         {
             Dock = DockStyle.Fill,
-            Padding = new Padding(24, 18, 24, 20)
+            Padding = new Padding(22, 16, 22, 18)
         };
 
         var root = new TableLayoutPanel
@@ -103,57 +106,64 @@ public sealed class QuickLaunchPage : UserControl
         var heroCard = new GoldCardPanel
         {
             Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Highlighted = true,
             UseHeroGradient = true,
             AccentBarColor = HubTheme.Gold,
-            Height = 148,
             Margin = new Padding(0, 0, 0, 14),
             Padding = new Padding(22, 16, 20, 16)
         };
 
         var heroGrid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
         heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 296));
+        heroGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 304));
 
         // Hero 左侧信息栈
         var heroLeft = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 4,
             BackColor = Color.Transparent,
-            Margin = new Padding(0, 0, 20, 0)
+            Margin = new Padding(0, 0, 18, 0)
         };
         heroLeft.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        heroLeft.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        heroLeft.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-        heroLeft.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-        heroLeft.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        heroLeft.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        heroLeft.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        heroLeft.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        heroLeft.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var pillsFlow = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             BackColor = Color.Transparent,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 0, 0, 4)
         };
-        _pillHeroMode = new StatusPill { Height = 24, Margin = new Padding(0, 1, 8, 0) };
+        _pillHeroMode = new StatusPill { Height = 24, Margin = new Padding(0, 1, 8, 2) };
         string defaultModeLabel = _preset.HasPresetRemote ? _preset.PresetRemoteName : "本地单机离线版";
         HubIconKind defaultModeIcon = _preset.HasPresetRemote ? HubIconKind.ServerCloud : HubIconKind.ServerLocal;
         _pillHeroMode.SetState(PillTone.Gold, defaultModeLabel, showDot: false, icon: defaultModeIcon);
 
-        _pillHeroNet = new StatusPill { Height = 24, Margin = new Padding(0, 1, 8, 0) };
+        _pillHeroNet = new StatusPill { Height = 24, Margin = new Padding(0, 1, 8, 2) };
         _pillHeroNet.SetState(PillTone.Neutral, "正在探测节点...", showDot: true);
 
-        var pillPtrHint = new StatusPill { Height = 24, Margin = new Padding(0, 1, 0, 0) };
+        var pillPtrHint = new StatusPill { Height = 24, Margin = new Padding(0, 1, 0, 2) };
         pillPtrHint.SetState(PillTone.Amber, "PTR 测试服分支", showDot: false, icon: HubIconKind.Warning);
 
         pillsFlow.Controls.Add(_pillHeroMode);
@@ -168,9 +178,9 @@ public sealed class QuickLaunchPage : UserControl
                 : "准备启动本地单机离线版",
             Font = HubTheme.FontHeroTitle,
             ForeColor = HubTheme.TextPrimary,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Margin = new Padding(0)
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            Margin = new Padding(0, 2, 0, 4)
         };
         heroLeft.Controls.Add(_lblHeroTitle, 0, 1);
 
@@ -179,19 +189,20 @@ public sealed class QuickLaunchPage : UserControl
             Text = "选好服务器和昵称后点击右侧按钮即可开始，单机存档会独立保存。",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft,
-            AutoEllipsis = true,
-            Margin = new Padding(0)
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 6)
         };
+        HubDpiLayout.BindResponsiveWrap(_lblActionStatus, heroLeft);
         heroLeft.Controls.Add(_lblActionStatus, 0, 2);
 
         _progressBar = new GoldProgressBar
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 20,
             ShowPercentage = true,
             Value = 0,
-            Margin = new Padding(0, 6, 0, 2)
+            Margin = new Padding(0, 4, 0, 2)
         };
         heroLeft.Controls.Add(_progressBar, 0, 3);
 
@@ -199,14 +210,16 @@ public sealed class QuickLaunchPage : UserControl
         var heroRight = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 2,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
         heroRight.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        heroRight.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));
-        heroRight.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        heroRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        heroRight.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _btnLaunch = new GoldButton
         {
@@ -215,19 +228,22 @@ public sealed class QuickLaunchPage : UserControl
             Font = HubTheme.FontLargeAction,
             Icon = HubIconKind.Play,
             CornerRadius = 10,
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0, 4, 0, 8)
+            Dock = DockStyle.Top,
+            Height = 56,
+            LogicalMinHeight = 52,
+            Margin = new Padding(0, 2, 0, 8)
         };
         _btnLaunch.Click += (_, _) => LaunchRequested?.Invoke();
         heroRight.Controls.Add(_btnLaunch, 0, 0);
 
         var subActions = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 38,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
-            Margin = new Padding(0, 2, 0, 2)
+            Margin = new Padding(0)
         };
         subActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         subActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
@@ -285,22 +301,23 @@ public sealed class QuickLaunchPage : UserControl
         var srvHeader = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 34,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0, 0, 0, 10)
         };
         srvHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        srvHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
-        srvHeader.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        srvHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         var srvTitleFlow = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
-            Height = 34,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
+            WrapContents = true,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
@@ -310,7 +327,7 @@ public sealed class QuickLaunchPage : UserControl
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             AutoSize = true,
-            Margin = new Padding(0, 6, 10, 0)
+            Margin = new Padding(0, 6, 10, 2)
         });
         srvTitleFlow.Controls.Add(new Label
         {
@@ -318,7 +335,7 @@ public sealed class QuickLaunchPage : UserControl
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextMuted,
             AutoSize = true,
-            Margin = new Padding(0, 8, 0, 0)
+            Margin = new Padding(0, 8, 0, 2)
         });
         srvHeader.Controls.Add(srvTitleFlow, 0, 0);
 
@@ -327,8 +344,10 @@ public sealed class QuickLaunchPage : UserControl
             Text = "测速刷新",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Refresh,
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0)
+            AutoSize = true,
+            LogicalMinWidth = 108,
+            LogicalMinHeight = 34,
+            Margin = new Padding(8, 0, 0, 0)
         };
         _btnRefreshPing.Click += (_, _) => ProbeRefreshRequested?.Invoke();
         srvHeader.Controls.Add(_btnRefreshPing, 1, 0);
@@ -338,7 +357,7 @@ public sealed class QuickLaunchPage : UserControl
         var cardsGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 114,
+            Height = 122,
             ColumnCount = colCount,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -395,7 +414,8 @@ public sealed class QuickLaunchPage : UserControl
         _customUrlRow = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 46,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Visible = false,
             BackColor = Color.Transparent,
             Padding = new Padding(0, 10, 0, 0),
@@ -403,29 +423,33 @@ public sealed class QuickLaunchPage : UserControl
         };
         var customGrid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 4,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
-        customGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 106));
+        customGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         customGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
         customGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
-        customGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 106));
+        customGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         customGrid.Controls.Add(new Label
         {
             Text = "自定义服地址",
             Font = HubTheme.FontBodyBold,
             ForeColor = HubTheme.GoldLight,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 0, 10, 0)
         }, 0, 0);
 
         _txtCustomUrl = new GoldTextBox
         {
             Dock = DockStyle.Fill,
+            Height = 36,
             Text = "http://127.0.0.1:8080",
             PlaceholderText = "例如：http://127.0.0.1:8080",
             Margin = new Padding(0, 1, 8, 1)
@@ -440,7 +464,8 @@ public sealed class QuickLaunchPage : UserControl
         _cmbSavedServers = new GoldComboBox
         {
             Dock = DockStyle.Fill,
-            Margin = new Padding(0, 2, 8, 2)
+            Height = 36,
+            Margin = new Padding(0, 1, 8, 1)
         };
         void ApplyPickedSavedServer()
         {
@@ -458,7 +483,9 @@ public sealed class QuickLaunchPage : UserControl
             Text = "测试连接",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Refresh,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            LogicalMinWidth = 104,
+            LogicalMinHeight = 36,
             Margin = new Padding(0, 1, 0, 1)
         };
         btnTestCustom.Click += (_, _) => ProbeRefreshRequested?.Invoke();
@@ -476,7 +503,8 @@ public sealed class QuickLaunchPage : UserControl
         var bottomSplit = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 204,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -489,30 +517,36 @@ public sealed class QuickLaunchPage : UserControl
         var gameCard = new GoldCardPanel
         {
             Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = new Padding(0, 0, 7, 0),
             Padding = new Padding(18, 14, 18, 14)
         };
         var gameLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 4,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
         gameLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        gameLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        gameLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         gameLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        gameLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+        gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var gameHeader = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 0, 0, 4)
         };
         gameHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         gameHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -521,18 +555,19 @@ public sealed class QuickLaunchPage : UserControl
             Text = "游戏安装目录",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft
+            AutoSize = true,
+            Anchor = AnchorStyles.Left
         }, 0, 0);
 
-        _pillGameBadge = new StatusPill { Height = 22, Margin = new Padding(6, 2, 0, 0) };
+        _pillGameBadge = new StatusPill { Height = 22, Margin = new Padding(6, 0, 0, 0) };
         _pillGameBadge.SetState(PillTone.Neutral, "检测中", showDot: true);
         gameHeader.Controls.Add(_pillGameBadge, 1, 0);
         gameLayout.Controls.Add(gameHeader, 0, 0);
 
         _txtGameDir = new GoldTextBox
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 36,
             ReadOnly = true,
             PlaceholderText = "未检测到 TheBazaar.exe，请探测或手动选择...",
             Margin = new Padding(0, 4, 0, 4)
@@ -544,19 +579,22 @@ public sealed class QuickLaunchPage : UserControl
             Text = "正在自动扫描 Steam 库与本机目录...",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.TopLeft,
-            Padding = new Padding(0, 4, 0, 4)
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            MinimumSize = new Size(0, 38),
+            Padding = new Padding(0, 4, 0, 6)
         };
+        HubDpiLayout.BindResponsiveWrap(_lblGameStatus, gameLayout);
         gameLayout.Controls.Add(_lblGameStatus, 0, 2);
 
         var gameBtnRow = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 36,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 4, 0, 0)
         };
         gameBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34));
         gameBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33));
@@ -601,29 +639,35 @@ public sealed class QuickLaunchPage : UserControl
         var playerCard = new GoldCardPanel
         {
             Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = new Padding(7, 0, 0, 0),
             Padding = new Padding(18, 14, 18, 14)
         };
         var playerLayout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 3,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
         playerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        playerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        playerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-        playerLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        playerLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        playerLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        playerLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var playerHeader = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 0, 0, 4)
         };
         playerHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         playerHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -633,7 +677,7 @@ public sealed class QuickLaunchPage : UserControl
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             AutoSize = true,
-            Margin = new Padding(0, 4, 8, 0)
+            Margin = new Padding(0, 2, 8, 0)
         }, 0, 0);
         playerHeader.Controls.Add(new Label
         {
@@ -648,19 +692,22 @@ public sealed class QuickLaunchPage : UserControl
 
         var nameRow = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0, 3, 0, 3)
         };
         nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 124));
-        nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
+        nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         _txtPlayerName = new GoldTextBox
         {
             Dock = DockStyle.Fill,
+            Height = 36,
             PlaceholderText = "输入玩家昵称...",
             Margin = new Padding(0, 1, 6, 1)
         };
@@ -670,7 +717,9 @@ public sealed class QuickLaunchPage : UserControl
             Text = "防撞号昵称",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Sparkle,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            LogicalMinWidth = 112,
+            LogicalMinHeight = 36,
             Margin = new Padding(0, 1, 6, 1)
         };
         btnGenName.Click += (_, _) => _txtPlayerName.Text = LauncherConfigService.GenerateCollisionSafePlayerName();
@@ -680,7 +729,9 @@ public sealed class QuickLaunchPage : UserControl
             Text = "保存配置",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Save,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            LogicalMinWidth = 96,
+            LogicalMinHeight = 36,
             Margin = new Padding(0, 1, 0, 1)
         };
         btnSaveCfg.Click += (_, _) => SavePlayerAndConfigRequested?.Invoke();
@@ -693,7 +744,9 @@ public sealed class QuickLaunchPage : UserControl
         // 2×2 现代胶囊开关网格（零白框、零截断）
         var optsGrid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 2,
             BackColor = Color.Transparent,
@@ -701,12 +754,12 @@ public sealed class QuickLaunchPage : UserControl
         };
         optsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         optsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        optsGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-        optsGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        optsGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        optsGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        _chkAutoSync = new GoldToggleChip { Text = "启动前同步插件与 Mod", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(0, 2, 5, 4) };
-        _chkAcceptServerMods = new GoldToggleChip { Text = "允许接收服务器 Mod", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(5, 2, 0, 4) };
-        _chkBypassSteam = new GoldToggleChip { Text = "脱离 Steam 启动依赖", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(0, 4, 5, 2) };
+        _chkAutoSync = new GoldToggleChip { Text = "启动前同步插件与 Mod", Checked = true, Dock = DockStyle.Fill, Height = 36, Margin = new Padding(0, 2, 5, 4) };
+        _chkAcceptServerMods = new GoldToggleChip { Text = "允许接收服务器 Mod", Checked = true, Dock = DockStyle.Fill, Height = 36, Margin = new Padding(5, 2, 0, 4) };
+        _chkBypassSteam = new GoldToggleChip { Text = "脱离 Steam 启动依赖", Checked = true, Dock = DockStyle.Fill, Height = 36, Margin = new Padding(0, 4, 5, 2) };
         _chkBypassSteam.CheckedChanged += (_, _) =>
         {
             if (!_suppressBypassSteamRemember && _selectedMode != ServerMode.PureOfficial && _chkBypassSteam.Enabled)
@@ -714,7 +767,7 @@ public sealed class QuickLaunchPage : UserControl
                 _rememberedSelfHostedBypassSteam = _chkBypassSteam.Checked;
             }
         };
-        _chkUnlockAll = new GoldToggleChip { Text = "解锁全英雄与藏品", Checked = true, Dock = DockStyle.Fill, Margin = new Padding(5, 4, 0, 2) };
+        _chkUnlockAll = new GoldToggleChip { Text = "解锁全英雄与藏品", Checked = true, Dock = DockStyle.Fill, Height = 36, Margin = new Padding(5, 4, 0, 2) };
 
         optsGrid.Controls.Add(_chkAutoSync, 0, 0);
         optsGrid.Controls.Add(_chkAcceptServerMods, 1, 0);
@@ -732,34 +785,40 @@ public sealed class QuickLaunchPage : UserControl
         var saveCard = new GoldCardPanel
         {
             Dock = DockStyle.Top,
-            Height = 176,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Margin = new Padding(0, 14, 0, 0),
-            Padding = new Padding(18, 12, 18, 12)
+            Padding = new Padding(18, 12, 18, 14)
         };
 
         var saveLayout = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 4,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
         saveLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        saveLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
-        saveLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        saveLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var saveHeaderRow = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 0, 0, 4)
         };
         saveHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        saveHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         saveHeaderRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         saveHeaderRow.Controls.Add(new Label
@@ -767,13 +826,30 @@ public sealed class QuickLaunchPage : UserControl
             Text = "存档与在线更新（支持 PC 与手机互通）",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft
+            AutoSize = true,
+            Anchor = AnchorStyles.Left
         }, 0, 0);
 
-        _pillSaveBadge = new StatusPill { Height = 24, Margin = new Padding(8, 2, 0, 0) };
+        _chkAutoSyncCloudSave = new GoldToggleChip
+        {
+            Text = "自动同步云存档",
+            Checked = false,
+            AutoSize = true,
+            Margin = new Padding(8, 0, 8, 0)
+        };
+        _chkAutoSyncCloudSave.CheckedChanged += (_, _) =>
+        {
+            if (_suppressAutoSyncCloudEvent) return;
+            AutoSyncCloudSaveToggled?.Invoke(_chkAutoSyncCloudSave.Checked);
+        };
+        _cloudSaveToolTip.SetToolTip(
+            _chkAutoSyncCloudSave,
+            "开启后，启动游戏前自动检查云端新档，退出游戏后自动上传本机进度；有冲突时会先询问，不会悄悄覆盖旧档。");
+        saveHeaderRow.Controls.Add(_chkAutoSyncCloudSave, 1, 0);
+
+        _pillSaveBadge = new StatusPill { Height = 24, Margin = new Padding(0, 2, 0, 0) };
         _pillSaveBadge.SetState(PillTone.Green, "存档独立保存", showDot: false, icon: HubIconKind.Shield);
-        saveHeaderRow.Controls.Add(_pillSaveBadge, 1, 0);
+        saveHeaderRow.Controls.Add(_pillSaveBadge, 2, 0);
         saveLayout.Controls.Add(saveHeaderRow, 0, 0);
 
         _lblSaveDirPath = new Label
@@ -781,21 +857,23 @@ public sealed class QuickLaunchPage : UserControl
             Text = "存档目录：正在定位...",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 24,
             TextAlign = ContentAlignment.MiddleLeft,
             AutoEllipsis = true,
-            Margin = new Padding(0, 0, 0, 4)
+            Margin = new Padding(0, 0, 0, 6)
         };
         saveLayout.Controls.Add(_lblSaveDirPath, 0, 1);
 
         // 第一行高频操作：云存档 / 口令传存档 / 导出存档 / 导入存档 / 检查更新
         var savePrimaryRow = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 42,
             ColumnCount = 5,
             RowCount = 1,
             BackColor = Color.Transparent,
-            Margin = new Padding(0, 0, 0, 4)
+            Margin = new Padding(0, 0, 0, 6)
         };
         savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 24));
         savePrimaryRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 21));
@@ -863,7 +941,8 @@ public sealed class QuickLaunchPage : UserControl
         // 第二行日常维护：打开存档目录 / 清理更新残留 / 更新与存档说明
         var saveSecondaryRow = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 38,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -914,6 +993,11 @@ public sealed class QuickLaunchPage : UserControl
         scroll.Controls.Add(root);
         Controls.Add(scroll);
 
+        AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ResumeLayout(false);
+        PerformLayout();
+
         SelectServerMode(_preset.DefaultMode, notify: false);
     }
 
@@ -922,7 +1006,22 @@ public sealed class QuickLaunchPage : UserControl
     public string PlayerNameInput => _txtPlayerName.Text.Trim();
     public void SetPlayerNameInput(string playerName) => _txtPlayerName.Text = playerName?.Trim() ?? string.Empty;
     public bool AutoSyncBeforeLaunch => _chkAutoSync.Checked;
+    public bool AutoSyncCloudSave => _chkAutoSyncCloudSave.Checked;
     public bool AcceptServerMods => _chkAcceptServerMods.Checked;
+
+    public void SetAutoSyncCloudSaveChecked(bool enabled)
+    {
+        if (IsDisposed || Disposing || _chkAutoSyncCloudSave.IsDisposed) return;
+        _suppressAutoSyncCloudEvent = true;
+        try
+        {
+            _chkAutoSyncCloudSave.Checked = enabled;
+        }
+        finally
+        {
+            _suppressAutoSyncCloudEvent = false;
+        }
+    }
     public bool BypassSteam => _chkBypassSteam.Checked;
     public bool RememberedSelfHostedBypassSteam => _selectedMode == ServerMode.PureOfficial ? _rememberedSelfHostedBypassSteam : _chkBypassSteam.Checked;
     public bool UnlockEverything => _chkUnlockAll.Checked;
@@ -987,6 +1086,7 @@ public sealed class QuickLaunchPage : UserControl
             : snapshot.BypassSteam;
 
         _chkAutoSync.Checked = prefs.AutoSyncBeforeLaunch;
+        SetAutoSyncCloudSaveChecked(prefs.AutoSyncCloudSave);
         _chkAcceptServerMods.Checked = snapshot.AcceptServerMods;
         _suppressBypassSteamRemember = true;
         _chkBypassSteam.Enabled = true;
@@ -1241,6 +1341,7 @@ public sealed class QuickLaunchPage : UserControl
     public void SetSaveBackupBusy(bool busy)
     {
         _btnCloudSave.Enabled = !busy;
+        _chkAutoSyncCloudSave.Enabled = !busy;
         _btnSaveTransfer.Enabled = !busy;
         _btnExportSave.Enabled = !busy;
         _btnImportSave.Enabled = !busy;

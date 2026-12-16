@@ -996,21 +996,19 @@ public sealed class AuditWave2EncountersTests
         Assert.Equal(cargoHoldGuid, run.Cards[run.SelectionSet[0]].TemplateId);
     }
 
-    // ── P1-25：过期探险门票判定与全来源（Browse All Tickets / Surprise Me / Jungle Ruins）过滤 ──
+    // ── v17.3 全部探险门票跨日永不过期（一票进一次）与全来源正常出票 ──
 
     [Fact]
     public void P1_25_ExpiredExpeditionTickets_Predicate_And_AllGrantSourcesFiltered()
     {
-        // 1. 边界判定核验：Day 5 Hour 5 / Day 6 Hour 0 均未过期；Day 6 Hour 1 起 CrashSite 过期；Day 9 Hour 1 起 Jungle 过期；Day 10 Hour 1 起全过期
-        Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.CrashSiteExpeditionTicketId, 5, 5));
-        Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.CrashSiteExpeditionTicketId, 6, 0));
-        Assert.True(CardPool.IsExpeditionTicketExpired(CardPool.CrashSiteExpeditionTicketId, 6, 1));
-        Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.JungleExpeditionTicketId, 6, 1));
-        Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.JungleExpeditionTicketId, 9, 0));
-        Assert.True(CardPool.IsExpeditionTicketExpired(CardPool.JungleExpeditionTicketId, 9, 1));
-        Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.TinyWorldExpeditionTicketId, 9, 1));
-        Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.TinyWorldExpeditionTicketId, 10, 0));
-        Assert.True(CardPool.IsExpeditionTicketExpired(CardPool.TinyWorldExpeditionTicketId, 10, 1));
+        // 1. v17.3 门票新规：全部 3 张探险门票在任意天数与无尽高天均不过期，携带后次日 Hour 1 即可进房并核销 1 张
+        foreach (int testDay in new[] { 5, 6, 9, 10, 15, 30 })
+        {
+            Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.CrashSiteExpeditionTicketId, testDay, 1));
+            Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.JungleExpeditionTicketId, testDay, 1));
+            Assert.False(CardPool.IsExpeditionTicketExpired(CardPool.TinyWorldExpeditionTicketId, testDay, 1));
+            Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(testDay, 1));
+        }
 
         const string browseAllStepId = "cb0fd755-c9d9-4e2b-9096-de13c3773d30";
         const string surpriseMeStepId = "32dd98de-811c-45bc-98ab-9e416ccefba7";
@@ -1020,55 +1018,39 @@ public sealed class AuditWave2EncountersTests
         var jungleTicketGuid = Guid.Parse(CardPool.JungleExpeditionTicketId);
         var tinyTicketGuid = Guid.Parse(CardPool.TinyWorldExpeditionTicketId);
 
-        // 2. Browse All Tickets：Day 6 H1 仅含 Jungle + TinyWorld；Day 9 H1 仅含 TinyWorld；Day 10 H1 不发任何过期门票且不退化为全库随机物品
+        // 2. Browse All Tickets：在 Day 6 / Day 9 / Day 10 均正常展示全部 3 张有效门票，绝不退化为空架
+        foreach (uint testDay in new uint[] { 6, 9, 10 })
         {
-            var (run6, engine6) = CreateStartedRun(day: 6, hour: 1, gold: 50, seed: 25001);
-            var step6 = InjectStepIntoEncounter(run6, CardPool.TravelAgentEncounterId, browseAllStepId);
-            Assert.Null(engine6.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step6.InstanceId) }).Error);
-            var dealt6 = run6.SelectionSet.Select(id => run6.Cards[id].TemplateId).ToHashSet();
-            Assert.DoesNotContain(crashTicketGuid, dealt6);
-            Assert.Contains(jungleTicketGuid, dealt6);
-            Assert.Contains(tinyTicketGuid, dealt6);
-        }
-        {
-            var (run9, engine9) = CreateStartedRun(day: 9, hour: 1, gold: 50, seed: 25002);
-            var step9 = InjectStepIntoEncounter(run9, CardPool.TravelAgentEncounterId, browseAllStepId);
-            Assert.Null(engine9.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step9.InstanceId) }).Error);
-            var dealt9 = run9.SelectionSet.Select(id => run9.Cards[id].TemplateId).ToHashSet();
-            Assert.DoesNotContain(crashTicketGuid, dealt9);
-            Assert.DoesNotContain(jungleTicketGuid, dealt9);
-            Assert.Contains(tinyTicketGuid, dealt9);
-        }
-        {
-            var (run10, engine10) = CreateStartedRun(day: 10, hour: 1, gold: 50, seed: 25003);
-            var step10 = InjectStepIntoEncounter(run10, CardPool.TravelAgentEncounterId, browseAllStepId);
-            Assert.Null(engine10.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step10.InstanceId) }).Error);
-            foreach (var c in run10.Cards.Values.Where(x => x.Owner == ECombatantId.Player || run10.SelectionSet.Contains(x.InstanceId)))
-            {
-                Assert.False(CardPool.IsExpeditionTicketExpired(c.TemplateId.ToString(), 10, 1),
-                    $"Day 10 Hour 1 Browse All Tickets 绝不可发放过期门票 {c.TemplateId}");
-            }
-            Assert.Equal(ERunState.Choice, run10.State);
-            Assert.DoesNotContain(run10.Cards.Values, c => c.Owner == ECombatantId.Player && CardPool.IsExpeditionTicketTemplate(c.TemplateId.ToString()));
+            var (run, engine) = CreateStartedRun(day: testDay, hour: 1, gold: 50, seed: (int)(25000 + testDay));
+            var step = InjectStepIntoEncounter(run, CardPool.TravelAgentEncounterId, browseAllStepId);
+            Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step.InstanceId) }).Error);
+            var dealt = run.SelectionSet.Select(id => run.Cards[id].TemplateId).ToHashSet();
+            Assert.Contains(crashTicketGuid, dealt);
+            Assert.Contains(jungleTicketGuid, dealt);
+            Assert.Contains(tinyTicketGuid, dealt);
         }
 
-        // 3. Surprise Me 与 [Jungle Ruins] Grab the Loot：在 Day 6 / Day 9 / Day 10 多次抽选绝不发放任何过期门票
-        foreach (string stepId in new[] { surpriseMeStepId, jungleRuinsGrabLootStepId })
+        // 3. Surprise Me：在 Day 6 / Day 9 / Day 10 均必产出 1 张有效门票且永不过期
+        foreach (uint testDay in new uint[] { 6, 9, 10 })
         {
-            foreach (uint testDay in new uint[] { 6, 9, 10 })
+            var (run, engine) = CreateStartedRun(day: testDay, hour: 1, gold: 50, seed: (int)(25100 + testDay * 10));
+            var step = InjectStepIntoEncounter(run, CardPool.TravelAgentEncounterId, surpriseMeStepId);
+            Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step.InstanceId) }).Error);
+            Assert.True(run.Cards.Values.Any(c =>
+                (c.Owner == ECombatantId.Player || run.SelectionSet.Contains(c.InstanceId))
+                && CardPool.IsExpeditionTicketTemplate(c.TemplateId.ToString())));
+        }
+
+        // 4. [Jungle Ruins] Grab the Loot（门票组权重 1 / Common Loot 组权重 99）：在 Day 6 / Day 9 / Day 10 均正常产出 3 张候选卡且不过滤门票
+        foreach (uint testDay in new uint[] { 6, 9, 10 })
+        {
+            var (run, engine) = CreateStartedRun(day: testDay, hour: 1, gold: 50, seed: (int)(25200 + testDay * 10));
+            var step = InjectStepIntoEncounter(run, CardPool.TravelAgentEncounterId, jungleRuinsGrabLootStepId);
+            Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step.InstanceId) }).Error);
+            Assert.NotEmpty(run.SelectionSet);
+            foreach (var c in run.Cards.Values.Where(x => x.Owner == ECombatantId.Player || run.SelectionSet.Contains(x.InstanceId)))
             {
-                for (int s = 0; s < 12; s++)
-                {
-                    var (run, engine) = CreateStartedRun(day: testDay, hour: 1, gold: 50, seed: (int)(25100 + testDay * 100 + s));
-                    var step = InjectStepIntoEncounter(run, CardPool.TravelAgentEncounterId, stepId);
-                    Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step.InstanceId) }).Error);
-                    foreach (var c in run.Cards.Values.Where(x => x.Owner == ECombatantId.Player || run.SelectionSet.Contains(x.InstanceId)))
-                    {
-                        Assert.False(
-                            CardPool.IsExpeditionTicketExpired(c.TemplateId.ToString(), (int)testDay, 1),
-                            $"步骤 {stepId} 在 Day {testDay} Hour 1 违规发出了过期门票 {c.TemplateId}");
-                    }
-                }
+                Assert.False(CardPool.IsExpeditionTicketExpired(c.TemplateId.ToString(), (int)testDay, 1));
             }
         }
     }

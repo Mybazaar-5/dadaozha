@@ -1227,7 +1227,7 @@ public sealed class EventSeedFinderService : IDisposable
 
     // ── Mod 环境与规则解析 ────────────────────────────────────────────────────
 
-    private ServerModHost.RunModContext ResolveModContext(IReadOnlyList<string>? selectedModIds)
+    private ServerModHost.RunModContext ResolveModContext(BazaarCore.Mods.RunContentSelection selection)
     {
         var baseMonsters = _monsterPoolStore != null
             ? _monsterPoolStore.SnapshotList()
@@ -1237,7 +1237,7 @@ public sealed class EventSeedFinderService : IDisposable
             : _fallbackArchetypes!;
 
         if (_modHost != null)
-            return _modHost.ResolveRunModContext(selectedModIds, _basePool, baseMonsters, baseArchetypes);
+            return _modHost.ResolveRunModContext(selection, _basePool, baseMonsters, baseArchetypes);
 
         return new ServerModHost.RunModContext(
             ContextKey: "direct",
@@ -1260,7 +1260,7 @@ public sealed class EventSeedFinderService : IDisposable
         if (useMyRules && playerRules != null)
         {
             // 若调用方显式传入规划器顶栏所选 Mod 列表（requestModIds != null，含显式清空后的空列表），
-            // 优先使用规划器 Mod 环境并沿用玩家规则中的其余玩法开关；未传时沿用玩家规则中的 SelectedModIds。
+            // 优先使用规划器 Mod 环境并沿用玩家规则中的其余玩法开关与历史版本卡覆写；未传时沿用玩家规则中的 SelectedModIds。
             List<string>? effectiveModIds = requestModIds != null
                 ? requestModIds
                     .Where(id => !string.IsNullOrWhiteSpace(id))
@@ -1268,7 +1268,11 @@ public sealed class EventSeedFinderService : IDisposable
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList()
                 : playerRules.SelectedModIds;
-            var modCtx = ResolveModContext(effectiveModIds);
+            var selection = new BazaarCore.Mods.RunContentSelection(
+                SelectedModIds: effectiveModIds,
+                HistoricalCardOverrides: playerRules.HistoricalCardOverrides,
+                HistoricalPresetId: playerRules.HistoricalPresetId);
+            var modCtx = ResolveModContext(selection);
             var normalized = playerRules.CloneNormalized(modCtx.CustomMutatorsById, preserveUnregisteredMutators: false);
             if (requestModIds != null)
                 normalized.SelectedModIds = effectiveModIds ?? new List<string>();
@@ -1278,7 +1282,7 @@ public sealed class EventSeedFinderService : IDisposable
             return (modCtx, normalized, true);
         }
 
-        var stdCtx = ResolveModContext(requestModIds);
+        var stdCtx = ResolveModContext(BazaarCore.Mods.RunContentSelection.FromModIds(requestModIds));
         var stdRules = BuildStandardSimulationRules(requestModIds, stdCtx);
         return (stdCtx, stdRules, false);
     }

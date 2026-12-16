@@ -151,6 +151,7 @@ public static class RunSnapshotSerializer
         public string Tier { get; set; } = "Bronze";
         public string? Enchantment { get; set; }
         public int SlotCost { get; set; } = 1;
+        public bool IsTiny { get; set; }
     }
 
     public sealed class SelectionRulesSnapshotDto
@@ -694,6 +695,7 @@ public static class RunSnapshotSerializer
                             Tier = item.Tier,
                             Enchantment = item.Enchantment,
                             SlotCost = item.SlotCost,
+                            IsTiny = item.IsTiny,
                         }).ToList())
                         .ToList();
                 }
@@ -712,6 +714,7 @@ public static class RunSnapshotSerializer
                     Tier = item.Tier,
                     Enchantment = item.Enchantment,
                     SlotCost = item.SlotCost,
+                    IsTiny = item.IsTiny,
                 }).ToList())
                 .ToList();
         }
@@ -961,7 +964,8 @@ public static class RunSnapshotSerializer
                         item.TemplateId,
                         string.IsNullOrWhiteSpace(item.Tier) ? "Bronze" : item.Tier,
                         item.Enchantment,
-                        Math.Max(1, item.SlotCost)));
+                        Math.Max(1, item.SlotCost),
+                        item.IsTiny));
                 }
                 if (restoredPage.Count > 0)
                     run.MonsterLootPages.Add(restoredPage);
@@ -1151,6 +1155,7 @@ public static class RunSnapshotSerializer
                 collection);
         }
 
+        var historicalOverrides = run.CustomRules?.HistoricalCardOverrides;
         if (dto.SuspendedStateStack != null)
         {
             foreach (var sDto in dto.SuspendedStateStack)
@@ -1161,7 +1166,7 @@ public static class RunSnapshotSerializer
                     CurrentEncounterId = sDto.CurrentEncounterId,
                     ParentEncounterTemplateId = sDto.ParentEncounterTemplateId,
                     ActiveEncounterCardInstanceId = sDto.ActiveEncounterCardInstanceId,
-                    ActiveEncounterCard = FromCardDto(sDto.ActiveEncounterCard, repo),
+                    ActiveEncounterCard = FromCardDto(sDto.ActiveEncounterCard, repo, historicalOverrides),
                     SelectionSet = sDto.SelectionSet != null ? new List<string>(sDto.SelectionSet) : new List<string>(),
                     SelectionRules = sDto.SelectionRules != null ? FromRulesDto(sDto.SelectionRules) : new TSelectionContextRules(),
                     RerollCost = sDto.RerollCost,
@@ -1210,7 +1215,8 @@ public static class RunSnapshotSerializer
                                 item.TemplateId,
                                 string.IsNullOrWhiteSpace(item.Tier) ? "Bronze" : item.Tier,
                                 item.Enchantment,
-                                Math.Max(1, item.SlotCost)));
+                                Math.Max(1, item.SlotCost),
+                                item.IsTiny));
                         }
                         if (restoredPage.Count > 0)
                             snap.MonsterLootPages.Add(restoredPage);
@@ -1224,7 +1230,7 @@ public static class RunSnapshotSerializer
                 {
                     foreach (var scDto in sDto.SuspendedCards)
                     {
-                        var scEntry = FromCardDto(scDto, repo);
+                        var scEntry = FromCardDto(scDto, repo, historicalOverrides);
                         if (scEntry != null) snap.SuspendedCards.Add(scEntry);
                     }
                 }
@@ -1244,7 +1250,7 @@ public static class RunSnapshotSerializer
         {
             foreach (var cDto in dto.Cards)
             {
-                var entry = FromCardDto(cDto, repo);
+                var entry = FromCardDto(cDto, repo, historicalOverrides);
                 if (entry == null) continue;
 
                 run.Cards[entry.InstanceId] = entry;
@@ -1509,7 +1515,10 @@ public static class RunSnapshotSerializer
         return cDto;
     }
 
-    private static RunState.CardEntry? FromCardDto(CardSnapshotEntryDto? cDto, GameDataRepository? repo)
+    private static RunState.CardEntry? FromCardDto(
+        CardSnapshotEntryDto? cDto,
+        GameDataRepository? repo,
+        IReadOnlyDictionary<string, string>? historicalOverrides = null)
     {
         if (cDto == null || string.IsNullOrWhiteSpace(cDto.InstanceId))
             return null;
@@ -1559,7 +1568,15 @@ public static class RunSnapshotSerializer
         {
             // 仅还原 CoreCard 实例本身，不覆写 entry.HiddenTags，保持快照往返序列化字节级一致；
             // 下发客户端时 ToSimCard 与 SyncEntryFromCoreCardAndDiff 会按 CoreCard 动态重算精确 HiddenTags
-            entry.CoreCard = RebuildCoreCard(cDto, repo);
+            entry.CoreCard = RebuildCoreCard(cDto, repo, historicalOverrides);
+            // 仅当该卡启用了无任务历史版本覆写（HistoricalCardOverrides 命中且模板 Quests 为空）时清空残留同步集，保持常规快照 100% 无损往返
+            if (entry.CoreCard?.Template != null
+                && historicalOverrides != null
+                && historicalOverrides.ContainsKey(entry.CoreCard.Template.Id)
+                && !(entry.CoreCard.Template.Quests is { Count: > 0 }))
+            {
+                entry.SyncedCompletedQuests.Clear();
+            }
         }
 
         return entry;
@@ -2118,7 +2135,10 @@ public static class RunSnapshotSerializer
         return events;
     }
 
-    private static CardInstance RebuildCoreCard(CardSnapshotEntryDto cDto, GameDataRepository? repo)
+    private static CardInstance RebuildCoreCard(
+        CardSnapshotEntryDto cDto,
+        GameDataRepository? repo,
+        IReadOnlyDictionary<string, string>? historicalOverrides = null)
     {
         // P0-15 / 零借壳：严格区分自定义 Mod 卡（CustomCardId 非空且非原版卡）与原版/原位 Patch 卡；
         // 自定义卡在极端缺包时严禁静默回退成原版模板，必须安全退化为全非 null 占位模板防篡改与 NRE。
@@ -2247,7 +2267,11 @@ public static class RunSnapshotSerializer
                 core.ApplyEnchantmentWithSlotLimit(cDto.HourEnchantment, DurationTarget.Hour, preventOverride: false, maxSlots: restoreTotalSlots);
         }
 
-        if (cDto.CompletedQuests is { Count: > 0 })
+        bool stripHistoricalClearedQuests = historicalOverrides != null
+            && historicalOverrides.ContainsKey(coreTpl.Id)
+            && !(coreTpl.Quests is { Count: > 0 });
+
+        if (cDto.CompletedQuests is { Count: > 0 } && !stripHistoricalClearedQuests)
         {
             foreach (string q in cDto.CompletedQuests)
                 core.CompletedQuests.Add(q);
@@ -2300,7 +2324,10 @@ public static class RunSnapshotSerializer
         if (cDto.HourRemovedTags != null)
             foreach (string tag in cDto.HourRemovedTags) core.HourRemovedTags.Add(tag);
         core.MarkAttributeDirty();
-        CopyDoubleDict(cDto.QuestProgress, core.QuestProgress);
+        if (!stripHistoricalClearedQuests)
+        {
+            CopyDoubleDict(cDto.QuestProgress, core.QuestProgress);
+        }
 
         if (!string.IsNullOrEmpty(cDto.TransformReplacementTemplateId))
         {

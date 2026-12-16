@@ -48,11 +48,11 @@ public sealed class DiagnosticsPage : UserControl
 
     public DiagnosticsPage()
     {
-        AutoScaleMode = AutoScaleMode.Dpi;
+        SuspendLayout();
         BackColor = HubTheme.BgWindow;
         Dock = DockStyle.Fill;
         DoubleBuffered = true;
-        Padding = new Padding(24, 18, 24, 18);
+        Padding = new Padding(22, 16, 22, 16);
 
         var root = new TableLayoutPanel
         {
@@ -64,9 +64,9 @@ public sealed class DiagnosticsPage : UserControl
         };
         HubTheme.EnableDoubleBuffer(root);
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));   // 标题 + 本体性能调优 + 一键导出 ZIP
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 标题 + 本体性能调优 + 一键导出 ZIP
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 独立保档导出/导入与残留清理卡
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 106));  // 4 张自检体检卡
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 4 张自检体检卡
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 自适应快捷工具栏（防截断）
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));   // 深色等宽日志终端
 
@@ -76,8 +76,10 @@ public sealed class DiagnosticsPage : UserControl
             Text = "本体性能调优",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Tuning,
-            Size = new Size(134, 34),
-            Margin = new Padding(0, 0, 8, 0)
+            AutoSize = true,
+            LogicalMinWidth = 124,
+            LogicalMinHeight = 34,
+            Margin = new Padding(0, 0, 8, 2)
         };
         btnPerfTuning.Click += (_, _) => OpenPerformanceTunerRequested?.Invoke();
 
@@ -86,8 +88,10 @@ public sealed class DiagnosticsPage : UserControl
             Text = "导出日志压缩包 (ZIP)",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Download,
-            Size = new Size(184, 34),
-            Margin = new Padding(0)
+            AutoSize = true,
+            LogicalMinWidth = 168,
+            LogicalMinHeight = 34,
+            Margin = new Padding(0, 0, 0, 2)
         };
         _btnExportZip.Click += (_, _) => ExportDiagnosticsRequested?.Invoke();
 
@@ -122,7 +126,8 @@ public sealed class DiagnosticsPage : UserControl
         var saveTopRow = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 26,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -131,7 +136,7 @@ public sealed class DiagnosticsPage : UserControl
         saveTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         saveTopRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        _pillSaveBadge = new StatusPill { Height = 22, Margin = new Padding(0, 2, 10, 0) };
+        _pillSaveBadge = new StatusPill { Height = 24, Margin = new Padding(0, 2, 10, 0) };
         _pillSaveBadge.SetState(PillTone.Green, "独立目录自动保档", showDot: true);
 
         _lblSaveDirPath = new Label
@@ -162,7 +167,9 @@ public sealed class DiagnosticsPage : UserControl
             Text = "导出存档 (.bazaarsave.zip)",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Download,
-            Size = new Size(194, 30),
+            AutoSize = true,
+            LogicalMinWidth = 172,
+            LogicalMinHeight = 32,
             Margin = new Padding(0, 2, 8, 2)
         };
         _btnExportSave.Click += (_, _) => ExportSaveBackupRequested?.Invoke();
@@ -172,7 +179,9 @@ public sealed class DiagnosticsPage : UserControl
             Text = "导入存档",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Upload,
-            Size = new Size(104, 30),
+            AutoSize = true,
+            LogicalMinWidth = 96,
+            LogicalMinHeight = 32,
             Margin = new Padding(0, 2, 8, 2)
         };
         _btnImportSave.Click += (_, _) => ImportSaveBackupRequested?.Invoke();
@@ -182,7 +191,9 @@ public sealed class DiagnosticsPage : UserControl
             Text = "打开存档目录",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Folder,
-            Size = new Size(124, 30),
+            AutoSize = true,
+            LogicalMinWidth = 114,
+            LogicalMinHeight = 32,
             Margin = new Padding(0, 2, 8, 2)
         };
         btnOpenSaveDir.Click += (_, _) => OpenSaveDirRequested?.Invoke();
@@ -192,7 +203,9 @@ public sealed class DiagnosticsPage : UserControl
             Text = "清理更新残留",
             Variant = GoldButtonVariant.SubtleDark,
             Icon = HubIconKind.Refresh,
-            Size = new Size(124, 30),
+            AutoSize = true,
+            LogicalMinWidth = 114,
+            LogicalMinHeight = 32,
             Margin = new Padding(0, 2, 8, 2)
         };
         _btnCleanResiduals.Click += (_, _) => CleanResidualsRequested?.Invoke();
@@ -201,7 +214,9 @@ public sealed class DiagnosticsPage : UserControl
         {
             Text = "更新与存档说明",
             Variant = GoldButtonVariant.Ghost,
-            Size = new Size(126, 30),
+            AutoSize = true,
+            LogicalMinWidth = 114,
+            LogicalMinHeight = 32,
             Margin = new Padding(0, 2, 0, 2)
         };
         btnGuide.Click += (_, _) => ShowUpdateGuideRequested?.Invoke();
@@ -215,7 +230,8 @@ public sealed class DiagnosticsPage : UserControl
         // ── 2. 4 项环境自检状态卡片 ──────────────────────────────────────
         var healthGrid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 112,
             ColumnCount = 4,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -264,28 +280,28 @@ public sealed class DiagnosticsPage : UserControl
             Margin = new Padding(0)
         };
 
-        var btnNetTest = new GoldButton { Text = "全节点网络测速", Variant = GoldButtonVariant.OutlineGold, Icon = HubIconKind.Refresh, Size = new Size(146, 32), Margin = new Padding(0, 2, 8, 2) };
+        var btnNetTest = new GoldButton { Text = "全节点网络测速", Variant = GoldButtonVariant.OutlineGold, Icon = HubIconKind.Refresh, AutoSize = true, LogicalMinWidth = 132, LogicalMinHeight = 32, Margin = new Padding(0, 2, 8, 2) };
         btnNetTest.Click += (_, _) => NetworkTestRequested?.Invoke();
 
-        var btnOpenGame = new GoldButton { Text = "打开游戏目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
+        var btnOpenGame = new GoldButton { Text = "打开游戏目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, AutoSize = true, LogicalMinWidth = 120, LogicalMinHeight = 32, Margin = new Padding(0, 2, 8, 2) };
         btnOpenGame.Click += (_, _) => OpenGameDirRequested?.Invoke();
 
-        var btnOpenBep = new GoldButton { Text = "插件日志目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, Size = new Size(136, 32), Margin = new Padding(0, 2, 8, 2) };
+        var btnOpenBep = new GoldButton { Text = "插件日志目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, AutoSize = true, LogicalMinWidth = 120, LogicalMinHeight = 32, Margin = new Padding(0, 2, 8, 2) };
         btnOpenBep.Click += (_, _) => OpenBepInExLogDirRequested?.Invoke();
 
-        var btnOpenUnity = new GoldButton { Text = "游戏日志目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, Size = new Size(136, 32), Margin = new Padding(0, 2, 8, 2) };
+        var btnOpenUnity = new GoldButton { Text = "游戏日志目录", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Folder, AutoSize = true, LogicalMinWidth = 120, LogicalMinHeight = 32, Margin = new Padding(0, 2, 8, 2) };
         btnOpenUnity.Click += (_, _) => OpenUnityLogDirRequested?.Invoke();
 
-        var btnCopyLogs = new GoldButton { Text = "复制全部日志", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Copy, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
+        var btnCopyLogs = new GoldButton { Text = "复制全部日志", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Copy, AutoSize = true, LogicalMinWidth = 120, LogicalMinHeight = 32, Margin = new Padding(0, 2, 8, 2) };
         btnCopyLogs.Click += (_, _) => CopyLogsToClipboard();
 
-        _btnCopyBundle = new GoldButton { Text = "复制问题日志", Variant = GoldButtonVariant.OutlineGold, Icon = HubIconKind.Copy, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
+        _btnCopyBundle = new GoldButton { Text = "复制问题日志", Variant = GoldButtonVariant.OutlineGold, Icon = HubIconKind.Copy, AutoSize = true, LogicalMinWidth = 120, LogicalMinHeight = 32, Margin = new Padding(0, 2, 8, 2) };
         _btnCopyBundle.Click += (_, _) => CopyCompactBundleRequested?.Invoke();
 
-        _btnUploadBundle = new GoldButton { Text = "上传问题日志", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Diagnostics, Size = new Size(134, 32), Margin = new Padding(0, 2, 8, 2) };
+        _btnUploadBundle = new GoldButton { Text = "上传问题日志", Variant = GoldButtonVariant.SubtleDark, Icon = HubIconKind.Diagnostics, AutoSize = true, LogicalMinWidth = 120, LogicalMinHeight = 32, Margin = new Padding(0, 2, 8, 2) };
         _btnUploadBundle.Click += (_, _) => UploadDiagnosticsRequested?.Invoke();
 
-        var btnClear = new GoldButton { Text = "清空视图", Variant = GoldButtonVariant.Ghost, Size = new Size(88, 32), Margin = new Padding(0, 2, 0, 2) };
+        var btnClear = new GoldButton { Text = "清空视图", Variant = GoldButtonVariant.Ghost, AutoSize = true, LogicalMinWidth = 84, LogicalMinHeight = 32, Margin = new Padding(0, 2, 0, 2) };
 
         flow.Controls.AddRange(new Control[] { btnNetTest, btnOpenGame, btnOpenBep, btnOpenUnity, btnCopyLogs, _btnCopyBundle, _btnUploadBundle, btnClear });
         barCard.Controls.Add(flow);
@@ -360,6 +376,11 @@ public sealed class DiagnosticsPage : UserControl
         root.Controls.Add(logCard, 0, 4);
 
         Controls.Add(root);
+
+        AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ResumeLayout(false);
+        PerformLayout();
     }
 
     public void SetSaveStateDirectory(string stateDir, bool hasDatabase)

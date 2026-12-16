@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using BazaarHub.Models;
+using BazaarHub.UI;
 
 namespace BazaarHub.Services;
 
@@ -26,7 +27,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 24 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 25 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -71,6 +72,7 @@ public static class SelfTestRunner
             await RunCase("22. [Wave4] 四栏同构命名契约 + 本地 Mod 扫描/视觉换肤置顶/安全删除卸载 + 全闪卡 API 往返", () => TestWave4HubModDeleteFoilAndFourTabsAsync(sandboxRoot));
             await RunCase("23. [OSS] 在线热更新清单 ECDSA P-256 验签与增量应用 + BZSAVE1 加密换机往返与容错解析", () => TestOssOnlineUpdateAndSaveTransferCryptoAsync(sandboxRoot));
             await RunCase("24. [云存档与热更新加固] 中文空格路径原子换壳脚本 + 更新前停服回调 + DPAPI 会话与云存档冲突/双槽/错密闭环", () => TestCloudSaveAndUpdateHardeningAsync(sandboxRoot));
+            await RunCase("25. [Wave173] 4K/2K/1080p 高 DPI 布局限幅 + savedAtUtc 时间戳解析 + 自动同步云存档防覆盖冲突矩阵", () => TestWave173HighDpiAndCloudAutoSyncAsync(sandboxRoot));
         }
         finally
         {
@@ -1111,11 +1113,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.2","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.3","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.2"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.3"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1156,10 +1158,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "17.2", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.2，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "17.3", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.3，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("17.2+a972971") == "17.2", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("17.2.2") == "17.2.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("17.3+a972971") == "17.3", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("17.3.2") == "17.3.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1545,7 +1547,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.2","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.3","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -1994,7 +1996,7 @@ redirect_output_log = false
 
         string largeZip = Path.Combine(caseRoot, "large_10mb.bazaarsave.zip");
         SaveBackupOperationResult largeExp = SaveBackupService.ExportOfflineStandaloneBackup(
-            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.2");
+            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.3");
         Assert(largeExp.Success && File.Exists(largeZip), $">10 MB 离线导出必须成功（不受 8 MB 限制），实际：{largeExp.Message}");
         Assert(new FileInfo(largeZip).Length > 9L * 1024 * 1024, "验证测试大包压缩后真实超过 9 MB");
 
@@ -2126,7 +2128,7 @@ redirect_output_log = false
             schemaVersion = 1,
             version = "99.0",
             releaseNotesZh = "测试在线热更新：新增功能与修复问题。",
-            minHubVersion = "17.2",
+            minHubVersion = "17.3",
             pc = new
             {
                 fullPackage = new { url = "/public/releases/stable/full.zip", sha256 = deltaDllSha, sizeBytes = 1024L },
@@ -2356,7 +2358,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "17.2");
+                currentVersionOverride: "17.3");
             Assert(checkOk.Success && checkOk.IsConfigured && checkOk.SignatureVerified && checkOk.HasUpdate,
                 $"在线更新检查应通过验签并发现新版：{checkOk.Message}");
             Assert(checkOk.ChangedFiles.Count == 1 && checkOk.ChangedFiles[0].RelativePath == "BepInEx/plugins/BazaarLauncher.dll",
@@ -2380,7 +2382,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "17.2");
+                currentVersionOverride: "17.3");
             Assert(!checkTampered.Success && !checkTampered.SignatureVerified,
                 "服务端下发被篡改的 latest.json 时必须验签拒收");
 
@@ -2426,8 +2428,8 @@ redirect_output_log = false
         Directory.CreateDirectory(caseRoot);
 
         // 1. 验证 BuildAtomicHubSwapCmdScript 对含中文与空格路径的跨版换壳与 .bak 回滚保护
-        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.2\BazaarHub.exe";
-        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.2\_update_staging\BazaarHub.new.exe";
+        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.3\BazaarHub.exe";
+        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.3\_update_staging\BazaarHub.new.exe";
         string swapScript = OssOnlineUpdateService.BuildAtomicHubSwapCmdScript(42424, chineseStagedExe, chineseLiveExe);
 
         Assert(swapScript.StartsWith("@echo off", StringComparison.Ordinal), "换壳脚本首行必须为 @echo off");
@@ -2567,6 +2569,7 @@ redirect_output_log = false
         string pendingSha = string.Empty;
         string pendingDeviceLabel = string.Empty;
         string pendingPlatform = "pc";
+        string pendingUploadToken = string.Empty;
 
         string validAccessToken = "access-tok-1";
         string validRefreshToken = "refresh-tok-1";
@@ -2641,7 +2644,7 @@ redirect_output_log = false
                 return new
                 {
                     revision = rev,
-                    uploadedAtUtc = DateTime.UtcNow.ToString("O"),
+                    savedAtUtc = DateTime.UtcNow.ToString("O"),
                     sizeBytes = (long)bytes.Length,
                     sha256Hex = sha,
                     sourcePlatform = plat,
@@ -2703,13 +2706,16 @@ redirect_output_log = false
                 pendingSha = root.GetProperty("sha256Hex").GetString() ?? string.Empty;
                 pendingDeviceLabel = root.TryGetProperty("deviceLabel", out var dlEl) ? (dlEl.GetString() ?? "PC") : "PC";
                 pendingPlatform = root.TryGetProperty("sourcePlatform", out var spEl) ? (spEl.GetString() ?? "pc") : "pc";
+                pendingUploadToken = $"tok_{serverRev + 1}_{Guid.NewGuid():N}";
 
+                // 严格对齐真实服务端 OssDistributionEndpoints.cs：返回 uploadToken + nextRevision
                 var initResp = new
                 {
                     ok = true,
-                    uploadId = $"up-{serverRev + 1}",
-                    revision = serverRev + 1,
+                    uploadToken = pendingUploadToken,
+                    nextRevision = serverRev + 1,
                     uploadUrl = $"{basePrefix}/oss-cloud-put/rev{serverRev + 1}.enc",
+                    method = "PUT",
                     headers = new Dictionary<string, string> { ["Content-Type"] = "application/octet-stream" }
                 };
                 await WriteResponseAsync(ctx, 200, "application/json", Utf8NoBom.GetBytes(JsonSerializer.Serialize(initResp)));
@@ -2718,6 +2724,24 @@ redirect_output_log = false
 
             if (path == "/api/oss/cloud-save/upload-commit" && method.Equals("POST", StringComparison.OrdinalIgnoreCase))
             {
+                // 严格对齐真实服务端 OssDistributionEndpoints.cs：必须携带有效且匹配的 uploadToken
+                using var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                using var commitDoc = JsonDocument.Parse(await sr.ReadToEndAsync());
+                string reqToken = commitDoc.RootElement.TryGetProperty("uploadToken", out var tokEl) && tokEl.ValueKind == JsonValueKind.String
+                    ? (tokEl.GetString() ?? string.Empty).Trim()
+                    : string.Empty;
+                if (string.IsNullOrEmpty(reqToken))
+                {
+                    await WriteResponseAsync(ctx, 400, "application/json", Utf8NoBom.GetBytes("{\"ok\":false,\"code\":\"INVALID_UPLOAD_TOKEN\",\"message\":\"uploadToken 不能为空。\"}"));
+                    return;
+                }
+                if (!string.Equals(reqToken, pendingUploadToken, StringComparison.OrdinalIgnoreCase))
+                {
+                    await WriteResponseAsync(ctx, 404, "application/json", Utf8NoBom.GetBytes("{\"ok\":false,\"code\":\"UPLOAD_TOKEN_NOT_FOUND\",\"message\":\"上传凭证不存在或已过期\"}"));
+                    return;
+                }
+                pendingUploadToken = string.Empty;
+
                 if (serverRev > 0 && latestEncBytes != null)
                 {
                     prevRev = serverRev;
@@ -2735,7 +2759,6 @@ redirect_output_log = false
                 var commitResp = new
                 {
                     ok = true,
-                    revision = serverRev,
                     latest = BuildSlotDto(serverRev, latestEncBytes, latestEncSha, latestDeviceLabel, latestPlatform),
                     previous = BuildSlotDto(prevRev, prevEncBytes, prevEncSha, prevDeviceLabel, "android")
                 };
@@ -2785,6 +2808,8 @@ redirect_output_log = false
             File.WriteAllBytes(rev1Zip, rev1Plain);
             CloudSaveUploadResult up1 = await cloudSvc.UploadCloudSaveAsync(rev1Zip);
             Assert(up1.Ok && up1.Revision == 1, $"上传 rev1 应成功：{up1.Message}");
+            Assert(up1.Latest != null && !string.Equals(up1.Latest.FormatLocalTime(), "未知时间", StringComparison.Ordinal),
+                $"服务端返回 savedAtUtc 时必须正确解析为本地时间，不得显示「未知时间」，实际：{up1.Latest?.FormatLocalTime()}");
             Assert(refreshCalled, "遇 401 时必须自动触发 /api/auth/refreshtokens 无感续期");
             Assert(!presignedLeakedAuthHeader, "向对象存储直传 URL 请求时绝不可携带账号 Authorization 头");
             Assert(!Encoding.Latin1.GetString(latestEncBytes!).Contains("CLOUD_SAVE_REV1_PAYLOAD", StringComparison.Ordinal),
@@ -2846,6 +2871,211 @@ redirect_output_log = false
             Assert(!badDl.Ok && badDl.DecryptionFailed && badDl.Message.Contains("密码与云端存档加密时不一致", StringComparison.Ordinal),
                 $"错密码下载解密必须被本地拦截并返回人话提示，实际：{badDl.Message}");
         });
+    }
+
+    private static Task TestWave173HighDpiAndCloudAutoSyncAsync(string sandboxRoot)
+    {
+        // ── 1. 4K / 2K / 1080p 高 DPI 布局计算矩阵验证（100% / 125% / 150% / 200% / 250%）──
+        var screenCases = new (string Label, System.Drawing.Rectangle WorkArea, float Dpi)[]
+        {
+            ("1080p@100%", new System.Drawing.Rectangle(0, 0, 1920, 1040), 96f),
+            ("1080p@125%", new System.Drawing.Rectangle(0, 0, 1920, 1040), 120f),
+            ("1080p@150%", new System.Drawing.Rectangle(0, 0, 1920, 1040), 144f),
+            ("2K@100%",    new System.Drawing.Rectangle(0, 0, 2560, 1400), 96f),
+            ("2K@150%",    new System.Drawing.Rectangle(0, 0, 2560, 1400), 144f),
+            ("2K@200%",    new System.Drawing.Rectangle(0, 0, 2560, 1400), 192f),
+            ("4K@150%",    new System.Drawing.Rectangle(0, 0, 3840, 2100), 144f),
+            ("4K@200%",    new System.Drawing.Rectangle(0, 0, 3840, 2100), 192f),
+            ("4K@250%",    new System.Drawing.Rectangle(0, 0, 3840, 2100), 240f),
+            ("Small@150%", new System.Drawing.Rectangle(0, 0, 1366, 728),  144f)
+        };
+
+        var mainPref = new System.Drawing.Size(1220, 760);
+        var mainMin = new System.Drawing.Size(960, 600);
+        var cloudPref = new System.Drawing.Size(600, 596);
+        var cloudMin = new System.Drawing.Size(500, 440);
+
+        foreach (var sc in screenCases)
+        {
+            DpiClampedWindowMetrics mainM = HubDpiLayout.ComputeWindowMetrics(mainPref, mainMin, sc.WorkArea, sc.Dpi);
+            Assert(mainM.WindowSize.Width <= sc.WorkArea.Width && mainM.WindowSize.Height <= sc.WorkArea.Height,
+                $"{sc.Label} 主窗体尺寸越出工作区：{mainM.WindowSize} vs {sc.WorkArea.Size}");
+            Assert(mainM.MinimumSize.Width <= mainM.WindowSize.Width && mainM.MinimumSize.Height <= mainM.WindowSize.Height,
+                $"{sc.Label} 主窗体 MinimumSize 大于实际尺寸：{mainM.MinimumSize} vs {mainM.WindowSize}");
+
+            DpiClampedWindowMetrics dlgM = HubDpiLayout.ComputeDialogClientMetrics(cloudPref, cloudMin, sc.WorkArea, sc.Dpi);
+            System.Drawing.Size overhead = HubDpiLayout.ScaleSize(new System.Drawing.Size(18, 44), sc.Dpi);
+            Assert(dlgM.WindowSize.Width + overhead.Width <= sc.WorkArea.Width &&
+                   dlgM.WindowSize.Height + overhead.Height <= sc.WorkArea.Height,
+                $"{sc.Label} 云存档弹窗外框越出工作区：{dlgM.WindowSize} + {overhead} vs {sc.WorkArea.Size}");
+            Assert(dlgM.MinimumSize.Width <= dlgM.WindowSize.Width && dlgM.MinimumSize.Height <= dlgM.WindowSize.Height,
+                $"{sc.Label} 云存档弹窗 MinimumSize 异常：{dlgM.MinimumSize} vs {dlgM.WindowSize}");
+        }
+
+        // 4K 200%/250% 下云存档弹窗应完整展开无需滚动条，且按 DPI 比例放大（杜绝 96 DPI 死尺寸截断按钮）
+        DpiClampedWindowMetrics cloud4k200 = HubDpiLayout.ComputeDialogClientMetrics(cloudPref, cloudMin, new System.Drawing.Rectangle(0, 0, 3840, 2100), 192f);
+        DpiClampedWindowMetrics cloud4k250 = HubDpiLayout.ComputeDialogClientMetrics(cloudPref, cloudMin, new System.Drawing.Rectangle(0, 0, 3840, 2100), 240f);
+        Assert(cloud4k200.WindowSize.Width == 1200 && cloud4k200.WindowSize.Height == 1192 && !cloud4k200.NeedsVerticalScroll,
+            $"4K@200% 云存档弹窗应等比放大到 1200x1192 且无需裁切，实际：{cloud4k200}");
+        Assert(cloud4k250.WindowSize.Width == 1500 && cloud4k250.WindowSize.Height == 1490 && !cloud4k250.NeedsVerticalScroll,
+            $"4K@250% 云存档弹窗应等比放大到 1500x1490 且无需裁切，实际：{cloud4k250}");
+
+        // 超小屏高缩放时必须自动限幅并触发垂直滚动兜底
+        DpiClampedWindowMetrics cloudTiny = HubDpiLayout.ComputeDialogClientMetrics(cloudPref, cloudMin, new System.Drawing.Rectangle(0, 0, 1366, 728), 144f);
+        Assert(cloudTiny.NeedsVerticalScroll, $"小屏高缩放下云存档弹窗应触发滚动兜底，实际：{cloudTiny}");
+
+        // ── 2. savedAtUtc 多种时间格式解析校验 ────────────────────────────────────
+        Assert(CloudSaveSlotInfo.TryParseTimestampUtc("2026-12-15T14:30:00.1234567Z", out DateTimeOffset parsedIsoZ) && parsedIsoZ.Year == 2026,
+            "ISO-8601 Z 格式时间应解析成功");
+        Assert(CloudSaveSlotInfo.TryParseTimestampUtc("2026-12-15T14:30:00", out DateTimeOffset parsedNoZ) && parsedNoZ.Hour == 14,
+            "无 Z 后缀 UTC 时间应解析成功");
+        Assert(CloudSaveSlotInfo.TryParseTimestampUtc("2026-12-15T22:30:00+08:00", out DateTimeOffset parsedOffset) && parsedOffset.UtcDateTime.Hour == 14,
+            "带时区偏移时间应正确转为 UTC");
+        Assert(CloudSaveSlotInfo.TryParseTimestampUtc("1765809000", out DateTimeOffset parsedUnixSec) && parsedUnixSec.Year == 2025,
+            "Unix 秒级时间戳应解析成功");
+        Assert(!CloudSaveSlotInfo.TryParseTimestampUtc("", out _) &&
+               !CloudSaveSlotInfo.TryParseTimestampUtc("0001-01-01T00:00:00Z", out _) &&
+               !CloudSaveSlotInfo.TryParseTimestampUtc("not-a-date", out _),
+            "空值/零值/非法时间必须判为解析失败");
+
+        var validSlot = new CloudSaveSlotInfo { UploadedAtUtc = "2026-12-15T14:30:00Z" };
+        var emptySlot = new CloudSaveSlotInfo { UploadedAtUtc = "" };
+        Assert(!string.Equals(validSlot.FormatLocalTime(), "未知时间", StringComparison.Ordinal) && validSlot.FormatLocalTime().Contains("2026-12-", StringComparison.Ordinal),
+            $"有效 savedAtUtc 应格式化为本地时间，实际：{validSlot.FormatLocalTime()}");
+        Assert(string.Equals(emptySlot.FormatLocalTime(), "未知时间", StringComparison.Ordinal),
+            $"空时间戳应返回「未知时间」，实际：{emptySlot.FormatLocalTime()}");
+
+        // ── 3. 自动同步云存档防覆盖冲突判定全矩阵校验 ─────────────────────────────
+        Assert(CloudSaveAutoSyncPolicy.TryParseRankScore("青铜 V (0/5★)", out long rBronze) &&
+               CloudSaveAutoSyncPolicy.TryParseRankScore("黄金 III (3/5★)", out long rGold3) &&
+               CloudSaveAutoSyncPolicy.TryParseRankScore("黄金 I (4/5★)", out long rGold1) &&
+               CloudSaveAutoSyncPolicy.TryParseRankScore("传奇 (MMR 1200)", out long rLegend1200) &&
+               CloudSaveAutoSyncPolicy.TryParseRankScore("传奇 (MMR 1500)", out long rLegend1500) &&
+               rBronze < rGold3 && rGold3 < rGold1 && rGold1 < rLegend1200 && rLegend1200 < rLegend1500,
+            "排位段位数值偏序必须严格单调递增");
+
+        DateTimeOffset tBase = new(2026, 12, 15, 10, 0, 0, TimeSpan.Zero);
+        CloudSaveSummary sumBase = new() { HasKnownStats = true, RunsCompleted = 5, Victories = 2, RankLabel = "白银 III (2/5★)" };
+        CloudSaveSummary sumAhead = new() { HasKnownStats = true, RunsCompleted = 7, Victories = 3, RankLabel = "黄金 V (1/5★)" };
+        CloudSaveSummary sumBlank = new() { HasKnownStats = true, RunsCompleted = 0, Victories = 0 };
+
+        CloudSaveSession syncedSession = new()
+        {
+            Username = "tester",
+            LastSyncedRevision = 3
+        };
+        syncedSession.ApplySyncedBaseline(3, sumBase, tBase);
+
+        CloudSaveSlotInfo cloudRev4Ahead = new()
+        {
+            Revision = 4,
+            UploadedAtUtc = tBase.AddMinutes(10).ToString("O"),
+            SourcePlatform = "android",
+            DeviceLabel = "手机 · Pixel",
+            Summary = sumAhead
+        };
+
+        // 3A. 开局前：开关关闭 -> SkipDisabled
+        var pullOff = CloudSaveAutoSyncPolicy.EvaluatePreLaunchPull(
+            autoSyncEnabled: false, syncedSession, cloudRev4Ahead,
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase, Summary = sumBase });
+        Assert(pullOff.Action == AutoSyncPullAction.SkipDisabled, $"关闭开关时应跳过，实际：{pullOff.Action}");
+
+        // 3B. 开局前：本机无新改动 + 云端 rev4 领先 -> AutoDownload
+        var pullClean = CloudSaveAutoSyncPolicy.EvaluatePreLaunchPull(
+            autoSyncEnabled: true, syncedSession, cloudRev4Ahead,
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase, Summary = sumBase });
+        Assert(pullClean.Action == AutoSyncPullAction.AutoDownload, $"本机干净且云端更新时应自动拉取，实际：{pullClean.Action} ({pullClean.ReasonCode})");
+
+        // 3C. 开局前：本机在离线时也打了新局（dirty）+ 云端也有 rev4 -> 必须拦截 AskUserConflict
+        var pullBothDirty = CloudSaveAutoSyncPolicy.EvaluatePreLaunchPull(
+            autoSyncEnabled: true, syncedSession, cloudRev4Ahead,
+            new LocalSaveMetadataSnapshot
+            {
+                HasLocalSave = true,
+                LocalModifiedAtUtc = tBase.AddMinutes(12),
+                Summary = new CloudSaveSummary { HasKnownStats = true, RunsCompleted = 6, Victories = 3, RankLabel = "白银 II (4/5★)" }
+            });
+        Assert(pullBothDirty.Action == AutoSyncPullAction.AskUserConflict,
+            $"双端均有新改动时绝不可静默覆盖，实际：{pullBothDirty.Action}");
+
+        // 3D. 开局前：云端 rev4 但进度反而落后于本机 -> 必须拦截 AskUserConflict
+        var cloudRev4Regressed = new CloudSaveSlotInfo
+        {
+            Revision = 4,
+            UploadedAtUtc = tBase.AddMinutes(10).ToString("O"),
+            Summary = new CloudSaveSummary { HasKnownStats = true, RunsCompleted = 2, Victories = 0, RankLabel = "青铜 V (0/5★)" }
+        };
+        var pullRegressed = CloudSaveAutoSyncPolicy.EvaluatePreLaunchPull(
+            autoSyncEnabled: true, syncedSession, cloudRev4Regressed,
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase, Summary = sumBase });
+        Assert(pullRegressed.Action == AutoSyncPullAction.AskUserConflict,
+            $"云端进度落后于本机时绝不可静默降级覆盖，实际：{pullRegressed.Action}");
+
+        // 3E. 开局前：云端版本号未高于基线 -> SkipUpToDate
+        var cloudRev3Same = new CloudSaveSlotInfo { Revision = 3, UploadedAtUtc = tBase.ToString("O"), Summary = sumBase };
+        var pullSame = CloudSaveAutoSyncPolicy.EvaluatePreLaunchPull(
+            autoSyncEnabled: true, syncedSession, cloudRev3Same,
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase.AddMinutes(5), Summary = sumAhead });
+        Assert(pullSame.Action == AutoSyncPullAction.SkipUpToDate,
+            $"云端版本未高于基线时应跳过下载，实际：{pullSame.Action}");
+
+        // 3F. 退出后：0 场空档覆盖云端已有进度 -> 必须拦截 AskUserConflict
+        var upBlank = CloudSaveAutoSyncPolicy.EvaluatePostExitUpload(
+            autoSyncEnabled: true, syncedSession, cloudRev3Same,
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase.AddMinutes(2), Summary = sumBlank });
+        Assert(upBlank.Action == AutoSyncUploadAction.AskUserConflict,
+            $"0 场空档绝不可静默覆盖有进度的云端存档，实际：{upBlank.Action}");
+
+        // 3G. 退出后：游玩期间另一台设备上传了 rev4 -> 必须拦截 AskUserConflict
+        var upConcurrent = CloudSaveAutoSyncPolicy.EvaluatePostExitUpload(
+            autoSyncEnabled: true, syncedSession, cloudRev4Ahead,
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase.AddMinutes(15), Summary = sumAhead });
+        Assert(upConcurrent.Action == AutoSyncUploadAction.AskUserConflict,
+            $"游玩期间云端被他机推进时绝不可静默覆盖，实际：{upConcurrent.Action}");
+
+        // 3H. 退出后：无任何本地新改动 -> SkipNoLocalChanges
+        var upNoChange = CloudSaveAutoSyncPolicy.EvaluatePostExitUpload(
+            autoSyncEnabled: true, syncedSession, cloudRev3Same,
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase, Summary = sumBase });
+        Assert(upNoChange.Action == AutoSyncUploadAction.SkipNoLocalChanges,
+            $"本机未发生改动时应跳过重复上传，实际：{upNoChange.Action}");
+
+        // 3I. 退出后：本机时间早于云端且未领先 -> 必须拦截 AskUserConflict
+        var upOlderTs = CloudSaveAutoSyncPolicy.EvaluatePostExitUpload(
+            autoSyncEnabled: true, syncedSession,
+            new CloudSaveSlotInfo { Revision = 3, UploadedAtUtc = tBase.AddMinutes(20).ToString("O"), Summary = sumBase },
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase.AddMinutes(1), Summary = sumBase });
+        // 当 localDirty 为 false 且 rev 相同会先 SkipNoLocalChanges；用未建基线会话测旧时间戳拦截
+        var freshSession = new CloudSaveSession { Username = "tester", LastSyncedRevision = 3 };
+        var upOlderTsFresh = CloudSaveAutoSyncPolicy.EvaluatePostExitUpload(
+            autoSyncEnabled: true, freshSession,
+            new CloudSaveSlotInfo { Revision = 3, UploadedAtUtc = tBase.AddMinutes(20).ToString("O"), Summary = sumBase },
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase.AddMinutes(1), Summary = sumBase });
+        Assert(upOlderTsFresh.Action == AutoSyncUploadAction.AskUserConflict,
+            $"本机文件时间明显早于云端且未领先时绝不可静默覆盖，实际：{upOlderTsFresh.Action}");
+
+        // 3J. 退出后：本机产生合法新进度且基线匹配 -> AutoUpload
+        var upValid = CloudSaveAutoSyncPolicy.EvaluatePostExitUpload(
+            autoSyncEnabled: true, syncedSession, cloudRev3Same,
+            new LocalSaveMetadataSnapshot { HasLocalSave = true, LocalModifiedAtUtc = tBase.AddMinutes(8), Summary = sumAhead });
+        Assert(upValid.Action == AutoSyncUploadAction.AutoUpload,
+            $"本机合法推进进度且云端无冲突时应允许自动上传，实际：{upValid.Action} ({upValid.ReasonCode})");
+
+        // ── 4. 自动同步前本地快照留存能力验证 ────────────────────────────────────
+        string snapStateDir = Path.Combine(sandboxRoot, "case25_state");
+        string snapOutDir = Path.Combine(sandboxRoot, "case25_snaps");
+        Directory.CreateDirectory(snapStateDir);
+        byte[] fakeSqlite = Encoding.ASCII.GetBytes("SQLite format 3\0").Concat(new byte[128]).ToArray();
+        File.WriteAllBytes(Path.Combine(snapStateDir, "bazaar.db"), fakeSqlite);
+        string createdSnap = SaveBackupService.TryCreateAutoLocalSnapshot(snapStateDir, "tester", "auto_before_sync", snapOutDir);
+        Assert(!string.IsNullOrEmpty(createdSnap) && File.Exists(createdSnap),
+            "自动同步前必须成功创建本地安全快照文件");
+        SaveBackupInspectionResult snapInspect = SaveBackupService.InspectAndValidateBackupZip(createdSnap);
+        Assert(snapInspect.IsValid && snapInspect.HasStandaloneDb,
+            $"自动创建的安全快照必须通过完整性校验：{snapInspect.ErrorMessage}");
+
+        return Task.CompletedTask;
     }
 
     private static void Assert(bool condition, string message)

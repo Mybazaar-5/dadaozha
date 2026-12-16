@@ -57,11 +57,11 @@ public sealed class PerformanceTunerPage : UserControl
 
     public PerformanceTunerPage()
     {
-        AutoScaleMode = AutoScaleMode.Dpi;
+        SuspendLayout();
         BackColor = HubTheme.BgWindow;
         Dock = DockStyle.Fill;
         DoubleBuffered = true;
-        Padding = new Padding(24, 18, 24, 14);
+        Padding = new Padding(22, 16, 22, 14);
 
         var outer = new TableLayoutPanel
         {
@@ -73,9 +73,9 @@ public sealed class PerformanceTunerPage : UserControl
         };
         HubTheme.EnableDoubleBuffer(outer);
         outer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        outer.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));  // 标题 + 应用/还原操作
-        outer.RowStyles.Add(new RowStyle(SizeType.Absolute, 70));  // 原版保护安全横幅
-        outer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));  // 可滚动预设卡 + 5 项调优卡
+        outer.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 标题 + 应用/还原操作
+        outer.RowStyles.Add(new RowStyle(SizeType.AutoSize));     // 原版保护安全横幅
+        outer.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); // 可滚动预设卡 + 5 项调优卡
 
         // ── 1. 顶部标题与核心操作 ────────────────────────────────────────
         var btnApplyCurrent = new GoldButton
@@ -83,8 +83,10 @@ public sealed class PerformanceTunerPage : UserControl
             Text = "应用当前配置",
             Variant = GoldButtonVariant.OutlineGold,
             Icon = HubIconKind.Save,
-            Size = new Size(134, 34),
-            Margin = new Padding(0, 0, 8, 0)
+            AutoSize = true,
+            LogicalMinWidth = 124,
+            LogicalMinHeight = 34,
+            Margin = new Padding(0, 0, 8, 2)
         };
         btnApplyCurrent.Click += (_, _) => ApplyTuningRequested?.Invoke(CollectOptions());
 
@@ -93,8 +95,10 @@ public sealed class PerformanceTunerPage : UserControl
             Text = "一键还原纯净官方原版",
             Variant = GoldButtonVariant.DangerRed,
             Icon = HubIconKind.Shield,
-            Size = new Size(188, 34),
-            Margin = new Padding(0)
+            AutoSize = true,
+            LogicalMinWidth = 176,
+            LogicalMinHeight = 34,
+            Margin = new Padding(0, 0, 0, 2)
         };
         btnRestore.Click += (_, _) => RestorePureOfficialRequested?.Invoke();
 
@@ -108,7 +112,9 @@ public sealed class PerformanceTunerPage : UserControl
         // ── 2. 原版保护安全横幅 + 一键推荐应用 ────────────────────────────
         _backupBannerCard = new GoldCardPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Highlighted = true,
             AccentBarColor = HubTheme.StatusBlue,
             Padding = new Padding(18, 10, 16, 10),
@@ -116,7 +122,9 @@ public sealed class PerformanceTunerPage : UserControl
         };
         var bannerGrid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -124,9 +132,9 @@ public sealed class PerformanceTunerPage : UserControl
         };
         bannerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bannerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        bannerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 174));
+        bannerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-        _pillBackupState = new StatusPill { Height = 26, Margin = new Padding(0, 6, 12, 0) };
+        _pillBackupState = new StatusPill { Height = 26, Margin = new Padding(0, 4, 12, 0) };
         _pillBackupState.SetState(PillTone.Blue, "原版保护就绪", showDot: false, icon: HubIconKind.Shield);
 
         _lblBackupStatus = new Label
@@ -144,7 +152,9 @@ public sealed class PerformanceTunerPage : UserControl
             Text = "一键应用推荐优化",
             Variant = GoldButtonVariant.PrimaryGold,
             Icon = HubIconKind.Sparkle,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            LogicalMinWidth = 156,
+            LogicalMinHeight = 36,
             Margin = new Padding(10, 2, 0, 2)
         };
         btnRecommended.Click += (_, _) =>
@@ -183,7 +193,7 @@ public sealed class PerformanceTunerPage : UserControl
         var presetGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 104,
+            Height = 114,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -424,6 +434,11 @@ public sealed class PerformanceTunerPage : UserControl
         scrollHost.Controls.Add(stack);
         outer.Controls.Add(scrollHost, 0, 2);
         Controls.Add(outer);
+
+        AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ResumeLayout(false);
+        PerformLayout();
 
         WireChangeEvents();
         UpdateArgsPreview();

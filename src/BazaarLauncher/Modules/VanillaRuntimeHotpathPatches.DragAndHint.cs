@@ -735,7 +735,11 @@ public static partial class VanillaRuntimeHotpathPatches
             // 具体 Dictionary<Card, CardController>.ValueCollection 结构体枚举，0 装箱分配
             foreach (CardController value in lookup.GetCardControllerCollection())
             {
-                if (value is not ItemController itemController || draggingCard == itemController)
+                if (value is not ItemController itemController
+                    || itemController == null
+                    || itemController.gameObject == null
+                    || itemController.transform == null
+                    || draggingCard == itemController)
                 {
                     continue;
                 }
@@ -823,7 +827,11 @@ public static partial class VanillaRuntimeHotpathPatches
             bool useNativeField = s_itemHoverDisplacedField != null;
             foreach (CardController value in lookup.GetCardControllerCollection())
             {
-                if (value is ItemController itemController && draggingCard != itemController)
+                if (value is ItemController itemController
+                    && itemController != null
+                    && itemController.gameObject != null
+                    && itemController.transform != null
+                    && draggingCard != itemController)
                 {
                     if (useNativeField)
                     {

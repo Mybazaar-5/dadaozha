@@ -226,9 +226,7 @@ internal static partial class CompatAuditPatch
         ["uafStashGenAborted"] = Volatile.Read(ref _uafStashGenAbortedCount),
         ["uafInvariantHeal"] = Volatile.Read(ref _uafInvariantHealCount),
         ["uafInvariantRespawn"] = Volatile.Read(ref _uafInvariantRespawnCount),
-        ["uafZombieDictEvicted"] = Volatile.Read(ref _uafZombieDictEvictedCount),
         ["uafOrphanSubtreeEvicted"] = Volatile.Read(ref _uafOrphanSubtreeEvictedCount),
-        ["uafRewardCleanupEvicted"] = Volatile.Read(ref _uafRewardCleanupEvictedCount),
         ["uafPendingRemovalDrained"] = Volatile.Read(ref _uafPendingRemovalDrainedCount),
         ["uafStaleRemoveExistingEvicted"] = Volatile.Read(ref _uafStaleRemoveExistingEvictedCount),
         ["uafGhostGuidEncounterCleaned"] = Volatile.Read(ref _uafGhostGuidEncounterCleanedCount),
@@ -444,12 +442,13 @@ internal static partial class CompatAuditPatch
 
     /// <summary>
     /// 统一收口原本分散在 PedestalAndHints 与 Wave5Stability 两处的 3 个 BoardManager.OnStateChanged Postfix：
-    /// 按确定性顺序依次执行：① 状态切换缓存与祭坛呈现收尾 → ② 遭遇肖像双点守护 → ③ 选卡/手牌可见性稳态预约。
+    /// 按确定性顺序依次执行：① 状态切换缓存与祭坛呈现收尾 → ② 遭遇肖像双点守护 → ③ 选卡/手牌可见性稳态预约 → ④ 战后冻结/浮空视觉收尾。
     /// </summary>
     private static void UnifiedBoardManagerOnStateChangedPostfix(object __instance, object obj)
     {
         BoardManagerOnStateChangedPostfix(__instance, obj);
         Wave5EncounterStatePortraitOnStateChangedPostfix(obj);
         Wave5HandVisibilityOnStateChangedPostfix(obj);
+        CombatPatch.OnBoardManagerStateChangedVisualCleanup(obj);
     }
 }

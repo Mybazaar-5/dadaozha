@@ -708,6 +708,7 @@ public static class AbilityExecutor
                 "UntilEndOfCombat" => DurationTarget.Combat,
                 "UntilEndOfHour" => DurationTarget.Hour,
                 "UntilEndOfDay" => DurationTarget.Day,
+                "Permanent" or "UntilEndOfRun" => DurationTarget.Permanent,
                 _ => scope == RuleScope.InCombat ? DurationTarget.Combat : DurationTarget.Hour
             };
         }
@@ -1667,13 +1668,14 @@ public static class AbilityExecutor
                         {
                             ctx.OnChargeApplied.Invoke(card, ms, sourceCard);
                         }
-                        else if (card.HasActiveCooldown)
+                        else if (!card.IsDestroyed && !card.IsDisabled && card.HasActiveCooldown)
                         {
                             var pctRed = Math.Clamp(card.GetAttribute("PercentChargeReduction"), 0, 100);
                             int actual = SafeMath.ToSafeInt(ms * (1.0 - pctRed / 100.0), 0, SafeMath.DefaultCombatMax);
                             if (actual > 0)
                             {
-                                card.CooldownProgressMs = SafeMath.SaturatingAddInt(card.CooldownProgressMs, actual);
+                                int cdMax = SafeMath.ToSafeInt(Math.Round(card.EffectiveCooldownMs, MidpointRounding.AwayFromZero), 1, SafeMath.DefaultCombatMax);
+                                card.CooldownProgressMs = Math.Min(cdMax, SafeMath.SaturatingAddInt(card.CooldownProgressMs, actual));
                                 var cardOwner = TargetResolver.FindOwner(card, ctx);
                                 DispatchDetailed(ctx, "TTriggerOnCardCharged", ctx.SelfPlayer, sourceCard, card, cardOwner, "Charge", 0, actual);
                                 DispatchDetailed(ctx, "TTriggerOnCardPerformedCharge", ctx.SelfPlayer, sourceCard, card, cardOwner, "Charge", 0, actual);

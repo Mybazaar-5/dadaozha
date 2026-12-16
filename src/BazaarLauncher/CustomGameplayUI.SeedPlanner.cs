@@ -148,7 +148,7 @@ internal sealed partial class CustomGameplayUI
         return "第" + string.Join("、", parts) + "天";
     }
 
-    private const string SpSeedFormatHint = "种子码是 S 开头的 8 位（比如 S3KZ9QW1）：点「随机一个」，或者粘贴别人给你的码";
+    private const string SpSeedFormatHint = "种子码是 S 开头的 8 位（比如 S3KZ9QW1）：点「随机一个」，或者填入别人给你的码";
 
     /// <summary>种子只认固定格式的码：去空格、转大写，O 当 0、I/L 当 1；格式不对返回 null（和服务端规则一样）。</summary>
     private static string SpNormalizeSeedCode(string raw)
@@ -1306,7 +1306,7 @@ internal sealed partial class CustomGameplayUI
             {
                 SpLine(res.transform, "② 朋友在别的服务器（短码在那边用不了）：发长码", 12.5f, NativeUguiFactory.ColCream, bold: true);
                 var longRow = _ui.CreateHorizontalRow("Long", res.transform, spacing: 10f);
-                var lt = _ui.CreateText("Len", longRow.transform, $"长码 {offline.Length:N0} 个字符，直接粘贴就能导入", 12.5f, NativeUguiFactory.ColMuted, wrap: false);
+                var lt = _ui.CreateText("Len", longRow.transform, $"长码 {offline.Length:N0} 个字符，直接填入就能导入", 12.5f, NativeUguiFactory.ColMuted, wrap: false);
                 NativeUguiFactory.SetLayout(lt.gameObject, minW: 260f, flexW: 1f, minH: 30f);
                 SpButton(longRow.transform, "复制长码", () => SpCopy(offline, $"长码已复制（{offline.Length:N0} 个字符）"), 110f);
             }
@@ -1488,7 +1488,7 @@ internal sealed partial class CustomGameplayUI
         }
 
         var topRow = _ui.CreateHorizontalRow("Top", body, spacing: 8f);
-        var topTxt = _ui.CreateText("Txt", topRow.transform, "粘贴朋友发来的短码（BZ- 开头）或长码（BZR1: 开头）。长码太长就先复制，再点「从剪贴板粘贴并识别」。", 12.5f, NativeUguiFactory.ColMuted, wrap: true);
+        var topTxt = _ui.CreateText("Txt", topRow.transform, "填入朋友发来的短码（BZ- 开头）或长码（BZR1: 开头）。长码太长就先复制，再点「读取剪贴板并识别」。", 12.5f, NativeUguiFactory.ColMuted, wrap: true);
         NativeUguiFactory.SetLayout(topTxt.gameObject, minW: 300f, flexW: 1f, minH: 30f);
         SpButton(topRow.transform, "我要分享给别人", () => SpOpenExportPopup(null, null), 140f);
         var row = _ui.CreateHorizontalRow("CodeRow", body, spacing: 6f);
@@ -1500,7 +1500,7 @@ internal sealed partial class CustomGameplayUI
             if (!string.IsNullOrEmpty(v)) _spImpBuffer = null;
         });
         input.onSubmit.AddListener(_ => SpDoImportPreview());
-        SpButton(row.transform, "从剪贴板粘贴并识别", SpImportFromClipboard, 170f);
+        SpButton(row.transform, "读取剪贴板并识别", SpImportFromClipboard, 170f);
         SpButton(row.transform, _spImpBusy && _spImpPreview == null ? "识别中…" : "识别", SpDoImportPreview, 80f, gold: true).Button.interactable = !_spImpBusy;
 
         if (_spImpBuffer != null)
@@ -1623,7 +1623,7 @@ internal sealed partial class CustomGameplayUI
         string code = (_spImpBuffer ?? _spImpCodeText ?? "").Trim();
         if (code.Length == 0)
         {
-            _spImpError = "先粘贴分享码。";
+            _spImpError = "请先填入分享码。";
             SpRenderImport();
             return;
         }

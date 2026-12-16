@@ -116,6 +116,50 @@ public static class SaveBackupService
     }
 
     /// <summary>
+    /// 在自动同步（拉取或上传）前为本机独立存档留存一份自动安全快照（支持轮转保留，绝不无限堆积磁盘）。
+    /// 返回快照路径；若本机尚无有效数据库则返回空串。
+    /// </summary>
+    public static string TryCreateAutoLocalSnapshot(
+        string? localStateDir,
+        string? playerName = null,
+        string prefix = "auto_before_sync",
+        string? snapshotDir = null)
+    {
+        if (string.IsNullOrWhiteSpace(localStateDir))
+            return string.Empty;
+
+        string existingDb = Path.Combine(localStateDir, "bazaar.db");
+        if (!File.Exists(existingDb))
+            return string.Empty;
+
+        try
+        {
+            if (new FileInfo(existingDb).Length <= 0)
+                return string.Empty;
+
+            string targetSnapDir = string.IsNullOrWhiteSpace(snapshotDir)
+                ? GetAutoSnapshotDirectory()
+                : snapshotDir;
+            Directory.CreateDirectory(targetSnapDir);
+
+            string safePrefix = string.IsNullOrWhiteSpace(prefix) ? "auto_before_sync" : prefix.Trim();
+            string snapFile = Path.Combine(
+                targetSnapDir,
+                $"{safePrefix}_{DateTime.Now:yyyyMMdd_HHmmss}_{Guid.NewGuid().ToString("N")[..6]}{BackupFileExtension}");
+            SaveBackupOperationResult snapRes = ExportOfflineStandaloneBackup(localStateDir, snapFile, playerName: playerName);
+            if (!snapRes.Success)
+                return string.Empty;
+
+            RotateAutoSnapshotsByPattern(targetSnapDir, $"{safePrefix}_*{BackupFileExtension}", UpdateArtifactHygieneService.DefaultKeepAutoSaveSnapshots);
+            return snapRes.OutputPath;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    /// <summary>
     /// 生成推荐的默认导出文件名（如 bazaar-save-20261213-163000.bazaarsave.zip）。
     /// </summary>
     public static string BuildDefaultBackupFileName(string? playerName = null)
@@ -909,10 +953,13 @@ public static class SaveBackupService
     }
 
     private static void RotateAutoSnapshots(string snapshotDir, int keep)
+        => RotateAutoSnapshotsByPattern(snapshotDir, $"auto_before_import_*{BackupFileExtension}", keep);
+
+    private static void RotateAutoSnapshotsByPattern(string snapshotDir, string pattern, int keep)
     {
         try
         {
-            List<FileInfo> files = Directory.GetFiles(snapshotDir, $"auto_before_import_*{BackupFileExtension}", SearchOption.TopDirectoryOnly)
+            List<FileInfo> files = Directory.GetFiles(snapshotDir, pattern, SearchOption.TopDirectoryOnly)
                 .Select(p => new FileInfo(p))
                 .OrderByDescending(f => f.LastWriteTimeUtc)
                 .ThenByDescending(f => f.Name, StringComparer.OrdinalIgnoreCase)

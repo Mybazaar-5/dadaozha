@@ -775,7 +775,7 @@ public static class SpectateEndpoints
 
                 var run = handle.Run;
                 // P0-26：使用目标观战会话隔离的 RunModContext / ModRegistry 解析模板、本地化标题与实例级视觉绑定
-                var modView = modHost != null ? modHost.ResolveReadOnlyModView(run.CustomRules?.SelectedModIds) : default;
+                var modView = modHost != null ? modHost.ResolveReadOnlyModView(BazaarCore.Mods.RunContentSelection.FromRules(run.CustomRules)) : default;
                 var effRepo = (modHost != null ? modView.Repository : null) ?? coreRepo;
                 int visualRev = run.VisualBindingsRevision + (modHost != null ? modView.TransientRevision : 0);
                 string effectiveModSetHash = modHost != null ? modView.EffectiveModSetHash : string.Empty;
@@ -1014,7 +1014,7 @@ public static class SpectateEndpoints
         {
             if (modHost != null)
             {
-                var modView = modHost.ResolveReadOnlyModView(run.CustomRules?.SelectedModIds);
+                var modView = modHost.ResolveReadOnlyModView(BazaarCore.Mods.RunContentSelection.FromRules(run.CustomRules));
                 int rev = run.VisualBindingsRevision + modView.TransientRevision;
                 ctx.Response.Headers["X-Visual-Bindings-Rev"] = rev.ToString();
                 ctx.Response.Headers["X-Mod-Set-Hash"] = modView.EffectiveModSetHash;

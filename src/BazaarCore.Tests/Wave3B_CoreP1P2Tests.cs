@@ -354,12 +354,13 @@ public sealed class Wave3B_CoreP1P2Tests
     }
 
     [Fact]
-    public void D1_P1_19_OnChargeApplied_BlocksEmptyAmmoWeapon()
+    public void D1_P1_19_OnChargeApplied_AllowsEmptyAmmoChargeWithoutFiringUntilReload()
     {
         var p1 = MakePlayer("p1", hp: 1000);
         var p2 = MakePlayer("p2", hp: 1000);
 
-        // 1 弹武器于 t=1000ms 开火耗尽唯一弹药；充能器冷却 2500ms，在武器已空弹后才触发充能
+        // Bug-06 对齐官方 Conditionals.ChargePriorities：1 弹武器于 t=950ms 开火耗尽唯一弹药；
+        // 充能器在武器空弹后（t=2450ms）触发充能，必须允许空弹药武器接受充能（发出 ChargeApplied 且保留进度），但缺弹期间严禁开火。
         var emptyGun = new CardInstance(MakeSimpleCard(
             "w3b_empty_gun",
             cooldownMs: 1000,
@@ -391,11 +392,19 @@ public sealed class Wave3B_CoreP1P2Tests
 
         var res = CombatSimulator.Simulate(
             Repo, p1, p2, seed: 99, combatType: "PVP",
-            recordTimeline: false, recordEvents: true, syncPermanentChanges: false,
-            modifiers: null, sandstormEnabled: true);
+            recordTimeline: true, recordEvents: true, syncPermanentChanges: false,
+            modifiers: new CombatModifiers { MaxDurationMsOverride = 4000, SandstormEnabled = false });
 
-        bool emptyGunCharged = res.Events.Any(e => e.Type == CombatEventType.ChargeApplied && e.TargetCardInstanceId == emptyGun.InstanceId);
-        Assert.False(emptyGunCharged, "弹药耗尽的武器绝不可接受 Charge 或触发 ChargeApplied 事件");
+        bool emptyGunCharged = res.Events.Any(e => e.Type == CombatEventType.ChargeApplied && e.TargetCardInstanceId == emptyGun.InstanceId && e.TimeMs >= 2000);
+        Assert.True(emptyGunCharged, "对齐官方规则：空弹药但带冷却的武器必须可被充能并派发 ChargeApplied");
+
+        int emptyGunFires = res.Events.Count(e => e.Type == CombatEventType.CardFired && e.SourceCardInstanceId == emptyGun.InstanceId);
+        Assert.Equal(1, emptyGunFires);
+
+        var snapAfterCharge = res.Timeline.Last(f => f.TimeMs >= 3000);
+        var gunFrame = snapAfterCharge.Cards.First(c => c.InstanceId == emptyGun.InstanceId);
+        Assert.Equal(0, gunFrame.Ammo);
+        Assert.True(gunFrame.Progress01 >= 0.99f, $"空弹药充能后进度应保留满格，实际 Progress01={gunFrame.Progress01}");
     }
 
     [Fact]

@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
+using BazaarGameShared.Domain.Core.Types;
+using BazaarGameShared.Domain.Runs;
 using HarmonyLib;
 using TheBazaar;
 using TheBazaar.AppFramework;
@@ -87,8 +89,16 @@ internal static class ClientVfxAudioHygiene
     private static FieldInfo _abilityVfxProjectileField;
     private static FieldInfo _abilityVfxDirectorField;
     private static PropertyInfo _abilityVfxDataProp;
+    private static FieldInfo _abilityVfxInitializedField;
     private static FieldInfo _abilityVfxProjectileLandedField;
     private static FieldInfo _abilityVfxDirectorFinishedField;
+    private static MethodInfo _abilityVfxPlay2Method;
+    private static MethodInfo _hitStunApplyModifierMethod;
+    private static MethodInfo _pauseAvfxApplyModifierMethod;
+    private static MethodInfo _animatedLineStartAnimsMethod;
+    private static MethodInfo _beamRendererStartAnimsMethod;
+    private static MethodInfo _itemPlayEnchantVisualMethod;
+    private static MethodInfo _qualitySettingsApplyQualityMethod;
     private static Type _pooledScrollRectBaseType;
     private static FieldInfo _pooledScrollDataProviderField;
     private static MethodInfo _pooledScrollHandleNavMethod;
@@ -105,11 +115,12 @@ internal static class ClientVfxAudioHygiene
     private static MethodInfo _timelineGetOutputTrackMethod;
     private static Type _injectedPickerType;
     private static FieldInfo _injectedPickerDirectorField;
-    // BUG-FH3L：Projectile 脏 IsAnimating / 失活弹体导致 ShootProjectile 10s 硬超时与 CombatState.OnExit 沙暴清理
+    // BUG-FH3L / Bug-08：Projectile 脏 IsAnimating / 失活弹体 / startEventDelay 醒来失活防协程报错与 10s 超时
     private static Type _projectileType;
     private static FieldInfo _projEmitterField;
     private static FieldInfo _projIsAnimatingField;
     private static FieldInfo _projTravelTimeField;
+    private static FieldInfo _projStartEventDelayField;
     private static FieldInfo _projOnImpactField;
     private static MethodInfo _projPlayMethod;
     private static MethodInfo _projCleanupImpactMethod;
@@ -117,6 +128,8 @@ internal static class ClientVfxAudioHygiene
     private static MethodInfo _projInvokeEndMethod;
     private static MethodInfo _combatStateOnExitMethod;
     private static int _projPlayTimeoutGuardedCount;
+    private static int _projInactiveCoroutineGuardedCount;
+    private static int _b172CombatEnchantSuppressedCount;
     private static int _cardVfxNullStopGuardedCount;
     private static int _pooledScrollNullProviderGuardedCount;
 
@@ -284,8 +297,56 @@ internal static class ClientVfxAudioHygiene
                 _abilityVfxProjectileField = _abilityVfxType.GetField("projectile", anyInst);
                 _abilityVfxDirectorField = _abilityVfxType.GetField("playableDirector", anyInst);
                 _abilityVfxDataProp = _abilityVfxType.GetProperty("data", anyInst);
+                _abilityVfxInitializedField = _abilityVfxType.GetField("initialized", anyInst);
                 _abilityVfxProjectileLandedField = _abilityVfxType.GetField("projectileLanded", anyInst);
                 _abilityVfxDirectorFinishedField = _abilityVfxType.GetField("directorFinished", anyInst);
+                _abilityVfxPlay2Method = _abilityVfxType.GetMethod("Play", anyInst, null, new[] { typeof(Vector3), typeof(Vector3) }, null);
+            }
+            var hitStunType = GameInspector.FindTypeSafe("TheBazaar.HitStunAVFXMod", "HitStunAVFXMod");
+            if (hitStunType != null)
+            {
+                _hitStunApplyModifierMethod = hitStunType.GetMethod("ApplyModifier", anyInst | BindingFlags.DeclaredOnly);
+            }
+            var pauseAvfxType = GameInspector.FindTypeSafe("TheBazaar.PauseAVFXMod", "PauseAVFXMod");
+            if (pauseAvfxType != null)
+            {
+                _pauseAvfxApplyModifierMethod = pauseAvfxType.GetMethod("ApplyModifier", anyInst | BindingFlags.DeclaredOnly);
+            }
+        }
+        if (_animatedLineStartAnimsMethod == null && _animatedLineType != null)
+        {
+            _animatedLineStartAnimsMethod = _animatedLineType.GetMethod("StartAnimations", anyInst, null, Type.EmptyTypes, null);
+        }
+        if (_beamRendererStartAnimsMethod == null && _beamRendererType != null)
+        {
+            _beamRendererStartAnimsMethod = _beamRendererType.GetMethod("StartAnimations", anyInst, null, Type.EmptyTypes, null);
+        }
+        if (_itemPlayEnchantVisualMethod == null)
+        {
+            _itemPlayEnchantVisualMethod = typeof(ItemController).GetMethod(
+                "PlayEnchantmentVisual",
+                anyInst,
+                null,
+                new[] { typeof(EEnchantmentType), typeof(CancellationToken) },
+                null);
+        }
+        if (_qualitySettingsApplyQualityMethod == null)
+        {
+            var qsType = GameInspector.FindTypeSafe("TheBazaar.QualityFramework.QualitySettings");
+            if (qsType != null)
+            {
+                foreach (var m in qsType.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+                {
+                    if (m.Name == "ApplyQuality")
+                    {
+                        var ps = m.GetParameters();
+                        if (ps.Length >= 1 && ps[0].ParameterType == typeof(GameObject))
+                        {
+                            _qualitySettingsApplyQualityMethod = m;
+                            break;
+                        }
+                    }
+                }
             }
         }
         if (_pooledScrollRectBaseType == null)
@@ -368,6 +429,7 @@ internal static class ClientVfxAudioHygiene
                 _projEmitterField = _projectileType.GetField("emitter", anyInst);
                 _projIsAnimatingField = _projectileType.GetField("<IsAnimating>k__BackingField", anyInst);
                 _projTravelTimeField = _projectileType.GetField("travelTime", anyInst);
+                _projStartEventDelayField = _projectileType.GetField("startEventDelay", anyInst);
                 _projOnImpactField = _projectileType.GetField("OnProjectileImpact", anyInst);
                 _projPlayMethod = _projectileType.GetMethod("Play", anyInst, null, new[] { typeof(Vector3), typeof(Vector3) }, null);
                 _projCleanupImpactMethod = _projectileType.GetMethod("CleanupImpact", anyInst, null, Type.EmptyTypes, null);
@@ -606,6 +668,64 @@ internal static class ClientVfxAudioHygiene
                 postfix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(CombatStateOnExitSandstormPostfix)),
                 optional: true,
                 label: "Hygiene.FH3L.CombatState.OnExit");
+        }
+
+        // 3f. Bug-08 A（Projectile_*_PV(Clone) 失活物体启动协程报错根治）+ B172（战中附魔/缩小特写遮挡战场根治）+ QualitySettings 空对象 NRE 防护
+        if (_abilityVfxPlay2Method != null)
+        {
+            patcher.TryPatchMethod(
+                _abilityVfxPlay2Method,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(AbilityVfxPlay2ActiveGuardPrefix)),
+                optional: true,
+                label: "Hygiene.Bug08.AbilityVFX.Play2");
+        }
+        if (_hitStunApplyModifierMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _hitStunApplyModifierMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(AvfxModRequireActiveAbilityVfxPrefix)),
+                optional: true,
+                label: "Hygiene.Bug08.HitStunAVFXMod.ApplyModifier");
+        }
+        if (_pauseAvfxApplyModifierMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _pauseAvfxApplyModifierMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(AvfxModRequireActiveAbilityVfxPrefix)),
+                optional: true,
+                label: "Hygiene.Bug08.PauseAVFXMod.ApplyModifier");
+        }
+        if (_animatedLineStartAnimsMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _animatedLineStartAnimsMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(RequireActiveMonoBehaviourPrefix)),
+                optional: true,
+                label: "Hygiene.Bug08.AnimatedLineRenderer.StartAnimations");
+        }
+        if (_beamRendererStartAnimsMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _beamRendererStartAnimsMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(RequireActiveMonoBehaviourPrefix)),
+                optional: true,
+                label: "Hygiene.Bug08.BeamRenderer.StartAnimations");
+        }
+        if (_itemPlayEnchantVisualMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _itemPlayEnchantVisualMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(ItemControllerPlayEnchantmentVisualCombatGuardPrefix)),
+                optional: true,
+                label: "Hygiene.B172.ItemController.PlayEnchantmentVisual");
+        }
+        if (_qualitySettingsApplyQualityMethod != null)
+        {
+            patcher.TryPatchMethod(
+                _qualitySettingsApplyQualityMethod,
+                prefix: AccessTools.Method(typeof(ClientVfxAudioHygiene), nameof(QualitySettingsApplyQualityNullGuardPrefix)),
+                optional: true,
+                label: "Hygiene.Bug783J.QualitySettings.ApplyQuality");
         }
 
         // 4. 修复 SoundMenuHandler.OnSceneChanged 在 MenuStarted==true 回主菜单及进入 GameScene 时漏停 EndOfRunSnapshot / LoadingScreenSnapshot
@@ -1220,45 +1340,42 @@ internal static class ClientVfxAudioHygiene
         return true;
     }
 
-    private static bool ProjectilePlayGuardPrefix(MonoBehaviour __instance)
+    private static bool ProjectilePlayGuardPrefix(MonoBehaviour __instance, Vector3 __0, Vector3 __1)
     {
         if (__instance == null) return false;
         try
         {
             EnsureMetadataBound();
-            // 挂载 Emitter 的弹体由原版 Projectile.Play -> emitter.Emit(start, end) 异步驱动（不依赖 StartCoroutine，且 travelTime==0 合法），直接放行
+            // 挂载 Emitter 的弹体由原版 Projectile.Play -> emitter.Emit(start, end) 驱动；先确保宿主热缓存处于激活态
             var em = _projEmitterField?.GetValue(__instance);
             if (em != null && (!(em is UnityEngine.Object euo) || euo != null))
             {
+                if (__instance.gameObject != null && !__instance.gameObject.activeInHierarchy)
+                {
+                    var p = __instance.transform != null ? __instance.transform.parent : null;
+                    if (!__instance.gameObject.activeSelf && (p == null || p.gameObject.activeInHierarchy))
+                    {
+                        try { __instance.gameObject.SetActive(true); } catch { }
+                    }
+                }
+                if (__instance.gameObject == null || !__instance.gameObject.activeInHierarchy)
+                {
+                    EnqueueDeferredProjectileCompletion(__instance);
+                    return false;
+                }
                 return true;
             }
 
-            bool goActive = __instance.gameObject != null && __instance.gameObject.activeInHierarchy;
+            bool goActive = __instance.gameObject != null && __instance.gameObject.activeInHierarchy && __instance.enabled;
             float travelSec = (_projTravelTimeField?.GetValue(__instance) is float ft) ? ft : 0.25f;
             if (!goActive || travelSec <= 0.0001f)
             {
                 try { _projIsAnimatingField?.SetValue(__instance, false); } catch { }
-                // B145 关键根治：严禁在 Projectile.Play Prefix 内同步触发 InvokeImpactEvent！
-                // 原版 AbilityVFX.Play() 在 L101 调 HandleProjectile -> projectile.Play() 后，才在 L108 赋值 projectileLanded = false；
-                // 若此处同步触发 OnProjectileImpact，会立即被 L108 覆盖回 false，致 GenerateSimpleProjectile(Experience) 死等 IsComplete()！
-                // 改为下一帧主线程派发，确保严格晚于 AbilityVFX.Play() L108 执行，100% 零丢经验/弹体回调。
-                var capturedProj = __instance;
-                MainThreadDispatcher.Enqueue(() =>
-                {
-                    if (capturedProj == null) return;
-                    try { _projInvokeImpactMethod?.Invoke(capturedProj, null); } catch { }
-                    try { _projInvokeEndMethod?.Invoke(capturedProj, null); } catch { }
-                    try
-                    {
-                        var avComp = _abilityVfxType != null ? capturedProj.GetComponent(_abilityVfxType) : null;
-                        if (avComp != null)
-                        {
-                            _abilityVfxProjectileLandedField?.SetValue(avComp, true);
-                        }
-                    }
-                    catch { }
-                });
+                EnqueueDeferredProjectileCompletion(__instance);
                 int n = Interlocked.Increment(ref _projPlayTimeoutGuardedCount);
+                ClientLifecycleTruth.RecordFlightEvent(
+                    "PROJECTILE_PLAY_GUARD",
+                    $"inactive_or_zero_travel active={goActive} travel={travelSec:0.###} count={n}");
                 if (n <= 5 || n % 50 == 0)
                 {
                     BazaarLauncherPlugin.Log?.LogWarning(
@@ -1274,16 +1391,204 @@ internal static class ClientVfxAudioHygiene
                 try { _projCleanupImpactMethod?.Invoke(__instance, null); } catch { }
                 try { _projIsAnimatingField.SetValue(__instance, false); } catch { }
                 int n = Interlocked.Increment(ref _projPlayTimeoutGuardedCount);
+                ClientLifecycleTruth.RecordFlightEvent("PROJECTILE_PLAY_GUARD", $"dirty_isAnimating_reset count={n}");
                 if (n <= 5 || n % 50 == 0)
                 {
                     BazaarLauncherPlugin.Log?.LogWarning(
                         $"[ClientVfxAudioHygiene][BUG-FH3L] Projectile.Play 检测到脏 IsAnimating=true，已复位后再发射以防 ShootProjectile 10s 超时 (count={n})");
                 }
             }
+
+            // Bug-08 A 源头根治：原版 Projectile.cs:316-317 在 await Task.Delay(startEventDelay) 醒来后未检活即直接 StartCoroutine(FollowPathAnimation())，
+            // 战斗结束/入池期间对象已失活即抛 "Coroutine couldn't be started because the game object 'Projectile_*_PV(Clone)' is inactive!"。
+            float startDelay = _projStartEventDelayField?.GetValue(__instance) is float sd ? sd : 0f;
+            if (startDelay > 0.0001f && _projPlayMethod != null && _projStartEventDelayField != null)
+            {
+                _ = PlayProjectileAfterStartDelaySafeAsync(__instance, __0, __1, startDelay);
+                return false;
+            }
         }
         catch { }
         return true;
     }
+
+    private static void EnqueueDeferredProjectileCompletion(MonoBehaviour projMb)
+    {
+        if (projMb == null) return;
+        // B145 关键根治：严禁在 Projectile.Play Prefix 内同步触发 InvokeImpactEvent！
+        // 原版 AbilityVFX.Play() 在 L101 调 HandleProjectile -> projectile.Play() 后，才在 L108 赋值 projectileLanded = false；
+        // 改为下一帧主线程派发，确保严格晚于 AbilityVFX.Play() L108 执行，100% 零丢经验/弹体回调。
+        var capturedProj = projMb;
+        MainThreadDispatcher.Enqueue(() =>
+        {
+            if (capturedProj == null) return;
+            try { _projInvokeImpactMethod?.Invoke(capturedProj, null); } catch { }
+            try { _projInvokeEndMethod?.Invoke(capturedProj, null); } catch { }
+            try
+            {
+                var avComp = _abilityVfxType != null ? capturedProj.GetComponent(_abilityVfxType) : null;
+                if (avComp != null)
+                {
+                    _abilityVfxProjectileLandedField?.SetValue(avComp, true);
+                }
+            }
+            catch { }
+        });
+    }
+
+    private static async Task PlayProjectileAfterStartDelaySafeAsync(MonoBehaviour projMb, Vector3 start, Vector3 end, float origDelay)
+    {
+        try
+        {
+            int delayMs = Math.Max(1, (int)(origDelay * 1000f));
+            await Task.Delay(delayMs).ConfigureAwait(false);
+        }
+        catch { }
+
+        MainThreadDispatcher.Enqueue(() =>
+        {
+            if (projMb == null || _projPlayMethod == null || _projStartEventDelayField == null) return;
+            if (projMb.gameObject == null || !projMb.isActiveAndEnabled || !projMb.gameObject.activeInHierarchy)
+            {
+                // 延迟期间对象已失活/入池：安全完成回调而绝不调 StartCoroutine 炸 inactive Error
+                Interlocked.Increment(ref _projInactiveCoroutineGuardedCount);
+                try { _projIsAnimatingField?.SetValue(projMb, false); } catch { }
+                EnqueueDeferredProjectileCompletion(projMb);
+                return;
+            }
+
+            try
+            {
+                _projStartEventDelayField.SetValue(projMb, 0f);
+                _projPlayMethod.Invoke(projMb, new object[] { start, end });
+            }
+            catch { }
+            finally
+            {
+                try { if (projMb != null) _projStartEventDelayField.SetValue(projMb, origDelay); } catch { }
+            }
+        });
+    }
+
+    /// <summary>
+    /// Bug-08 A 源头根治：由 <c>AbilityVFX.Play()</c>（<c>FallbacksAndEnv</c> 复用同一挂点）与 <c>AbilityVFX.Play(Vector3, Vector3)</c> 共用，
+    /// 确保 <c>VFXManager.emitters</c> 热缓存对象处于激活态，并对已入池/父节点失活对象安全收口，根绝 <c>HitStunAVFXMod</c>/<c>PauseAVFXMod</c>/<c>Projectile</c> 在 inactive 物体上启动协程报错。
+    /// </summary>
+    internal static bool EnsureAbilityVfxActiveBeforePlay(MonoBehaviour abilityVfx)
+    {
+        if (abilityVfx == null || abilityVfx.gameObject == null) return false;
+        try
+        {
+            EnsureMetadataBound();
+            if (!abilityVfx.gameObject.activeInHierarchy)
+            {
+                var emitterObj = _abilityVfxEmitterField?.GetValue(abilityVfx);
+                bool hasEmitter = emitterObj != null && (!(emitterObj is UnityEngine.Object euo) || euo != null);
+                var parent = abilityVfx.transform != null ? abilityVfx.transform.parent : null;
+                if (hasEmitter && !abilityVfx.gameObject.activeSelf && (parent == null || parent.gameObject.activeInHierarchy))
+                {
+                    try { abilityVfx.gameObject.SetActive(true); } catch { }
+                }
+            }
+
+            if (!abilityVfx.gameObject.activeInHierarchy || !abilityVfx.enabled)
+            {
+                Interlocked.Increment(ref _projInactiveCoroutineGuardedCount);
+                try { _abilityVfxInitializedField?.SetValue(abilityVfx, true); } catch { }
+                MarkAbilityVfxCompleteSafe(abilityVfx);
+                var projMb = _abilityVfxProjectileField?.GetValue(abilityVfx) as MonoBehaviour;
+                if (projMb != null)
+                {
+                    EnqueueDeferredProjectileCompletion(projMb);
+                }
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static bool AbilityVfxPlay2ActiveGuardPrefix(MonoBehaviour __instance)
+        => EnsureAbilityVfxActiveBeforePlay(__instance);
+
+    private static bool AvfxModRequireActiveAbilityVfxPrefix(MonoBehaviour __0)
+    {
+        if (__0 == null || __0.gameObject == null || !__0.isActiveAndEnabled || !__0.gameObject.activeInHierarchy)
+        {
+            Interlocked.Increment(ref _projInactiveCoroutineGuardedCount);
+            return false;
+        }
+        return true;
+    }
+
+    private static bool RequireActiveMonoBehaviourPrefix(MonoBehaviour __instance)
+    {
+        if (__instance == null || __instance.gameObject == null || !__instance.isActiveAndEnabled || !__instance.gameObject.activeInHierarchy)
+        {
+            Interlocked.Increment(ref _projInactiveCoroutineGuardedCount);
+            return false;
+        }
+        return true;
+    }
+
+    private static bool IsInCombatOrReplayForEnchantSuppression()
+    {
+        try
+        {
+            var appState = AppState.CurrentState;
+            if (appState is CombatState or PVPCombatState or ReplayState)
+            {
+                return true;
+            }
+            var runState = Data.CurrentState?.StateName;
+            if (runState is ERunState.Combat or ERunState.PVPCombat)
+            {
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>
+    /// B172 源头根治：原版 <c>ItemController.PlayEnchantmentVisual</c> 是战外祭坛居中放大特写动画（把卡牌 Rig 拉至镜头正中
+    /// <c>Camera.main + _enchantAnimationCameraOffset</c>），战斗中因战中缩小/地产附魔触发 <c>CardSizePresentationChanged</c>
+    /// 或战前队列延迟开播时会导致巨型卡面持续遮挡整个战场并波及战后结算。
+    /// 处于战斗/回放态时直接走原版 <c>OnEnchanted()</c> 静默秒切分支（同时无缝驱动 <c>RevealTinyTransition</c> 与附魔视觉刷新），零遮挡零看门狗。
+    /// </summary>
+    private static bool ItemControllerPlayEnchantmentVisualCombatGuardPrefix(
+        ItemController __instance,
+        EEnchantmentType __0,
+        ref Task __result)
+    {
+        if (!IsInCombatOrReplayForEnchantSuppression())
+        {
+            return true;
+        }
+
+        try
+        {
+            if (__instance != null && __instance.gameObject != null)
+            {
+                try { __instance.OnEnchanted(); } catch { }
+                try { __instance.BlockVisualUpdates(false); } catch { }
+                try { __instance.SetArtLayerDefault(); } catch { }
+            }
+            int cnt = Interlocked.Increment(ref _b172CombatEnchantSuppressedCount);
+            if (cnt == 1 || cnt % 25 == 0)
+            {
+                BazaarLauncherPlugin.Log?.LogInfo(
+                    $"[ClientVfxAudioHygiene][B172] 战斗/回放态附魔/缩小视觉已静默秒切 OnEnchanted()，跳过镜头居中放大遮挡 (ench={__0}, count={cnt})");
+            }
+        }
+        catch { }
+
+        __result = Task.CompletedTask;
+        return false;
+    }
+
+    private static bool QualitySettingsApplyQualityNullGuardPrefix(GameObject __0)
+        => __0 != null;
 
     private static void MarkAbilityVfxCompleteSafe(object abilityVfx)
     {

@@ -2442,15 +2442,8 @@ internal static class CombatPatch
                         label: "BoardManager.OnCombatEnded");
                 }
 
-                var onStateChanged = AccessTools.Method(bmType, "OnStateChanged");
-                if (onStateChanged != null)
-                {
-                    patcher.TryPatchMethod(
-                        onStateChanged,
-                        postfix: AccessTools.Method(typeof(CombatPatch), nameof(StateChangedVisualCleanupPostfix)),
-                        optional: true,
-                        label: "BoardManager.OnStateChanged.CombatVisualCleanup");
-                }
+                // BoardManager.OnStateChanged 统一收敛于 CompatAuditPatch.UnifiedBoardManagerOnStateChangedPostfix，
+                // 避免同阶段双 Postfix 挂点冲突；该唯一入口会在末尾顺次调用 OnBoardManagerStateChangedVisualCleanup(obj)。
             }
 
             var replayType = GameInspector.FindTypeSafe("TheBazaar.ReplayState");
@@ -2585,7 +2578,7 @@ internal static class CombatPatch
         }
     }
 
-    private static void StateChangedVisualCleanupPostfix(object obj)
+    internal static void OnBoardManagerStateChangedVisualCleanup(object obj)
     {
         // 非战后状态切换（如 Choice <-> Encounter 商店/奇遇流转）直接 O(1) 早退，避免全棋盘卡牌 7 种 VFX 反射遍历
         if (!_needsPostCombatVfxCleanup) return;
@@ -3443,8 +3436,62 @@ internal static class CombatPatch
         return false;
     }
 
-    private static bool IsCritTooltipChineseFallback()
+    /// <summary>剥离 TMP 富文本标签后判断是否包含可见拉丁字母（避免将 "&lt;color=#fff&gt;50%&lt;/color&gt;" 中的标签误判为英文）。</summary>
+    private static bool ContainsVisibleLatinLetter(string text)
     {
+        if (string.IsNullOrEmpty(text)) return false;
+        bool inTag = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == '<') { inTag = true; continue; }
+            if (c == '>') { inTag = false; continue; }
+            if (inTag) continue;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 格式化暴击倍率附加文案（Bug-14 根治）：纯数字暴击率（如 "50%" / "&lt;color=...&gt;100%&lt;/color&gt;"）不再误判为英文而输出 "Crit Dmg"。
+    /// </summary>
+    internal static string FormatCritDamageTooltipText(string curText, int totalPct, bool isChineseLocale)
+    {
+        string safeText = curText ?? string.Empty;
+        if (safeText.IndexOf("爆伤", StringComparison.Ordinal) >= 0
+            || safeText.IndexOf("暴击伤害", StringComparison.Ordinal) >= 0
+            || safeText.IndexOf("Crit Dmg", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            return safeText;
+        }
+
+        if (!string.IsNullOrWhiteSpace(safeText))
+        {
+            bool useZh = ContainsCjkChar(safeText) || (isChineseLocale && !ContainsVisibleLatinLetter(safeText));
+            return useZh
+                ? $"{safeText}（爆伤 {totalPct}%）"
+                : $"{safeText} (Crit Dmg {totalPct}%)";
+        }
+
+        return isChineseLocale
+            ? $"爆伤：{totalPct}%"
+            : $"Crit Dmg: {totalPct}%";
+    }
+
+    private static bool ResolveIsChineseLocaleForCritTooltip()
+    {
+        try
+        {
+            if (Modules.LocalizationOverlayModule.Instance != null)
+            {
+                return Modules.LocalizationOverlayModule.IsCurrentLocaleChinese;
+            }
+        }
+        catch { }
+
         if (_lastCritTooltipWasChinese.HasValue)
             return _lastCritTooltipWasChinese.Value;
         var lang = Application.systemLanguage;
@@ -3480,29 +3527,20 @@ internal static class CombatPatch
             }
 
             if (curText.IndexOf("爆伤", StringComparison.Ordinal) >= 0
+                || curText.IndexOf("暴击伤害", StringComparison.Ordinal) >= 0
                 || curText.IndexOf("Crit Dmg", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return;
             }
 
             int totalPct = Math.Max(0, 200 + bonus);
-            string newText;
-            if (!string.IsNullOrWhiteSpace(curText))
-            {
-                bool isZh = ContainsCjkChar(curText);
-                _lastCritTooltipWasChinese = isZh;
-                newText = isZh
-                    ? $"{curText}（爆伤 {totalPct}%）"
-                    : $"{curText} (Crit Dmg {totalPct}%)";
-            }
-            else
-            {
-                bool isZh = IsCritTooltipChineseFallback();
-                newText = isZh
-                    ? $"爆伤：{totalPct}%"
-                    : $"Crit Dmg: {totalPct}%";
-            }
+            bool isZhLocale = ResolveIsChineseLocaleForCritTooltip();
+            if (ContainsCjkChar(curText))
+                _lastCritTooltipWasChinese = true;
+            else if (ContainsVisibleLatinLetter(curText))
+                _lastCritTooltipWasChinese = false;
 
+            string newText = FormatCritDamageTooltipText(curText, totalPct, isZhLocale);
             _critRendererSetTextDelegate(__instance, newText);
         }
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("CombatPatch:CritDamageTooltip", diagEx); }

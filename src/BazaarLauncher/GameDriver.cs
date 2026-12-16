@@ -42,6 +42,8 @@ namespace BazaarLauncher;
 ///   GET  /screenshot     当前画面 PNG
 ///   GET  /events         事件流
 ///   GET  /log            最近日志
+///   GET  /diag/hooks     枚举 Harmony 全部挂点及重复挂点（只读，支持 ?all=1）
+///   GET  /diag/self-heal 直读 ClientLifecycleTruth 内存飞行环自愈计数与明细（只读，支持 ?since=seq&amp;includeAll=0|1）
 ///   GET  /custom-ui/state  私服玩法浮窗状态快照
 ///   POST /custom-ui/open   打开/切换私服玩法浮窗 {"open":true,"tab":"normal"|"tournament"}
 ///   POST /custom-ui/apply  应用并保存 CustomRunRuleSet JSON 到 UI 与服务端
@@ -526,6 +528,25 @@ internal sealed class GameDriver : MonoBehaviour
             {
                 var lines = _logRing.ToArray();
                 Respond(ctx, 200, string.Join("\n", lines));
+                return;
+            }
+
+            if (method == "GET" && path == "/diag/hooks")
+            {
+                bool includeAllMethods = ParseQueryBool(ctx, "all", false);
+                var hookDiag = BuildHarmonyHooksDiagSnapshot(includeAllMethods);
+                Respond(ctx, 200, JsonConvert.SerializeObject(hookDiag, Formatting.Indented));
+                return;
+            }
+
+            if (method == "GET" && path == "/diag/self-heal")
+            {
+                long sinceSeq = 0;
+                string sSeq = ctx.Request.QueryString["since"];
+                if (!string.IsNullOrEmpty(sSeq) && long.TryParse(sSeq, out long sv) && sv > 0) sinceSeq = sv;
+                bool includeAll = ParseQueryBool(ctx, "includeAll", false);
+                var healDiag = ClientLifecycleTruth.BuildSelfHealDiagSnapshot(sinceSeq, includeAll);
+                Respond(ctx, 200, JsonConvert.SerializeObject(healDiag, Formatting.Indented));
                 return;
             }
 
@@ -1304,6 +1325,7 @@ internal sealed class GameDriver : MonoBehaviour
                 case "advisor": return DoAdvisor(req);
                 case "togglestash": return DoToggleStash(req);
                 case "openoptions": return DoOpenOptions(req);
+                case "openhistory": return Modules.Historical.HistoricalCompendiumModule.HandleDriverCommand(req);
                 default: return new { ok = false, error = "unknown op: " + op };
             }
         }
@@ -4627,6 +4649,149 @@ internal sealed class GameDriver : MonoBehaviour
             if (outTex != null && outTex != tex) UnityEngine.Object.Destroy(outTex);
             if (tex != null) UnityEngine.Object.Destroy(tex);
         }
+    }
+
+    /// <summary>
+    /// 只读诊断探针 <c>GET /diag/hooks</c>：基于 <c>Harmony.GetAllPatchedMethods()</c> 与 <c>Harmony.GetPatchInfo()</c>
+    /// 实时枚举当前进程全部 Harmony 挂点与重复挂点（多声明类叠挂或同阶段多挂），供 <c>runtime_smoke_gate.py</c> 门禁消费。
+    /// </summary>
+    private static Dictionary<string, object> BuildHarmonyHooksDiagSnapshot(bool includeAllMethods)
+    {
+        var duplicates = new List<Dictionary<string, object>>();
+        var allMethods = includeAllMethods ? new List<Dictionary<string, object>>() : null;
+        int totalPatchedMethods = 0;
+        int totalPatchEntries = 0;
+        int multiTypeDupCount = 0;
+        int multiSameStageDupCount = 0;
+
+        try
+        {
+            var patchedMethods = Harmony.GetAllPatchedMethods()
+                .Where(m => m != null)
+                .OrderBy(m => m.DeclaringType?.FullName ?? string.Empty, StringComparer.Ordinal)
+                .ThenBy(m => m.Name ?? string.Empty, StringComparer.Ordinal)
+                .ThenBy(m => m.ToString() ?? string.Empty, StringComparer.Ordinal)
+                .ToList();
+
+            foreach (var target in patchedMethods)
+            {
+                Patches info;
+                try { info = Harmony.GetPatchInfo(target); }
+                catch { continue; }
+                if (info == null) continue;
+
+                var patchItems = new List<Dictionary<string, object>>();
+                var owners = new SortedSet<string>(StringComparer.Ordinal);
+                var declaringTypes = new SortedSet<string>(StringComparer.Ordinal);
+
+                void CollectStage(string stageName, IEnumerable<Patch> stagePatches)
+                {
+                    if (stagePatches == null) return;
+                    foreach (var p in stagePatches)
+                    {
+                        if (p == null) continue;
+                        string owner = p.owner ?? string.Empty;
+                        string declType = p.PatchMethod?.DeclaringType?.Name ?? string.Empty;
+                        string declFullType = p.PatchMethod?.DeclaringType?.FullName ?? string.Empty;
+                        string patchMethodName = p.PatchMethod?.Name ?? string.Empty;
+                        if (!string.IsNullOrEmpty(owner)) owners.Add(owner);
+                        if (!string.IsNullOrEmpty(declType)) declaringTypes.Add(declType);
+                        patchItems.Add(new Dictionary<string, object>
+                        {
+                            ["kind"] = stageName,
+                            ["owner"] = owner,
+                            ["declaringType"] = declType,
+                            ["declaringFullType"] = declFullType,
+                            ["patchMethod"] = patchMethodName,
+                            ["priority"] = p.priority,
+                        });
+                    }
+                }
+
+                int preCnt = info.Prefixes?.Count ?? 0;
+                int postCnt = info.Postfixes?.Count ?? 0;
+                int transCnt = info.Transpilers?.Count ?? 0;
+                int finCnt = info.Finalizers?.Count ?? 0;
+                CollectStage("prefix", info.Prefixes);
+                CollectStage("postfix", info.Postfixes);
+                CollectStage("transpiler", info.Transpilers);
+                CollectStage("finalizer", info.Finalizers);
+
+                int patchCount = patchItems.Count;
+                if (patchCount == 0) continue;
+
+                totalPatchedMethods++;
+                totalPatchEntries += patchCount;
+
+                bool isMultiTypeDup = declaringTypes.Count >= 2;
+                bool isMultiSameStageDup = preCnt >= 2 || postCnt >= 2 || transCnt >= 2 || finCnt >= 2;
+                bool isDuplicate = isMultiTypeDup || isMultiSameStageDup;
+
+                if (isMultiTypeDup) multiTypeDupCount++;
+                if (isMultiSameStageDup) multiSameStageDupCount++;
+
+                string shortTypeName = target.DeclaringType?.Name ?? "<Global>";
+                string fullTypeName = target.DeclaringType?.FullName ?? shortTypeName;
+                string methodName = target.Name ?? string.Empty;
+                string signature = target.ToString() ?? methodName;
+
+                var entry = new Dictionary<string, object>
+                {
+                    ["key"] = $"{shortTypeName}.{methodName}",
+                    ["typeName"] = shortTypeName,
+                    ["fullTypeName"] = fullTypeName,
+                    ["methodName"] = methodName,
+                    ["signature"] = signature,
+                    ["patchCount"] = patchCount,
+                    ["prefixCount"] = preCnt,
+                    ["postfixCount"] = postCnt,
+                    ["transpilerCount"] = transCnt,
+                    ["finalizerCount"] = finCnt,
+                    ["isMultiTypeDuplicate"] = isMultiTypeDup,
+                    ["isMultiSameStageDuplicate"] = isMultiSameStageDup,
+                    ["owners"] = owners.ToList(),
+                    ["declaringTypes"] = declaringTypes.ToList(),
+                    ["patches"] = patchItems,
+                };
+
+                if (isDuplicate)
+                {
+                    duplicates.Add(entry);
+                }
+                if (allMethods != null)
+                {
+                    allMethods.Add(entry);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            return new Dictionary<string, object>
+            {
+                ["ok"] = false,
+                ["error"] = ex.Message,
+                ["totalPatchedMethods"] = totalPatchedMethods,
+                ["totalPatchEntries"] = totalPatchEntries,
+                ["duplicateCount"] = duplicates.Count,
+                ["duplicates"] = duplicates,
+            };
+        }
+
+        var result = new Dictionary<string, object>
+        {
+            ["ok"] = true,
+            ["totalPatchedMethods"] = totalPatchedMethods,
+            ["totalPatchEntries"] = totalPatchEntries,
+            ["duplicateCount"] = duplicates.Count,
+            ["multiTypeDuplicateCount"] = multiTypeDupCount,
+            ["multiSameStageDuplicateCount"] = multiSameStageDupCount,
+            ["duplicates"] = duplicates,
+        };
+        if (allMethods != null)
+        {
+            result["methods"] = allMethods;
+        }
+        return result;
     }
 
     internal static void LogLine(string line)

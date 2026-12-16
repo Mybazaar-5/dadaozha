@@ -3238,11 +3238,37 @@ internal static partial class CompatAuditPatch
 
             bool shouldLoop = _lvlVisShouldLoopField?.GetValue(lvlCtrl) is not bool sl || sl;
             bool tlPlaying = IsPlayableDirectorObjectPlayingSafe(_lvlVisTimelineField?.GetValue(lvlCtrl));
+            bool isCombatOrReplay = IsCombatOrReplayState();
+            float nowUnscaled = Time.unscaledTime;
+            bool isWithinGrace = _levelUpExitGraceUntilUnscaled > 0f && nowUnscaled < _levelUpExitGraceUntilUnscaled;
+            bool isSyncStateChanged = reason != null && reason.StartsWith("OnStateChanged:", StringComparison.Ordinal);
+
+            // 同帧 Events.StateChanged 广播中 BoardManager.OnStateChanged 可能先于 LevelUpVisualController.OnStateChanged 执行：
+            // 此时原版 EndLoop() 尚未将 shouldLoop 置 false；非战斗态下若处于退出宽限内，或刚启动升级庆祝动画（如战后经验直接触发 StartLevelUp），
+            // 应放行让原版自然播完退场，若真超过宽限仍未结束则由 2.5s UpperAreaWatchdog 精准强清并记账。
+            if (!isCombatOrReplay && isSyncStateChanged)
+            {
+                if (isWithinGrace)
+                    return;
+
+                bool justStarted = _lsuLastLevelUpStartRealtime > 0f && (nowUnscaled - _lsuLastLevelUpStartRealtime) < 2.2f;
+                if (tlPlaying && justStarted)
+                {
+                    _levelUpExitGraceUntilUnscaled = Math.Max(_levelUpExitGraceUntilUnscaled, nowUnscaled + 1.8f);
+                    string curAppName = appState?.GetType().Name ?? string.Empty;
+                    if (!string.IsNullOrEmpty(curAppName))
+                    {
+                        ScheduleUpperAreaOverlayWatchdog(curAppName);
+                    }
+                    return;
+                }
+            }
+
             var action = ClientLifecycleDecisionMath.EvaluateLevelUpBannerExitCleanup(
                 isInLevelUpState: false,
                 isAnyBannerActive: true,
-                isCombatOrReplayState: IsCombatOrReplayState(),
-                isWithinExitGraceWindow: _levelUpExitGraceUntilUnscaled > 0f && Time.unscaledTime < _levelUpExitGraceUntilUnscaled,
+                isCombatOrReplayState: isCombatOrReplay,
+                isWithinExitGraceWindow: isWithinGrace,
                 shouldLoop: shouldLoop,
                 isTimelinePlaying: tlPlaying);
 
@@ -3260,6 +3286,9 @@ internal static partial class CompatAuditPatch
                 return;
 
             int cnt = Interlocked.Increment(ref _upperAreaOverlayRecoveredCount);
+            ClientLifecycleTruth.RecordFlightEvent(
+                "LEVELUP_VISUAL_STALE_HIDDEN",
+                $"reason={reason} count={cnt}");
             BazaarLauncherPlugin.Log?.LogWarning(
                 $"CompatAuditPatch[UpperArea]: 非升级态检测到残留 LevelUpVisualController 横幅 ({reason}, count={cnt})，已兜底复位隐藏");
         }
@@ -3289,6 +3318,9 @@ internal static partial class CompatAuditPatch
 
             _sotHideScreenImmediateMethod?.Invoke(sot, null);
             int cnt = Interlocked.Increment(ref _upperAreaOverlayRecoveredCount);
+            ClientLifecycleTruth.RecordFlightEvent(
+                "PVP_TRANSITION_STALE_HIDDEN",
+                $"reason={reason} inTrans={inTrans} rootActive={rootActive} count={cnt}");
             BazaarLauncherPlugin.Log?.LogWarning(
                 $"CompatAuditPatch[UpperArea]: 非 PvP 态检测到残留 SearchOpponentTransition 遮罩 ({reason}, inTrans={inTrans}, rootActive={rootActive}, count={cnt})，已强制 HideScreenImmediate");
         }

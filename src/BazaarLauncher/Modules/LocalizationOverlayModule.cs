@@ -200,6 +200,8 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     private static MethodInfo _tooltipTagInitMethod;
     private static MethodInfo _tooltipColorTagMethod;
     private static PropertyInfo _dataTooltipTypographyProp;
+    private static Type _cardQuestGroupDataType;
+    private static MethodInfo _cardQuestGroupSetDataMethod;
 
     [ThreadStatic] private static MD5 _tsMd5;
     [ThreadStatic] private static byte[] _tsUtf8Buf;
@@ -1031,8 +1033,24 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                 result.EnchantmentTooltipsEn = c.EnchantmentTooltipsEn;
             if ((result.CounterDisplays == null || result.CounterDisplays.Length == 0) && c.CounterDisplays != null && c.CounterDisplays.Length > 0)
                 result.CounterDisplays = c.CounterDisplays;
-            if ((result.ExtraDisplayTags == null || result.ExtraDisplayTags.Length == 0) && c.ExtraDisplayTags != null && c.ExtraDisplayTags.Length > 0)
-                result.ExtraDisplayTags = c.ExtraDisplayTags;
+            if (!result.ReplaceTags)
+            {
+                if (c.ReplaceTags)
+                {
+                    result.ReplaceTags = true;
+                    result.ExtraDisplayTags = c.ExtraDisplayTags ?? Array.Empty<string>();
+                }
+                else if ((result.ExtraDisplayTags == null || result.ExtraDisplayTags.Length == 0)
+                    && c.ExtraDisplayTags != null && c.ExtraDisplayTags.Length > 0)
+                {
+                    result.ExtraDisplayTags = c.ExtraDisplayTags;
+                }
+            }
+            if (c.ClearQuests) result.ClearQuests = true;
+            if (string.IsNullOrWhiteSpace(result.VersionBadge) && !string.IsNullOrWhiteSpace(c.VersionBadge))
+                result.VersionBadge = c.VersionBadge;
+            if (string.IsNullOrWhiteSpace(result.SizeOverride) && !string.IsNullOrWhiteSpace(c.SizeOverride))
+                result.SizeOverride = c.SizeOverride;
             if (result.MonsterPreview == null && c.MonsterPreview != null)
                 result.MonsterPreview = c.MonsterPreview;
         }
@@ -1459,6 +1477,16 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                     optional: true,
                     label: "L10n.CardTooltipData.GetBaseValueFromCardTemplate");
             }
+            if (eCardAttrType != null)
+            {
+                patcher.TryPatch(
+                    tooltipType,
+                    "GetEnchantmentTemplateBaseAttributeValue",
+                    new[] { eCardAttrType },
+                    postfix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(CardTooltipGetEnchantmentBaseValuePostfix)),
+                    optional: true,
+                    label: "L10n.CardTooltipData.GetEnchantmentTemplateBaseAttributeValue");
+            }
 
             // 阶段 8 通用详情/升阶/附魔预览全链路拦截：彻底切断原版借壳模板属性渗入自定义卡预览
             var cardType = GameInspector.FindTypeSafe("BazaarGameClient.Domain.Models.Cards.Card");
@@ -1542,6 +1570,25 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                         prefix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(TagRendererRenderPrefix)),
                         optional: true,
                         label: "L10n.TagRenderer.Render");
+                }
+            }
+
+            // 历史图鉴预览态防 20.3 幽灵任务：拦截 CardQuestsData.GetQuestGroupDataForCard 绕过 Data.GetStatic()
+            var cardQuestsDataType = GameInspector.FindTypeSafe("TheBazaar.CardQuestsData", "CardQuestsData");
+            if (cardQuestsDataType != null && cardType != null)
+            {
+                _cardQuestGroupDataType = GameInspector.FindTypeSafe("TheBazaar.CardQuestGroupData", "CardQuestGroupData");
+                _cardQuestGroupSetDataMethod = _cardQuestGroupDataType != null
+                    ? AccessTools.Method(_cardQuestGroupDataType, "SetData")
+                    : null;
+                var getQuestM = AccessTools.Method(cardQuestsDataType, "GetQuestGroupDataForCard", new[] { cardType });
+                if (getQuestM != null)
+                {
+                    patcher.TryPatchMethod(
+                        getQuestM,
+                        prefix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(CardQuestsDataGetQuestGroupPrefix)),
+                        optional: true,
+                        label: "L10n.CardQuestsData.GetQuestGroupDataForCard");
                 }
             }
         }
@@ -2149,6 +2196,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         {
             var inst = Instance;
             if (inst == null || __instance == null) return;
+            if (IsHistoricalPreviewTooltipOrCard(__instance)) return;
             string locale = inst.CurrentLocale;
             bool isZh = IsChineseLocale(locale);
 
@@ -2174,6 +2222,17 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                     else
                     {
                         __result = title;
+                    }
+                }
+
+                // 局内历史版本标题角标（如 "轨道炮 [v1.0.0]"），避免重复拼接
+                if (!string.IsNullOrWhiteSpace(ov.VersionBadge) && !string.IsNullOrEmpty(__result))
+                {
+                    string formattedBadge = FormatVersionBadgeToken(ov.VersionBadge);
+                    if (!string.IsNullOrEmpty(formattedBadge)
+                        && __result.IndexOf(formattedBadge, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        __result = __result + " " + formattedBadge;
                     }
                 }
             }
@@ -2203,6 +2262,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         renderedDescription = null;
         var inst = Instance;
         if (inst == null || tooltipData == null) return false;
+        if (IsHistoricalPreviewTooltipOrCard(tooltipData)) return false;
         string locale = inst.CurrentLocale;
         bool isZh = IsChineseLocale(locale);
 
@@ -2247,6 +2307,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         {
             var inst = Instance;
             if (inst == null || __instance == null || __0 == null) return;
+            if (IsHistoricalPreviewTooltipOrCard(__instance)) return;
             string locale = inst.CurrentLocale;
             bool isZh = IsChineseLocale(locale);
 
@@ -2426,56 +2487,88 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         if (merged.Count > 0) result = merged;
     }
 
+    private static string FormatVersionBadgeToken(string rawBadge)
+    {
+        if (string.IsNullOrWhiteSpace(rawBadge)) return string.Empty;
+        string s = rawBadge.Trim();
+        if (s.StartsWith("[", StringComparison.Ordinal) && s.EndsWith("]", StringComparison.Ordinal))
+        {
+            return s;
+        }
+        return "[" + s + "]";
+    }
+
     private static bool TagRendererRenderPrefix(object __instance, object __0, ref HashSet<ECardTag> __1, ECardType __2, object __3)
     {
         try
         {
             if (__instance == null || __0 == null) return true;
-            if (!TryResolveOverrideForCardObject(__0, null, out var ov)
-                || ov?.ExtraDisplayTags == null || ov.ExtraDisplayTags.Length == 0)
+            if (Historical.HistoricalPreviewRegistry.IsMarked(__0)) return true;
+            if (!TryResolveOverrideForCardObject(__0, null, out var ov) || ov == null)
+            {
+                return true;
+            }
+
+            bool hasTagsField = ov.ExtraDisplayTags != null && ov.ExtraDisplayTags.Length > 0;
+            bool replaceTags = ov.ReplaceTags;
+            string sizeOverride = !string.IsNullOrWhiteSpace(ov.SizeOverride) ? ov.SizeOverride.Trim() : null;
+            if (!hasTagsField && !replaceTags && string.IsNullOrEmpty(sizeOverride))
             {
                 return true;
             }
 
             var extraEnums = new List<ECardTag>();
             var customFreeformTags = new List<string>();
-            for (int i = 0; i < ov.ExtraDisplayTags.Length; i++)
+            if (ov.ExtraDisplayTags != null)
             {
-                string rawTag = ov.ExtraDisplayTags[i];
-                if (string.IsNullOrWhiteSpace(rawTag)) continue;
-                string trimmed = rawTag.Trim();
-                if (Enum.TryParse<ECardTag>(trimmed, ignoreCase: true, out var parsedTag))
+                for (int i = 0; i < ov.ExtraDisplayTags.Length; i++)
                 {
-                    extraEnums.Add(parsedTag);
-                }
-                else
-                {
-                    customFreeformTags.Add(trimmed);
+                    string rawTag = ov.ExtraDisplayTags[i];
+                    if (string.IsNullOrWhiteSpace(rawTag)) continue;
+                    string trimmed = rawTag.Trim();
+                    // Layer 1 标签防火墙：严禁把缩格属性 Tiny 混入可见标签集合
+                    if (string.Equals(trimmed, "Tiny", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (Enum.TryParse<ECardTag>(trimmed, ignoreCase: true, out var parsedTag))
+                    {
+                        extraEnums.Add(parsedTag);
+                    }
+                    else
+                    {
+                        customFreeformTags.Add(trimmed);
+                    }
                 }
             }
 
-            if (extraEnums.Count == 0 && customFreeformTags.Count == 0)
-                return true;
-
-            var mergedSet = __1 != null ? new HashSet<ECardTag>(__1) : new HashSet<ECardTag>();
+            // ReplaceTags=true 时从空集起步彻底替代原版标签（含空集清空原版标签）；否则在原版集合上追加
+            var mergedSet = replaceTags
+                ? new HashSet<ECardTag>()
+                : (__1 != null ? new HashSet<ECardTag>(__1) : new HashSet<ECardTag>());
             for (int i = 0; i < extraEnums.Count; i++) mergedSet.Add(extraEnums[i]);
 
-            // 若全部额外标签皆为原生 ECardTag 枚举，直接并入 HashSet 交由原版管线原生着色渲染
-            if (customFreeformTags.Count == 0)
+            var cardSizeProp = __0.GetType().GetProperty("Size", BindingFlags.Public | BindingFlags.Instance);
+            string currentSizeStr = cardSizeProp?.GetValue(__0)?.ToString() ?? "Medium";
+            bool needsSizeOverrideRender = !string.IsNullOrEmpty(sizeOverride)
+                && !string.Equals(currentSizeStr, sizeOverride, StringComparison.OrdinalIgnoreCase);
+
+            // 若全部标签皆为原生 ECardTag 且无需改尺寸展示，直接改写 HashSet 交由原版管线渲染
+            if (customFreeformTags.Count == 0 && !needsSizeOverrideRender)
             {
                 __1 = mergedSet;
                 return true;
             }
 
-            // 存在自定义自由文本标签：尝试直接构造最终字符串列表调用 _controller.InitTooltipTag
+            // 存在自定义自由文本标签或历史版本尺寸覆盖：直接构造最终字符串列表调用 _controller.InitTooltipTag
             object ctrl = _tagRendererCtrlField?.GetValue(__instance);
             if (ctrl != null)
             {
                 _tooltipTagInitMethod ??= AccessTools.Method(ctrl.GetType(), "InitTooltipTag");
                 if (_tooltipTagInitMethod != null)
                 {
-                    var cardSizeProp = __0.GetType().GetProperty("Size", BindingFlags.Public | BindingFlags.Instance);
-                    string sizeStr = cardSizeProp?.GetValue(__0)?.ToString() ?? "Medium";
+                    if (ctrl is UnityEngine.Component ctrlComp && ctrlComp != null && ctrlComp.gameObject != null)
+                    {
+                        ctrlComp.gameObject.SetActive(__2 == ECardType.Item);
+                    }
+                    string sizeStr = !string.IsNullOrEmpty(sizeOverride) ? sizeOverride : currentSizeStr;
 
                     var formattedList = new List<string>();
                     foreach (var t in mergedSet)
@@ -2503,7 +2596,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
                 }
             }
 
-            // 反射回退：至少把可解析的枚举标签并入原版集合
+            // 反射回退：至少把可解析的枚举标签并入/替换原版集合
             __1 = mergedSet;
             return true;
         }
@@ -2579,6 +2672,7 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         {
             var inst = Instance;
             if (inst == null || __instance == null || __0 == null || __1 == null || __3 == null) return;
+            if (IsHistoricalPreviewTooltipOrCard(__instance)) return;
             if (!TryExtractCardMetadata(__instance, out var ov, out var cardInst)) return;
             if (ov?.TierAttributes == null || ov.TierAttributes.Count == 0) return;
 
@@ -2629,13 +2723,170 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("LocalizationOverlayModule:L1721", diagEx); }
     }
 
+    /// <summary>
+    /// 局内原位 Patch/历史卡附魔基准值对齐：拦截 CardTooltipData.GetEnchantmentTemplateBaseAttributeValue，
+    /// 当历史版本卡的附魔属性（或按当前品阶源属性比例派生值）不同于 20.3 模板时，用 EnchantmentPreviewOps 精准覆写基值，
+    /// 彻底修复局内详情弹窗绿字/红字增减计算偏差。
+    /// </summary>
+    private static void CardTooltipGetEnchantmentBaseValuePostfix(object __instance, object __0, ref float? __result)
+    {
+        try
+        {
+            var inst = Instance;
+            if (inst == null || __instance == null || __0 == null) return;
+            if (IsHistoricalPreviewTooltipOrCard(__instance)) return;
+            if (!TryExtractCardMetadata(__instance, out var ov, out var cardInst) || ov == null || cardInst == null) return;
+            if (ov.EnchantmentPreviewOps == null || ov.EnchantmentPreviewOps.Count == 0) return;
+
+            var members = GetCardMemberCache(cardInst.GetType());
+            object enchObj = SafeGetPropertyValue(members.Enchantment, cardInst);
+            if (enchObj == null) return;
+            string enchName = enchObj.ToString();
+            if (string.IsNullOrWhiteSpace(enchName) || string.Equals(enchName, "None", StringComparison.OrdinalIgnoreCase)) return;
+
+            if (!ov.EnchantmentPreviewOps.TryGetValue(enchName, out var ops) || ops == null || ops.Length == 0) return;
+
+            string attrName = __0.ToString();
+            bool matched = false;
+            double computed = 0.0;
+            string curTier = SafeGetPropertyValue(members.Tier, cardInst)?.ToString();
+            IDictionary curAttrs = SafeGetPropertyValue(members.Attributes, cardInst) as IDictionary;
+
+            for (int i = 0; i < ops.Length; i++)
+            {
+                var op = ops[i];
+                if (op == null || !string.Equals(op.Attribute, attrName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                double operand = op.Value;
+                if (!string.IsNullOrWhiteSpace(op.SourceAttribute))
+                {
+                    if (TryReadCardOrTierAttrDouble(curAttrs, ov.TierAttributes, curTier, op.SourceAttribute, out double srcVal))
+                    {
+                        operand = EvaluatePreviewAttrDerivedValue((int)Math.Round(srcVal), op.SourceMultiplier, op.SourceAddOffset);
+                    }
+                }
+                computed = operand;
+                matched = true;
+            }
+
+            if (matched)
+            {
+                bool isDur = DurationAttrNames.Contains(attrName);
+                __result = (float)(isDur ? computed / 1000.0 : computed);
+            }
+            else if (ov.IsPatchOverride)
+            {
+                // 历史版本该附魔不再赋予此属性时，清除 20.3 原版附魔基值防串值
+                __result = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogL10nHookErrorThrottled(nameof(CardTooltipGetEnchantmentBaseValuePostfix), ex);
+        }
+    }
+
+    private static bool TryReadCardOrTierAttrDouble(
+        IDictionary cardAttrs,
+        Dictionary<string, Dictionary<string, double>> tierAttrs,
+        string tierName,
+        string attrName,
+        out double value)
+    {
+        value = 0.0;
+        if (string.IsNullOrWhiteSpace(attrName)) return false;
+
+        if (cardAttrs != null)
+        {
+            foreach (DictionaryEntry kv in cardAttrs)
+            {
+                if (string.Equals(kv.Key?.ToString(), attrName, StringComparison.OrdinalIgnoreCase) && kv.Value != null)
+                {
+                    if (double.TryParse(kv.Value.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out value))
+                        return true;
+                }
+            }
+        }
+        if (tierAttrs != null && !string.IsNullOrWhiteSpace(tierName)
+            && tierAttrs.TryGetValue(tierName, out var map) && map != null
+            && map.TryGetValue(attrName, out value))
+        {
+            return true;
+        }
+        return false;
+    }
+
     // ── 通用自定义卡/补丁卡 详情与品阶/附魔预览全链路拦截 ─────────────────────
 
     private static readonly string[] OrderedTierNames = { "Bronze", "Silver", "Gold", "Diamond", "Legendary" };
 
+    private static bool IsHistoricalPreviewTooltipOrCard(object tooltipOrCard)
+    {
+        if (tooltipOrCard == null) return false;
+        if (Historical.HistoricalPreviewRegistry.IsMarked(tooltipOrCard)) return true;
+        object cardInst = _getTooltipCardInstance != null
+            ? _getTooltipCardInstance(tooltipOrCard)
+            : SafeGetPropertyValue(_tooltipCardInstanceProp, tooltipOrCard);
+        return cardInst != null && Historical.HistoricalPreviewRegistry.IsMarked(cardInst);
+    }
+
+    /// <summary>
+    /// 拦截 CardQuestsData.GetQuestGroupDataForCard：
+    /// 1. 命中历史图鉴合成预览卡时直接消费其合成 Template.Quests（无任务历史版返回空列表）；
+    /// 2. 命中局内带 ClearQuests=true 的历史版本/补丁实战卡时返回空任务列表，彻底阻断 Data.GetStatic() 20.3 幽灵任务。
+    /// </summary>
+    private static bool CardQuestsDataGetQuestGroupPrefix(object __0, ref IList __result)
+    {
+        try
+        {
+            if (__0 == null || _cardQuestGroupDataType == null) return true;
+
+            if (Historical.HistoricalPreviewRegistry.TryGet(__0, out var histTag))
+            {
+                Type listType = typeof(List<>).MakeGenericType(_cardQuestGroupDataType);
+                IList resultList = (IList)Activator.CreateInstance(listType);
+                if (!histTag.ClearQuests
+                    && __0 is BazaarGameClient.Domain.Models.Cards.Card card
+                    && card.Template is BazaarGameShared.Domain.Cards.Item.TCardItem itemTpl
+                    && itemTpl.Quests != null && itemTpl.Quests.Count > 0
+                    && _cardQuestGroupSetDataMethod != null)
+                {
+                    for (int i = 0; i < itemTpl.Quests.Count; i++)
+                    {
+                        object qData = Activator.CreateInstance(_cardQuestGroupDataType);
+                        _cardQuestGroupSetDataMethod.Invoke(qData, new object[] { itemTpl.Quests[i], card, i });
+                        resultList.Add(qData);
+                    }
+                }
+                __result = resultList;
+                return false;
+            }
+
+            // 局内实战卡 ClearQuests 拦截：彻底清除历史无任务卡身上残留的 20.3 原版任务面板
+            if (TryResolveOverrideForCardObject(__0, null, out var ov) && ov != null && ov.ClearQuests)
+            {
+                Type listType = typeof(List<>).MakeGenericType(_cardQuestGroupDataType);
+                __result = (IList)Activator.CreateInstance(listType);
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogL10nHookErrorThrottled(nameof(CardQuestsDataGetQuestGroupPrefix), ex);
+            return true;
+        }
+    }
+
     private static bool TryResolveOverrideForCardObject(object cardObj, object cardTemplateObj, out CardTextOverride ov)
     {
         ov = null;
+        if (Historical.HistoricalPreviewRegistry.IsMarked(cardObj)
+            || Historical.HistoricalPreviewRegistry.IsMarked(cardTemplateObj))
+        {
+            return false;
+        }
         var inst = Instance;
         if (inst == null) return false;
 

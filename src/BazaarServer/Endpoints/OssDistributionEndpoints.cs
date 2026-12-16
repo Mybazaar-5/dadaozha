@@ -559,7 +559,11 @@ public static class OssDistributionEndpoints
             if (bodyError != null)
                 return bodyError;
 
-            string uploadToken = (req!.UploadToken ?? string.Empty).Trim();
+            string uploadToken = !string.IsNullOrWhiteSpace(req!.UploadToken)
+                ? req.UploadToken.Trim()
+                : (!string.IsNullOrWhiteSpace(req.UploadId)
+                    ? req.UploadId.Trim()
+                    : (req.DraftId ?? string.Empty).Trim());
             if (string.IsNullOrEmpty(uploadToken))
                 return CloudSaveErrorJson(StatusCodes.Status400BadRequest, "INVALID_UPLOAD_TOKEN", "uploadToken 不能为空。");
 
@@ -971,6 +975,9 @@ public static class OssDistributionEndpoints
     private sealed class CloudSaveUploadCommitRequest
     {
         public string? UploadToken { get; set; }
+        /// <summary>向后兼容旧版 PC 端错误发送的 uploadId / draftId 字段名（仍严格走 Bearer 鉴权 + 账号归属 + 过期校验）。</summary>
+        public string? UploadId { get; set; }
+        public string? DraftId { get; set; }
     }
 
     private sealed class CloudSavePendingUploadRecord

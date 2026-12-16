@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http;
@@ -21,8 +22,47 @@ public sealed class CloudSaveSession
     public string RefreshToken { get; set; } = string.Empty;
     public string CloudSaveSecret { get; set; } = string.Empty;
     public long LastSyncedRevision { get; set; }
+    public string LastSyncedAtUtc { get; set; } = string.Empty;
+    public bool HasLastSyncedSummary { get; set; }
+    public int LastSyncedRunsCompleted { get; set; }
+    public int LastSyncedVictories { get; set; }
+    public string LastSyncedRankLabel { get; set; } = string.Empty;
+    public string LastSyncedActiveRunSummary { get; set; } = string.Empty;
     public string DeviceId { get; set; } = string.Empty;
     public string DeviceLabel { get; set; } = string.Empty;
+
+    public bool TryGetLastSyncedAtUtc(out DateTimeOffset utc)
+        => CloudSaveSlotInfo.TryParseTimestampUtc(LastSyncedAtUtc, out utc);
+
+    public CloudSaveSummary? GetLastSyncedSummary()
+    {
+        if (!HasLastSyncedSummary) return null;
+        return new CloudSaveSummary
+        {
+            HasKnownStats = true,
+            RunsCompleted = Math.Max(0, LastSyncedRunsCompleted),
+            Victories = Math.Max(0, LastSyncedVictories),
+            RankLabel = LastSyncedRankLabel ?? string.Empty,
+            ActiveRunSummary = LastSyncedActiveRunSummary ?? string.Empty
+        };
+    }
+
+    public void ApplySyncedBaseline(long revision, CloudSaveSummary? summary, DateTimeOffset? syncedAtUtc = null)
+    {
+        if (revision > 0)
+        {
+            LastSyncedRevision = revision;
+        }
+        LastSyncedAtUtc = (syncedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+        if (summary != null && summary.HasKnownStats)
+        {
+            HasLastSyncedSummary = true;
+            LastSyncedRunsCompleted = Math.Max(0, summary.RunsCompleted);
+            LastSyncedVictories = Math.Max(0, summary.Victories);
+            LastSyncedRankLabel = (summary.RankLabel ?? string.Empty).Trim();
+            LastSyncedActiveRunSummary = (summary.ActiveRunSummary ?? string.Empty).Trim();
+        }
+    }
 }
 
 /// <summary>
@@ -77,15 +117,63 @@ public sealed class CloudSaveSlotInfo
     public string DeviceLabel { get; set; } = string.Empty;
     public CloudSaveSummary Summary { get; set; } = new();
 
+    public bool TryParseUploadedAtUtc(out DateTimeOffset utc)
+        => TryParseTimestampUtc(UploadedAtUtc, out utc);
+
+    public static bool TryParseTimestampUtc(string? raw, out DateTimeOffset utc)
+    {
+        utc = default;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        string trimmed = raw.Trim();
+        if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out long epoch))
+        {
+            try
+            {
+                DateTimeOffset fromEpoch = Math.Abs(epoch) >= 100_000_000_000L
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(epoch)
+                    : DateTimeOffset.FromUnixTimeSeconds(epoch);
+                if (fromEpoch.Year > 1970 && fromEpoch.Year < 3000)
+                {
+                    utc = fromEpoch.ToUniversalTime();
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        if (DateTimeOffset.TryParse(
+                trimmed,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out DateTimeOffset dto) &&
+            dto.Year > 1970 && dto.Year < 3000)
+        {
+            utc = dto.ToUniversalTime();
+            return true;
+        }
+
+        if (DateTimeOffset.TryParse(trimmed, out DateTimeOffset localParsed) &&
+            localParsed.Year > 1970 && localParsed.Year < 3000)
+        {
+            utc = localParsed.ToUniversalTime();
+            return true;
+        }
+
+        return false;
+    }
+
     public string FormatLocalTime()
     {
-        if (string.IsNullOrWhiteSpace(UploadedAtUtc))
-            return "未知时间";
-        if (DateTimeOffset.TryParse(UploadedAtUtc, out DateTimeOffset dto))
+        if (TryParseUploadedAtUtc(out DateTimeOffset dto))
         {
-            return dto.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+            return dto.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
         }
-        return UploadedAtUtc.Trim();
+        return "未知时间";
     }
 
     public string FormatDeviceDisplay()
@@ -515,6 +603,12 @@ public sealed class CloudSaveSyncService : IDisposable
             ? existing.DeviceId
             : Guid.NewGuid().ToString("N");
         long preservedRev = sameAccount ? existing!.LastSyncedRevision : 0L;
+        string preservedSyncedAt = sameAccount ? existing!.LastSyncedAtUtc : string.Empty;
+        bool preservedHasSummary = sameAccount && existing!.HasLastSyncedSummary;
+        int preservedRuns = sameAccount ? existing!.LastSyncedRunsCompleted : 0;
+        int preservedWins = sameAccount ? existing!.LastSyncedVictories : 0;
+        string preservedRank = sameAccount ? existing!.LastSyncedRankLabel : string.Empty;
+        string preservedActiveRun = sameAccount ? existing!.LastSyncedActiveRunSummary : string.Empty;
 
         string loginUrl = $"{normalizedServer}/api/auth/login/user";
         var loginPayload = new
@@ -596,6 +690,12 @@ public sealed class CloudSaveSyncService : IDisposable
             RefreshToken = refreshToken,
             CloudSaveSecret = BuildCloudSaveSecret(cleanUser, rawPass),
             LastSyncedRevision = preservedRev,
+            LastSyncedAtUtc = preservedSyncedAt,
+            HasLastSyncedSummary = preservedHasSummary,
+            LastSyncedRunsCompleted = preservedRuns,
+            LastSyncedVictories = preservedWins,
+            LastSyncedRankLabel = preservedRank,
+            LastSyncedActiveRunSummary = preservedActiveRun,
             DeviceId = deviceId,
             DeviceLabel = _deviceLabel
         };
@@ -789,18 +889,18 @@ public sealed class CloudSaveSyncService : IDisposable
 
             if (!initRes.IsSuccess)
             {
-                string reason = SanitizeFriendlyServerError(TryExtractServerError(initRes.Body));
+                string reason = MapFriendlyCloudSaveError(initRes.Body, "准备上传云存档失败，请稍后重试。");
                 return new CloudSaveUploadResult
                 {
                     Ok = false,
-                    Message = string.IsNullOrWhiteSpace(reason) ? "准备上传云存档失败，请稍后重试。" : reason
+                    Message = reason
                 };
             }
 
             var uploadHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (!TryParseUploadInitResponse(
                 initRes.Body,
-                out string uploadId,
+                out string uploadToken,
                 out string objectKey,
                 out string uploadUrl,
                 out long initRevision,
@@ -813,8 +913,8 @@ public sealed class CloudSaveSyncService : IDisposable
                 };
             }
 
-            // 3. 流式 PUT 上传本地密文至对象存储（绝不附带账号鉴权头）
-            bool putOk = await PutEncryptedStreamAsync(tempEncPath, encSize, uploadUrl, uploadHeaders, ct);
+            // 3. 流式 PUT 上传本地密文至对象存储（绝不附带账号鉴权头，遇偶发抖动自动重试一次）
+            bool putOk = await PutEncryptedStreamWithRetryAsync(tempEncPath, encSize, uploadUrl, uploadHeaders, ct);
             if (!putOk)
             {
                 return new CloudSaveUploadResult
@@ -824,12 +924,12 @@ public sealed class CloudSaveSyncService : IDisposable
                 };
             }
 
-            // 4. 提交确认，使云端最新档生效并将旧档归入上一版
+            // 4. 提交确认，使云端最新档生效并将旧档归入上一版（严格对齐服务端 uploadToken 字段）
             string commitUrl = $"{session.CloudServerBase}/api/oss/cloud-save/upload-commit";
             var commitPayload = new
             {
-                uploadId,
-                draftId = uploadId,
+                uploadToken,
+                uploadId = uploadToken,
                 objectKey = string.IsNullOrWhiteSpace(objectKey) ? null : objectKey,
                 sizeBytes = encSize,
                 sha256Hex,
@@ -878,18 +978,22 @@ public sealed class CloudSaveSyncService : IDisposable
 
             if (!commitRes.IsSuccess)
             {
-                string reason = SanitizeFriendlyServerError(TryExtractServerError(commitRes.Body));
+                string reason = MapFriendlyCloudSaveError(commitRes.Body, "保存云端存档记录失败，请稍后重试。");
                 return new CloudSaveUploadResult
                 {
                     Ok = false,
-                    Message = string.IsNullOrWhiteSpace(reason) ? "保存云端存档记录失败，请稍后重试。" : reason
+                    Message = reason
                 };
             }
 
             ParseCommitResponse(commitRes.Body, initRevision, out CloudSaveSlotInfo? latestSlot, out CloudSaveSlotInfo? prevSlot, out long committedRev);
             if (committedRev > 0)
             {
-                session.LastSyncedRevision = committedRev;
+                DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+                DateTimeOffset syncedTime = latestSlot != null && latestSlot.TryParseUploadedAtUtc(out DateTimeOffset serverUtc) && serverUtc > nowUtc
+                    ? serverUtc
+                    : nowUtc;
+                session.ApplySyncedBaseline(committedRev, latestSlot?.Summary.HasKnownStats == true ? latestSlot.Summary : effectiveSummary, syncedTime);
                 SaveSession(session);
             }
 
@@ -1109,7 +1213,14 @@ public sealed class CloudSaveSyncService : IDisposable
 
             if (normalizedSlot == "latest" && slotInfo != null && slotInfo.Revision > 0)
             {
-                session.LastSyncedRevision = slotInfo.Revision;
+                DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+                DateTimeOffset syncedTime = slotInfo.TryParseUploadedAtUtc(out DateTimeOffset serverUtc) && serverUtc > nowUtc
+                    ? serverUtc
+                    : nowUtc;
+                CloudSaveSummary restoredSummary = slotInfo.Summary.HasKnownStats
+                    ? slotInfo.Summary
+                    : ExtractSummaryFromBackupZip(outputZipPath);
+                session.ApplySyncedBaseline(slotInfo.Revision, restoredSummary, syncedTime);
                 SaveSession(session);
             }
 
@@ -1190,17 +1301,129 @@ public sealed class CloudSaveSyncService : IDisposable
     }
 
     /// <summary>
-    /// 主动标记本地已与指定云端版本号对齐（如导入成功或界面刷新后同步）。
+    /// 主动标记本地已与指定云端版本号及进度基线对齐（如导入成功或界面刷新后同步）。
     /// </summary>
     public void UpdateLastSyncedRevision(long revision)
+        => UpdateLastSyncedBaseline(revision, summary: null, syncedAtUtc: null);
+
+    /// <summary>
+    /// 主动更新本机云存档同步基线（版本号 + 同步时间 + 进度摘要），供自动同步防覆盖判定使用。
+    /// </summary>
+    public void UpdateLastSyncedBaseline(long revision, CloudSaveSummary? summary, DateTimeOffset? syncedAtUtc = null)
     {
         if (revision <= 0) return;
         CloudSaveSession? session = TryLoadSession();
         if (session == null) return;
-        if (session.LastSyncedRevision != revision)
+        session.ApplySyncedBaseline(revision, summary, syncedAtUtc);
+        SaveSession(session);
+    }
+
+    /// <summary>
+    /// 向运行中的本地单机服或远端服查询当前账号的实时进度摘要（与安卓端同源 /api/account/save-backup/summary）。
+    /// </summary>
+    public static async Task<CloudSaveSummary?> TryFetchLocalSaveSummaryFromServerAsync(
+        HttpClient httpClient,
+        string? serverBase,
+        string? playerName,
+        CancellationToken ct = default)
+    {
+        if (httpClient == null || string.IsNullOrWhiteSpace(serverBase))
+            return null;
+
+        try
         {
-            session.LastSyncedRevision = revision;
-            SaveSession(session);
+            string url = $"{serverBase.TrimEnd('/')}/api/account/save-backup/summary";
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            if (!string.IsNullOrWhiteSpace(playerName))
+            {
+                string trimmed = playerName.Trim();
+                req.Headers.TryAddWithoutValidation("X-Bazaar-Username-Utf8", Uri.EscapeDataString(trimmed));
+                req.Headers.TryAddWithoutValidation("X-Username-B64", Convert.ToBase64String(Encoding.UTF8.GetBytes(trimmed)));
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));
+            using HttpResponseMessage resp = await httpClient.SendAsync(req, timeoutCts.Token);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            string body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
+            if (string.IsNullOrWhiteSpace(body))
+                return null;
+
+            using JsonDocument doc = JsonDocument.Parse(body);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return null;
+
+            JsonElement s = TryGetObject(root, "summary", out JsonElement nested) ? nested : root;
+            var summary = new CloudSaveSummary
+            {
+                HasKnownStats = true,
+                RunsCompleted = Math.Max(0, GetInt(s, "runsCompleted")),
+                Victories = Math.Max(0, GetInt(s, "victories")),
+                RankLabel = FirstNonEmpty(GetString(s, "rankLabel"), GetString(s, "localRankLabel"))
+            };
+
+            string activeText = GetString(s, "activeRunSummary");
+            if (string.IsNullOrWhiteSpace(activeText) && TryGetBool(s, "hasActiveRun", out bool hasActive) && hasActive)
+            {
+                int activeDay = GetInt(s, "activeRunDay", 0);
+                int activeWins = GetInt(s, "activeRunVictories", 0);
+                activeText = activeDay > 0
+                    ? (activeWins > 0 ? $"第 {activeDay} 天（{activeWins} 胜）" : $"第 {activeDay} 天")
+                    : "有进行中的对局";
+            }
+            summary.ActiveRunSummary = activeText;
+            return summary;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 探测本机独立单机存档目录是否存在有效数据库及其最近修改时间（UTC）。
+    /// </summary>
+    public static (bool HasLocalDb, DateTimeOffset? LastModifiedUtc) ProbeLocalStateDirectory(string? stateDir)
+    {
+        if (string.IsNullOrWhiteSpace(stateDir) || !Directory.Exists(stateDir))
+            return (false, null);
+
+        string dbPath = Path.Combine(stateDir, "bazaar.db");
+        if (!File.Exists(dbPath))
+            return (false, null);
+
+        try
+        {
+            var dbInfo = new FileInfo(dbPath);
+            if (dbInfo.Length <= 0)
+                return (false, null);
+
+            DateTimeOffset latestUtc = new DateTimeOffset(DateTime.SpecifyKind(dbInfo.LastWriteTimeUtc, DateTimeKind.Utc));
+            foreach (string extraName in new[] { "bazaar.db-wal", "mods_state.json" })
+            {
+                string extraPath = Path.Combine(stateDir, extraName);
+                if (File.Exists(extraPath))
+                {
+                    var fi = new FileInfo(extraPath);
+                    if (fi.Length > 0)
+                    {
+                        var extraUtc = new DateTimeOffset(DateTime.SpecifyKind(fi.LastWriteTimeUtc, DateTimeKind.Utc));
+                        if (extraUtc > latestUtc)
+                        {
+                            latestUtc = extraUtc;
+                        }
+                    }
+                }
+            }
+            return (true, latestUtc);
+        }
+        catch
+        {
+            return (false, null);
         }
     }
 
@@ -1486,7 +1709,36 @@ public sealed class CloudSaveSyncService : IDisposable
         }
     }
 
-    private async Task<bool> PutEncryptedStreamAsync(
+    private async Task<bool> PutEncryptedStreamWithRetryAsync(
+        string encFilePath,
+        long encSize,
+        string uploadUrl,
+        Dictionary<string, string> extraHeaders,
+        CancellationToken ct)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                (bool ok, bool retryable) = await PutEncryptedStreamCoreAsync(encFilePath, encSize, uploadUrl, extraHeaders, ct);
+                if (ok) return true;
+                if (!retryable || attempt == 1) return false;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                if (attempt == 1) return false;
+            }
+
+            await Task.Delay(500, ct);
+        }
+        return false;
+    }
+
+    private async Task<(bool Ok, bool Retryable)> PutEncryptedStreamCoreAsync(
         string encFilePath,
         long encSize,
         string uploadUrl,
@@ -1530,7 +1782,12 @@ public sealed class CloudSaveSyncService : IDisposable
         }
 
         using HttpResponseMessage putResp = await _http.SendAsync(putReq, ct);
-        return putResp.IsSuccessStatusCode;
+        if (putResp.IsSuccessStatusCode)
+            return (true, false);
+
+        int code = (int)putResp.StatusCode;
+        bool retryable = code >= 500 || putResp.StatusCode == HttpStatusCode.RequestTimeout;
+        return (false, retryable);
     }
 
     private static bool IsSameDevice(CloudSaveSlotInfo latest, CloudSaveSession session)
@@ -1594,13 +1851,13 @@ public sealed class CloudSaveSyncService : IDisposable
 
     private static bool TryParseUploadInitResponse(
         string json,
-        out string uploadId,
+        out string uploadToken,
         out string objectKey,
         out string uploadUrl,
         out long revision,
         Dictionary<string, string> headers)
     {
-        uploadId = string.Empty;
+        uploadToken = string.Empty;
         objectKey = string.Empty;
         uploadUrl = string.Empty;
         revision = 0;
@@ -1612,14 +1869,21 @@ public sealed class CloudSaveSyncService : IDisposable
             if (root.ValueKind != JsonValueKind.Object) return false;
             if (TryGetBool(root, "ok", out bool ok) && !ok) return false;
 
-            uploadId = FirstNonEmpty(
+            // 优先匹配服务端真实字段 uploadToken，兼顾历史别名
+            uploadToken = FirstNonEmpty(
+                GetString(root, "uploadToken"),
                 GetString(root, "uploadId"),
                 GetString(root, "draftId"),
                 GetString(root, "pendingId"),
                 GetString(root, "commitToken"));
             objectKey = GetString(root, "objectKey");
             uploadUrl = FirstNonEmpty(GetString(root, "uploadUrl"), GetString(root, "putUrl"), GetString(root, "url"));
-            revision = GetLong(root, "revision", "nextRevision", "targetRevision");
+            revision = GetLong(root, "nextRevision", "revision", "targetRevision");
+
+            if (string.IsNullOrWhiteSpace(uploadToken))
+            {
+                return false;
+            }
 
             if (string.IsNullOrWhiteSpace(uploadUrl) ||
                 !Uri.TryCreate(uploadUrl, UriKind.Absolute, out Uri? uri) ||
@@ -1757,7 +2021,13 @@ public sealed class CloudSaveSyncService : IDisposable
         return new CloudSaveSlotInfo
         {
             Revision = GetLong(obj, "revision"),
-            UploadedAtUtc = FirstNonEmpty(GetString(obj, "uploadedAtUtc"), GetString(obj, "updatedAtUtc"), GetString(obj, "createdAtUtc")),
+            // 优先匹配服务端真实字段 savedAtUtc，兼顾历史别名
+            UploadedAtUtc = FirstNonEmpty(
+                GetString(obj, "savedAtUtc"),
+                GetString(obj, "uploadedAtUtc"),
+                GetString(obj, "updatedAtUtc"),
+                GetString(obj, "createdAtUtc"),
+                GetString(obj, "timestampUtc")),
             SizeBytes = GetLong(obj, "sizeBytes", "size"),
             Sha256Hex = FirstNonEmpty(GetString(obj, "sha256Hex"), GetString(obj, "sha256")),
             SourcePlatform = GetString(obj, "sourcePlatform"),
@@ -1802,6 +2072,36 @@ public sealed class CloudSaveSyncService : IDisposable
         }
         catch { }
         return string.Empty;
+    }
+
+    private static string MapFriendlyCloudSaveError(string? body, string fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(body);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    string code = GetString(doc.RootElement, "code").Trim().ToUpperInvariant();
+                    string mapped = code switch
+                    {
+                        "UPLOAD_TOKEN_NOT_FOUND" or "INVALID_UPLOAD_TOKEN" => "本次上传已过期，请重新点击上传。",
+                        "SIZE_EXCEEDED" => "当前存档体积超出云端允许上限，请改用「导出存档」手动备份。",
+                        "RATE_LIMITED" => "操作过于频繁，请稍等片刻后再试。",
+                        "OSS_NOT_CONFIGURED" => "当前服务器暂未开启云存档功能，请稍后再试或使用「导出存档」。",
+                        "NO_CLOUD_SAVE" => "云端还没有该版本的存档记录。",
+                        _ => string.Empty
+                    };
+                    if (!string.IsNullOrEmpty(mapped))
+                        return mapped;
+                }
+            }
+            catch { }
+        }
+
+        string reason = SanitizeFriendlyServerError(TryExtractServerError(body));
+        return string.IsNullOrWhiteSpace(reason) ? fallback : reason;
     }
 
     private static string SanitizeFriendlyServerError(string? raw)
@@ -1872,6 +2172,12 @@ public sealed class CloudSaveSyncService : IDisposable
         RefreshToken = src.RefreshToken,
         CloudSaveSecret = src.CloudSaveSecret,
         LastSyncedRevision = src.LastSyncedRevision,
+        LastSyncedAtUtc = src.LastSyncedAtUtc,
+        HasLastSyncedSummary = src.HasLastSyncedSummary,
+        LastSyncedRunsCompleted = src.LastSyncedRunsCompleted,
+        LastSyncedVictories = src.LastSyncedVictories,
+        LastSyncedRankLabel = src.LastSyncedRankLabel,
+        LastSyncedActiveRunSummary = src.LastSyncedActiveRunSummary,
         DeviceId = src.DeviceId,
         DeviceLabel = src.DeviceLabel
     };

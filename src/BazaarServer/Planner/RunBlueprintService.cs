@@ -385,7 +385,7 @@ public sealed class RunBlueprintService
         CustomRunRuleSet? ruleSnapshot = null;
         if (req.IncludeRules)
         {
-            var extraMutators = _modHost.GetAllAvailableMutators(sourceRules.SelectedModIds)
+            var extraMutators = _modHost.GetAllAvailableMutators(BazaarCore.Mods.RunContentSelection.FromRules(sourceRules))
                 .ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
             ruleSnapshot = sourceRules.CloneNormalized(extraMutators, preserveUnregisteredMutators: false);
             ruleSnapshot.CustomSeedText = null;
@@ -400,9 +400,13 @@ public sealed class RunBlueprintService
         var envModIds = source == "lineup"
             ? MergeModIds(sourceRules.SelectedModIds, lineupModIds)
             : (sourceRules.SelectedModIds ?? new List<string>());
-        var envRepo = _modHost.ResolveEffectiveRegistryForMods(envModIds).ActiveRepository;
+        var envSelection = new BazaarCore.Mods.RunContentSelection(
+            SelectedModIds: envModIds,
+            HistoricalCardOverrides: sourceRules.HistoricalCardOverrides,
+            HistoricalPresetId: sourceRules.HistoricalPresetId);
+        var envRepo = _modHost.ResolveEffectiveRegistryForMods(envSelection).ActiveRepository;
         var modEnv = PlannerCatalogConstants.BuildModEnvironmentSpec(
-            envModIds,
+            envSelection,
             _modHost,
             envRepo,
             sourceRules.CustomModeId);
@@ -525,8 +529,7 @@ public sealed class RunBlueprintService
                 return (404, "NO_RUN", "没有找到最近已结束的对局", null);
 
             RunSnapshotSerializer.TryReadHeader(latest.Value.SnapshotJson, null, out var header);
-            var headerModIds = header?.CustomRules?.SelectedModIds;
-            var effRegistry = _modHost.ResolveEffectiveRegistryForMods(headerModIds);
+            var effRegistry = _modHost.ResolveEffectiveRegistryForMods(BazaarCore.Mods.RunContentSelection.FromRules(header?.CustomRules));
             if (!RunSnapshotSerializer.TryDeserialize(
                     latest.Value.SnapshotJson,
                     effRegistry.ActiveRepository,
@@ -611,7 +614,7 @@ public sealed class RunBlueprintService
             return BlueprintOpResult<LineupFromRunResult>.Fail(status, code, err);
 
         var modCtx = _modHost.ResolveRunModContext(
-            snap.Rules.SelectedModIds,
+            BazaarCore.Mods.RunContentSelection.FromRules(snap.Rules),
             _basePool,
             _monstersProvider(),
             _archetypesProvider());
@@ -990,8 +993,12 @@ public sealed class RunBlueprintService
                 }
             }
 
+            var pkgSelection = new BazaarCore.Mods.RunContentSelection(
+                SelectedModIds: availablePkgModIds,
+                HistoricalCardOverrides: parsed.RuleSetSnapshot?.HistoricalCardOverrides,
+                HistoricalPresetId: parsed.RuleSetSnapshot?.HistoricalPresetId);
             var pkgModCtx = _modHost.ResolveRunModContext(
-                availablePkgModIds,
+                pkgSelection,
                 _basePool,
                 _monstersProvider(),
                 _archetypesProvider());
@@ -1043,7 +1050,11 @@ public sealed class RunBlueprintService
         // 规则快照归一化（保留有效 Mod 词条，剥离垃圾词条与三新字段/旧种子）
         if (parsed.RuleSetSnapshot != null)
         {
-            var extraMutators = _modHost.GetAllAvailableMutators(availablePkgModIds)
+            var snapSel = new BazaarCore.Mods.RunContentSelection(
+                SelectedModIds: availablePkgModIds,
+                HistoricalCardOverrides: parsed.RuleSetSnapshot.HistoricalCardOverrides,
+                HistoricalPresetId: parsed.RuleSetSnapshot.HistoricalPresetId);
+            var extraMutators = _modHost.GetAllAvailableMutators(snapSel)
                 .ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
             var normRules = parsed.RuleSetSnapshot.CloneNormalized(extraMutators, preserveUnregisteredMutators: false);
             normRules.CustomSeedText = null;
@@ -1116,14 +1127,18 @@ public sealed class RunBlueprintService
                 if (m != null && !string.IsNullOrWhiteSpace(m.ModId))
                     pkgModIds.Add(m.ModId.Trim());
             }
-            var availableMutators = _modHost.GetAllAvailableMutators(pkgModIds)
+            var pkgPreviewSelection = new BazaarCore.Mods.RunContentSelection(
+                SelectedModIds: pkgModIds,
+                HistoricalCardOverrides: ruleSnap.HistoricalCardOverrides,
+                HistoricalPresetId: ruleSnap.HistoricalPresetId);
+            var availableMutators = _modHost.GetAllAvailableMutators(pkgPreviewSelection)
                 .ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
 
             string? customModeNameZh = null;
             if (!string.IsNullOrWhiteSpace(ruleSnap.CustomModeId))
             {
                 string cmId = ruleSnap.CustomModeId.Trim();
-                var effReg = _modHost.ResolveEffectiveRegistryForMods(pkgModIds);
+                var effReg = _modHost.ResolveEffectiveRegistryForMods(pkgPreviewSelection);
                 var cm = effReg.GetCustomMode(cmId) ?? _modHost.ResolveActiveCustomMode(cmId);
                 if (cm != null && !string.IsNullOrWhiteSpace(cm.NameZh))
                     customModeNameZh = cm.NameZh.Trim();
@@ -1194,8 +1209,12 @@ public sealed class RunBlueprintService
         CustomGhostLineup? savedLineup = null;
         if (wantLineup && package.DayGhosts is { Count: > 0 })
         {
+            var importSelection = new BazaarCore.Mods.RunContentSelection(
+                SelectedModIds: mergedModIds,
+                HistoricalCardOverrides: package.RuleSetSnapshot?.HistoricalCardOverrides ?? currentRules.HistoricalCardOverrides,
+                HistoricalPresetId: package.RuleSetSnapshot?.HistoricalPresetId ?? currentRules.HistoricalPresetId);
             var importModCtx = _modHost.ResolveRunModContext(
-                mergedModIds,
+                importSelection,
                 _basePool,
                 _monstersProvider(),
                 _archetypesProvider());
@@ -1278,7 +1297,11 @@ public sealed class RunBlueprintService
         CustomRunRuleSet? rulesSnapshotForPatch = null;
         if (req.ApplyRules && package.IncludeRules && package.RuleSetSnapshot != null)
         {
-            var extraMutators = _modHost.GetAllAvailableMutators(mergedModIds)
+            var patchSel = new BazaarCore.Mods.RunContentSelection(
+                SelectedModIds: mergedModIds,
+                HistoricalCardOverrides: package.RuleSetSnapshot.HistoricalCardOverrides,
+                HistoricalPresetId: package.RuleSetSnapshot.HistoricalPresetId);
+            var extraMutators = _modHost.GetAllAvailableMutators(patchSel)
                 .ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
             rulesSnapshotForPatch = package.RuleSetSnapshot.CloneNormalized(extraMutators, preserveUnregisteredMutators: false);
             if (fromDailyChallenge)
@@ -1313,14 +1336,22 @@ public sealed class RunBlueprintService
             CustomRunRuleSet nextRules;
             if (rulesSnapshotForPatch != null)
             {
-                var extraMutators = _modHost.GetAllAvailableMutators(mergedModIds)
+                var applySel = new BazaarCore.Mods.RunContentSelection(
+                    SelectedModIds: mergedModIds,
+                    HistoricalCardOverrides: rulesSnapshotForPatch.HistoricalCardOverrides,
+                    HistoricalPresetId: rulesSnapshotForPatch.HistoricalPresetId);
+                var extraMutators = _modHost.GetAllAvailableMutators(applySel)
                     .ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
                 nextRules = rulesSnapshotForPatch.CloneNormalized(extraMutators, preserveUnregisteredMutators: false);
                 nextRules.SelectedModIds = mergedModIds;
             }
             else
             {
-                var extraMutators = _modHost.GetAllAvailableMutators(mergedModIds)
+                var applySel = new BazaarCore.Mods.RunContentSelection(
+                    SelectedModIds: mergedModIds,
+                    HistoricalCardOverrides: currentRules.HistoricalCardOverrides,
+                    HistoricalPresetId: currentRules.HistoricalPresetId);
+                var extraMutators = _modHost.GetAllAvailableMutators(applySel)
                     .ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
                 nextRules = currentRules.CloneNormalized(extraMutators, preserveUnregisteredMutators: false);
                 nextRules.SelectedModIds = mergedModIds;
@@ -1521,7 +1552,7 @@ public sealed class RunBlueprintService
         }
 
         // 本服当前启用的玩法 Mod（全服默认 + 玩家已勾选）中不在包内的项
-        var myEffectiveRegistry = _modHost.ResolveEffectiveRegistryForMods(currentRules.SelectedModIds);
+        var myEffectiveRegistry = _modHost.ResolveEffectiveRegistryForMods(BazaarCore.Mods.RunContentSelection.FromRules(currentRules));
         var extraSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var pkg in myEffectiveRegistry.LoadedPackages)
         {

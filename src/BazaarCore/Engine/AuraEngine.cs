@@ -1139,7 +1139,9 @@ public static class AuraEngine
     private static bool CardHasAppliedAura(CardInstance c)
         => c.AuraAdd.Count > 0 || c.AuraMult.Count > 0 || c.AuraAdditiveMult.Count > 0
         || c.AuraTags.Count > 0 || c.AuraRemovedTags.Count > 0
-        || c.HasAnyEnchantmentAuraModifiers;
+        || c.HasAnyEnchantmentAuraModifiers
+        || c.AuraMinCooldownFloorMs.HasValue
+        || Math.Abs(c.AuraPostScaleCooldownMultiplier - 1.0) > 1e-9;
 
     private static bool SideHasAppliedAuraModifiers(PlayerState player)
     {
@@ -1217,12 +1219,14 @@ public static class AuraEngine
         bool hasP2Aura = p2 != null && HasAnyActiveAura(p2);
         bool p1HasPocketFoldOoc = scope == RuleScope.OutOfCombat && BazaarCore.Combat.HextechCombatEngine.SideHasPocketFoldSkill(p1);
         bool p2HasPocketFoldOoc = scope == RuleScope.OutOfCombat && p2 != null && BazaarCore.Combat.HextechCombatEngine.SideHasPocketFoldSkill(p2);
+        bool p1HasHextechOoc = p1HasPocketFoldOoc || (scope == RuleScope.OutOfCombat && BazaarCore.Combat.HextechCombatEngine.SideHasOutOfCombatHextechAura(p1));
+        bool p2HasHextechOoc = p2HasPocketFoldOoc || (scope == RuleScope.OutOfCombat && p2 != null && BazaarCore.Combat.HextechCombatEngine.SideHasOutOfCombatHextechAura(p2));
         bool hasSelectionSelfAura = scope == RuleScope.OutOfCombat
             && selectionCards != null
             && ListHasActiveSelfOutOfCombatAura(selectionCards);
 
         // 零光环且零残留修饰时直接早停，零分配
-        if (!hasP1Aura && !hasP2Aura && !p1HasPocketFoldOoc && !p2HasPocketFoldOoc && !hasSelectionSelfAura
+        if (!hasP1Aura && !hasP2Aura && !p1HasHextechOoc && !p2HasHextechOoc && !hasSelectionSelfAura
             && !HasAnyAppliedAuraModifiers(p1, p2, selectionCards)
             && !(externalAuraCards != null && ListHasAppliedAura(externalAuraCards)))
         {
@@ -1981,6 +1985,12 @@ public static class AuraEngine
                 if (hasTagAuras && !tagsMergedIntoFixed && !committedTags.IsEmpty)
                     finalSeparateTagStaging = committedTags;
             }
+
+            // BUG-TXZ5：局外统一投影海克斯减 CD 与最低冷却下限到瞬态 Aura 层（在全部原版光环与折叠空间收敛后运行，零战内双算）
+            if (p1HasHextechOoc)
+                BazaarCore.Combat.HextechCombatEngine.ApplyOutOfCombatHextechCooldownPreview(p1);
+            if (p2HasHextechOoc && p2 != null)
+                BazaarCore.Combat.HextechCombatEngine.ApplyOutOfCombatHextechCooldownPreview(p2);
 
             if (snapshotSink != null)
             {

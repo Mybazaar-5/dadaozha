@@ -316,7 +316,7 @@ internal static class PcDiagnosticsBundler
         string target = ResolveEffectiveRemoteReportUrl();
         if (string.IsNullOrEmpty(target))
         {
-            return "当前将自动保存本地问题日志并复制，可直接粘贴反馈";
+            return "当前将自动保存本地问题日志并复制，直接发送反馈即可";
         }
         return "问题反馈已就绪（上传后自动生成反馈单号）";
     }

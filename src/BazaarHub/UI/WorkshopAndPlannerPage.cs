@@ -18,15 +18,22 @@ public sealed class WorkshopAndPlannerPage : UserControl
 
     public WorkshopAndPlannerPage()
     {
-        AutoScaleMode = AutoScaleMode.Dpi;
+        SuspendLayout();
         BackColor = HubTheme.BgWindow;
         Dock = DockStyle.Fill;
         DoubleBuffered = true;
-        Padding = new Padding(24, 18, 24, 18);
+
+        var scroll = new DarkScrollPanel
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Padding(22, 16, 22, 16)
+        };
 
         var root = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 3,
             BackColor = Color.Transparent,
@@ -34,9 +41,9 @@ public sealed class WorkshopAndPlannerPage : UserControl
         };
         HubTheme.EnableDoubleBuffer(root);
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 240));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         // ── 1. 顶部标题条 ────────────────────────────────────────────────
         var header = new SectionHeaderBar(
@@ -47,7 +54,8 @@ public sealed class WorkshopAndPlannerPage : UserControl
         // ── 2. 双主卡：创意工坊编辑器 + 种子与每日对手编排台 ──────────────
         var cardsGrid = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 248,
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
@@ -113,15 +121,21 @@ public sealed class WorkshopAndPlannerPage : UserControl
             Text = "提示：\n• 游戏内按 F8 可切换玩法模式、沙盒发卡与管理 Mod；常规设置位于「ESC → 设置 → 大盗扎」。\n• 点击上方按钮将在系统默认浏览器中打开编辑页面。",
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
-            AutoSize = true,
-            MaximumSize = new Size(880, 0)
+            AutoSize = true
         };
+        HubDpiLayout.BindResponsiveWrap(lblGuide, tipLayout);
         tipLayout.Controls.Add(_lblServerHint, 0, 0);
         tipLayout.Controls.Add(lblGuide, 0, 1);
         tipCard.Controls.Add(tipLayout);
         root.Controls.Add(tipCard, 0, 2);
 
-        Controls.Add(root);
+        scroll.Controls.Add(root);
+        Controls.Add(scroll);
+
+        AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ResumeLayout(false);
+        PerformLayout();
     }
 
     public void UpdateTargetServerDisplay(string modeLabel, string? serverBase)
@@ -165,12 +179,12 @@ public sealed class WorkshopAndPlannerPage : UserControl
             Margin = new Padding(0)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        var pill = new StatusPill { Height = 22, Margin = new Padding(0, 2, 0, 0) };
+        var pill = new StatusPill { Height = 24, Margin = new Padding(0, 2, 0, 6) };
         pill.SetState(accent == HubTheme.Gold ? PillTone.Gold : PillTone.Blue, badge, showDot: false, icon: HubIconKind.Workshop);
 
         var lblTitle = new Label
@@ -178,8 +192,8 @@ public sealed class WorkshopAndPlannerPage : UserControl
             Text = title,
             Font = HubTheme.FontCardTitle,
             ForeColor = HubTheme.TextPrimary,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft
+            AutoSize = true,
+            Margin = new Padding(0, 0, 0, 6)
         };
 
         var lblDesc = new Label
@@ -196,10 +210,10 @@ public sealed class WorkshopAndPlannerPage : UserControl
             Text = buttonText,
             Variant = buttonVariant,
             Icon = HubIconKind.Workshop,
-            Dock = DockStyle.Left,
-            Width = 236,
-            Height = 38,
-            Margin = new Padding(0, 2, 0, 0)
+            AutoSize = true,
+            LogicalMinWidth = 216,
+            LogicalMinHeight = 38,
+            Margin = new Padding(0, 6, 0, 0)
         };
         btn.Click += (_, _) => onClick();
 

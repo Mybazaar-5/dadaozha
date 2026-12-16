@@ -1115,6 +1115,14 @@ public sealed class CustomRunRuleSet
     [JsonPropertyName("randomTagWeights")]
     public RandomTagCountWeights? RandomTagWeights { get; set; }
 
+    /// <summary>本局启用的历史版本卡牌覆写映射（templateId(GUID) -> stateKey，默认 null，老存档 100% 兼容）。</summary>
+    [JsonPropertyName("historicalCardOverrides")]
+    public Dictionary<string, string>? HistoricalCardOverrides { get; set; }
+
+    /// <summary>本局一键套用的历史大版本预设标识（如 "v1.0.0"，单卡散选或未启用时为 null）。</summary>
+    [JsonPropertyName("historicalPresetId")]
+    public string? HistoricalPresetId { get; set; }
+
     /// <summary>归一化后的第 1 层核心主模式（历史 EndlessTower 别名自动映射为 Standard）。</summary>
     [JsonIgnore]
     public ESpecialModeId CanonicalPrimaryMode => GameModeCatalog.ToCanonicalPrimaryMode(SpecialModeId);
@@ -1189,6 +1197,7 @@ public sealed class CustomRunRuleSet
             && SpecialModeId != ESpecialModeId.MutatorChallenge
             && MutatorIds is { Count: > 0 })
         || (SpecialModeId == ESpecialModeId.RandomTags && RandomTagWeights != null && !RandomTagWeights.IsDefaultBalanced())
+        || (HistoricalCardOverrides is { Count: > 0 })
         || (SpecialModeId != ESpecialModeId.DailyChallenge && HasNonDefaultNumericStats());
 
     /// <summary>
@@ -1277,7 +1286,8 @@ public sealed class CustomRunRuleSet
 
         bool noLootOrBanMods =
             (BannedEncounterIds == null || BannedEncounterIds.Count == 0) &&
-            (SelectedModIds == null || SelectedModIds.Count == 0);
+            (SelectedModIds == null || SelectedModIds.Count == 0) &&
+            (HistoricalCardOverrides == null || HistoricalCardOverrides.Count == 0);
 
         bool multipliersInStandardRange =
             EncounterCategoryMultipliers == null ||
@@ -1447,6 +1457,11 @@ public sealed class CustomRunRuleSet
         if (seedText != null && specialMode != ESpecialModeId.DailyChallenge)
             effectiveFixedSeed = null;
 
+        var normalizedHistoricalOverrides = CloneHistoricalCardOverrides(HistoricalCardOverrides);
+        string? normalizedHistoricalPresetId = normalizedHistoricalOverrides != null && !string.IsNullOrWhiteSpace(HistoricalPresetId)
+            ? HistoricalPresetId.Trim()
+            : null;
+
         var normalized = new CustomRunRuleSet
         {
             SchemaVersion = Math.Clamp(SchemaVersion, 0, CurrentSchemaVersion),
@@ -1507,7 +1522,9 @@ public sealed class CustomRunRuleSet
             IsEndless = specialMode == ESpecialModeId.EndlessTower
                 || (IsEndless && GameModeCatalog.Get(specialMode).AllowsEndless),
             AllMiniSizePolicy = Enum.IsDefined(AllMiniSizePolicy) ? AllMiniSizePolicy : EAllMiniSizePolicy.StepDown,
-            RandomTagWeights = RandomTagWeights?.NormalizedCopy()
+            RandomTagWeights = RandomTagWeights?.NormalizedCopy(),
+            HistoricalCardOverrides = normalizedHistoricalOverrides,
+            HistoricalPresetId = normalizedHistoricalPresetId
         };
 
         return normalized;
@@ -1718,6 +1735,29 @@ public sealed class CustomRunRuleSet
 
         return result;
     }
+
+    private static Dictionary<string, string>? CloneHistoricalCardOverrides(Dictionary<string, string>? source)
+    {
+        if (source == null || source.Count == 0)
+            return null;
+
+        Dictionary<string, string>? result = null;
+        foreach (var kv in source)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value))
+                continue;
+
+            string tid = kv.Key.Trim();
+            string stateKey = kv.Value.Trim();
+            if (string.Equals(stateKey, "current", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            result ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            result[tid] = stateKey;
+        }
+
+        return result;
+    }
 }
 
 /// <summary>
@@ -1913,6 +1953,29 @@ public static class OfficialStartingEventCatalog
                     break;
             }
         }
+        return result;
+    }
+
+    private static Dictionary<string, string>? CloneHistoricalCardOverrides(Dictionary<string, string>? source)
+    {
+        if (source == null || source.Count == 0)
+            return null;
+
+        Dictionary<string, string>? result = null;
+        foreach (var kv in source)
+        {
+            if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value))
+                continue;
+
+            string tid = kv.Key.Trim();
+            string stateKey = kv.Value.Trim();
+            if (string.Equals(stateKey, "current", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            result ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            result[tid] = stateKey;
+        }
+
         return result;
     }
 }

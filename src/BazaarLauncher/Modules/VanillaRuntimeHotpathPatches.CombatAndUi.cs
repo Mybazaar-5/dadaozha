@@ -1266,6 +1266,13 @@ public static partial class VanillaRuntimeHotpathPatches
         {
             if (__instance == null || __instance.CardInstance == null) return true;
 
+            // 历史图鉴合成预览卡 O(1) 隔离直通：跳过 s_legendKeywordCache 防止跨历史版本命中陈旧 20.3 关键词图例
+            if (Historical.HistoricalPreviewRegistry.IsMarked(__instance)
+                || Historical.HistoricalPreviewRegistry.IsMarked(__instance.CardInstance))
+            {
+                return true;
+            }
+
             LegendCacheKey key = BuildLegendCacheKey(__instance, useNumberFont);
             if (s_legendKeywordCache.TryGetValue(key, out LegendTooltip[] cached))
             {

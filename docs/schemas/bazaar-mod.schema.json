@@ -3599,6 +3599,23 @@
         "flipArtHorizontal": {
           "type": "boolean",
           "description": "是否仅对卡面插画做水平镜像（镜渊倒转仪）"
+        },
+        "versionBadge": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "历史版本或补丁角标文本（如 'v1.0.0'；为空时双端不渲染角标）"
+        },
+        "replaceTags": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否全量替换原版可见标签集（true 时客户端先清空原版标签再写入 tags，即便 tags 为空）"
+        },
+        "clearQuests": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否清除原版卡牌任务（true 时客户端隐藏原版任务进度条与任务条目）"
         }
       }
     },
@@ -4133,6 +4150,17 @@
             }
           ]
         },
+        "size": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CardSizeEnum"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "可选覆写原版卡牌占位尺寸（Small / Medium / Large）"
+        },
         "spawningEligibility": {
           "type": [
             "string",
@@ -4153,6 +4181,11 @@
           "items": {
             "$ref": "#/$defs/HeroEnum"
           }
+        },
+        "replaceTags": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否全量替换原版可见标签集（true 时以 addTags 全量替代原版 Tags）"
         },
         "addTags": {
           "type": "array",
@@ -4177,6 +4210,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "removeAttributes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "可选移除目标原版卡顶层与各品阶中的指定属性键"
         },
         "attributeOverrides": {
           "type": [
@@ -4205,6 +4248,16 @@
             "$ref": "#/$defs/EnchantmentData"
           }
         },
+        "removeEnchantments": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "可选移除目标原版卡不支持的附魔键列表"
+        },
         "abilitiesOverride": {
           "type": [
             "object",
@@ -4222,6 +4275,54 @@
           "additionalProperties": {
             "$ref": "#/$defs/AuraDefinition"
           }
+        },
+        "tierAbilityIdsOverride": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "可选按品阶精细覆写 Tiers[tier].AbilityIds"
+        },
+        "tierAuraIdsOverride": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "可选按品阶精细覆写 Tiers[tier].AuraIds"
+        },
+        "questsOverride": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/QuestDefinition"
+          },
+          "description": "可选全量替换原版卡牌的 Quests 任务列表"
+        },
+        "clearQuests": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否清空原版卡牌的全部 Quests 并同步移除 HiddenTags 中的 'Quest'"
+        },
+        "versionBadge": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "可选版本角标文本（如 'v1.0.0'），供双端悬停卡面展示"
         },
         "customMechanicsOverride": {
           "type": [

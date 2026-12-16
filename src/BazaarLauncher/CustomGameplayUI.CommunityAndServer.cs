@@ -113,7 +113,7 @@ internal sealed partial class CustomGameplayUI
         NativeUguiFactory.SetLayout(btnRescanLocal.Root, minW: 108f, prefW: 114f, minH: 26f);
 
         _ui.CreateText("UpHint", upCard.transform,
-            $"自动扫描目录：{ModContentSyncClient.LocalModsDownloadRoot} 及游戏目录 mods/（也支持粘贴任意本地 Mod 目录或 .bazaarmod.zip 路径）。",
+            $"自动扫描目录：{ModContentSyncClient.LocalModsDownloadRoot} 及游戏目录 mods/（也支持填入任意本地 Mod 目录或 .bazaarmod.zip 路径）。",
             12f, NativeUguiFactory.ColMuted);
         _localUploadListContainer = _ui.CreateVerticalGroup("LocalModsList", upCard.transform, spacing: 4f).transform;
 

@@ -510,6 +510,10 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
         shutil.copy2(src_launcher, c_pay / "BazaarLauncher.dll")
         shutil.copy2(src_modsdk, c_pay / "BazaarModSdk.dll")
         shutil.copy2(src_preloader, c_pay / "BepInEx/patchers/BazaarPerfPreloader.dll")
+        src_hist_pack = dist / "data/historical_cards.pack"
+        if src_hist_pack.is_file():
+            (c_pay / "BepInEx/data").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_hist_pack, c_pay / "BepInEx/data/historical_cards.pack")
         if deploy_preset is not None:
             write_hub_preset_file(c_pay / "BepInEx/config/hub-presets.json", deploy_preset)
 
@@ -576,6 +580,10 @@ def package_all(root: Path, steam_dir: Path | None) -> None:
             shutil.copy2(src_launcher, bep / "plugins/BazaarLauncher.dll")
             shutil.copy2(src_modsdk, bep / "plugins/BazaarModSdk.dll")
             shutil.copy2(src_preloader, bep / "patchers/BazaarPerfPreloader.dll")
+            src_hist_pack = dist / "data/historical_cards.pack"
+            if src_hist_pack.is_file():
+                (bep / "data").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_hist_pack, bep / "data/historical_cards.pack")
             if deploy_preset is not None:
                 write_hub_preset_file(bep / "config/hub-presets.json", deploy_preset)
             print("[OK] Installed latest client DLLs to local Steam BepInEx (config preserved)")

@@ -9,6 +9,7 @@ using BazaarCore.Combat;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
+using BazaarCore.Mods;
 using BazaarCore.Runtime;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarGameShared.Domain.Runs;
@@ -313,7 +314,8 @@ public static class RunReportBuilder
         int masterSeed = 0,
         IReadOnlyList<string>? selectedModIds = null,
         string? creatorUsername = null,
-        string? runId = null)
+        string? runId = null,
+        RunContentSelection? contentSelection = null)
     {
         ArgumentNullException.ThrowIfNull(summary);
         ArgumentNullException.ThrowIfNull(selfCore);
@@ -353,6 +355,7 @@ public static class RunReportBuilder
             ? opponentHero
             : (string.IsNullOrWhiteSpace(oppCore.Hero) ? "Common" : oppCore.Hero);
 
+        var effSelection = contentSelection ?? RunContentSelection.FromModIds(selectedModIds);
         string playerShareCode = TryEncodePlayerStateToShareCode(
             selfCore,
             repo,
@@ -361,7 +364,8 @@ public static class RunReportBuilder
             effectiveSeed,
             selectedModIds,
             safeSelfName,
-            $"D{safeDay} {PlannerCatalogConstants.GetHeroNameZh(selfHero)} 复盘阵容");
+            $"D{safeDay} {PlannerCatalogConstants.GetHeroNameZh(selfHero)} 复盘阵容",
+            effSelection);
 
         string opponentShareCode = TryEncodePlayerStateToShareCode(
             oppCore,
@@ -371,7 +375,8 @@ public static class RunReportBuilder
             effectiveSeed,
             selectedModIds,
             safeOppName,
-            $"D{safeDay} {safeOppName}");
+            $"D{safeDay} {safeOppName}",
+            effSelection);
 
         var playerBoard = CaptureBoardSnapshot(selfCore, repo, safeDay, safeSelfName, selfHero, playerHpStart, playerShareCode);
         var opponentBoard = CaptureBoardSnapshot(oppCore, repo, safeDay, safeOppName, effOppHero, oppHpStart, opponentShareCode);
@@ -679,7 +684,7 @@ public static class RunReportBuilder
             try
             {
                 string cmId = runRules.CustomModeId.Trim();
-                var effReg = modHost.ResolveEffectiveRegistryForMods(runRules.SelectedModIds);
+                var effReg = modHost.ResolveEffectiveRegistryForMods(RunContentSelection.FromRules(runRules));
                 var cm = effReg.GetCustomMode(cmId) ?? modHost.ResolveActiveCustomMode(cmId);
                 if (cm != null && !string.IsNullOrWhiteSpace(cm.NameZh))
                     modeZh = cm.NameZh.Trim();
@@ -699,7 +704,7 @@ public static class RunReportBuilder
             IReadOnlyDictionary<string, MutatorMetadata>? extraMutators = null;
             try
             {
-                var avail = modHost.GetAllAvailableMutators(runRules.SelectedModIds);
+                var avail = modHost.GetAllAvailableMutators(RunContentSelection.FromRules(runRules));
                 if (avail.Count > 0)
                     extraMutators = avail.ToDictionary(m => m.Id, StringComparer.OrdinalIgnoreCase);
             }
@@ -914,7 +919,8 @@ public static class RunReportBuilder
         int masterSeed,
         IReadOnlyList<string>? selectedModIds,
         string? creatorUsername,
-        string? title)
+        string? title,
+        RunContentSelection? contentSelection = null)
     {
         try
         {
@@ -1005,7 +1011,7 @@ public static class RunReportBuilder
                 SocketEffects = ghostSockets.Count > 0 ? ghostSockets : null,
             };
 
-            return EncodeGhostBoardToShareCode(board, clampedDay, safeSeed, selectedModIds, modHost, repo, creatorUsername, title);
+            return EncodeGhostBoardToShareCode(board, clampedDay, safeSeed, selectedModIds, modHost, repo, creatorUsername, title, contentSelection);
         }
         catch
         {
@@ -1022,7 +1028,8 @@ public static class RunReportBuilder
         ServerModHost? modHost,
         GameDataRepository? repo,
         string? creatorUsername,
-        string? title)
+        string? title,
+        RunContentSelection? contentSelection = null)
     {
         try
         {
@@ -1034,7 +1041,8 @@ public static class RunReportBuilder
             int safeSeed = masterSeed != 0 ? masterSeed : ComputeStableSeed(board.BoardId, clampedDay, hero);
             string seedText = DailyChallengeSeedGenerator.FormatSeedCode(safeSeed);
 
-            var modEnv = PlannerCatalogConstants.BuildModEnvironmentSpec(selectedModIds, modHost, repo);
+            var effSelection = contentSelection ?? RunContentSelection.FromModIds(selectedModIds);
+            var modEnv = PlannerCatalogConstants.BuildModEnvironmentSpec(effSelection, modHost, repo);
             var pkg = new RunBlueprintPackage
             {
                 SchemaVersion = 1,
@@ -1126,8 +1134,9 @@ public static class RunReportBuilder
             try
             {
                 RunSnapshotSerializer.TryReadHeader(runRow.Snapshot, null, out var header);
-                selectedModIds = header?.CustomRules?.SelectedModIds;
-                var effReg = modHost.ResolveEffectiveRegistryForMods(selectedModIds);
+                var headerSelection = RunContentSelection.FromRules(header?.CustomRules);
+                selectedModIds = headerSelection.SelectedModIds?.ToList();
+                var effReg = modHost.ResolveEffectiveRegistryForMods(headerSelection);
                 repo = effReg.ActiveRepository;
 
                 if (RunSnapshotSerializer.TryDeserialize(
@@ -1149,7 +1158,8 @@ public static class RunReportBuilder
                         modHost,
                         repo,
                         runState.Username,
-                        $"D{runState.Day} 最终盘面");
+                        $"D{runState.Day} 最终盘面",
+                        RunContentSelection.FromRules(runState.CustomRules));
                     finalPlayerBoard = ConvertGhostBoardToReportBoard(playerGhost, repo, "我方（终局盘面）", finalPlayerShareCode);
                 }
             }
@@ -1796,8 +1806,8 @@ const HERO_META = {
 const TIER_ZH = {Bronze:"青铜",Silver:"白银",Gold:"黄金",Diamond:"钻石",Legendary:"传奇"};
 const ENCH_ZH = {
   Heavy:"沉重",Icy:"寒冰",Turbo:"疾速",Shielded:"护盾",Restorative:"恢复",Toxic:"剧毒",
-  Fiery:"炽热",Deadly:"致命",Radiant:"闪耀",Obsidian:"黑曜石",Golden:"黄金",Shiny:"闪亮",
-  Mossy:"苔藓",Lifesteal:"吸血"
+  Fiery:"炽热",Deadly:"致命",Radiant:"辉耀",Obsidian:"黑曜石",Golden:"黄金",Shiny:"闪耀",
+  Mossy:"长青",Lifesteal:"吸血"
 };
 const MODE_ZH = {
   standard:"标准模式",Standard:"标准模式",
