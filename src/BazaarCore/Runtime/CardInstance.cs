@@ -48,8 +48,8 @@ public sealed class CardInstance
     /// <summary>本小时临时附魔（UntilEndOfHour，本小时内进入战斗时保留，过小时清理）。</summary>
     public string? HourEnchantment { get; private set; }
 
-    /// <summary>常规模式多附魔上限（默认 1，万物附魔 +1，棱彩军械库 +1，双开最高 3）。</summary>
-    public const int HardMaxEnchantmentSlots = 3;
+    /// <summary>常规模式多附魔硬上限（万物附魔最高 5 槽 + 海克斯额外附魔槽最高 +2，合计封顶 7；默认万物附魔 2 槽 + 棱彩军械库 +1 = 3）。</summary>
+    public const int HardMaxEnchantmentSlots = 7;
 
     /// <summary>Phase 2 完全体多重附魔模式无上限 Set 槽位上界（覆盖全部官方 13 种及自定义 Mod 附魔）。</summary>
     public const int UnlimitedEnchantmentSlots = 64;

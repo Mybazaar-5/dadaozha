@@ -58,6 +58,8 @@ internal sealed class CustomRunRuleSet
     [JsonProperty("startingItems")] public List<StartingItemRule> StartingItems { get; set; } = new();
     [JsonProperty("startingSkills")] public List<StartingSkillRule> StartingSkills { get; set; } = new();
     [JsonProperty("monsterLootChooseOne")] public bool MonsterLootChooseOne { get; set; } = true;
+    [JsonProperty("mirrorLootEnabled")] public bool MirrorLootEnabled { get; set; } = false;
+    [JsonProperty("allEnchantedMaxSlots")] public int AllEnchantedMaxSlots { get; set; } = 2;
     [JsonProperty("encounterCategoryMultipliers")] public Dictionary<string, double> EncounterCategoryMultipliers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     [JsonProperty("bannedEncounterIds")] public List<string> BannedEncounterIds { get; set; } = new();
     [JsonProperty("playerCap")] public int PlayerCap { get; set; } = 8;
@@ -157,6 +159,7 @@ internal sealed class CustomRunRuleSet
             AllMiniSizePolicy = "StepDown";
         else
             AllMiniSizePolicy = "ForceSmall";
+        AllEnchantedMaxSlots = Math.Clamp(AllEnchantedMaxSlots <= 0 ? 2 : AllEnchantedMaxSlots, 1, 5);
         if (string.IsNullOrWhiteSpace(PresetId)) PresetId = "PureOfficial";
         if (string.IsNullOrWhiteSpace(SpecialModeId)) SpecialModeId = "Standard";
         if (string.IsNullOrWhiteSpace(GhostOpponentMode)) GhostOpponentMode = "Random";
@@ -188,6 +191,8 @@ internal sealed class CustomRunRuleSet
         StartingItems = new List<StartingItemRule>();
         StartingSkills = new List<StartingSkillRule>();
         MonsterLootChooseOne = true;
+        MirrorLootEnabled = false;
+        AllEnchantedMaxSlots = 2;
         EncounterCategoryMultipliers = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         BannedEncounterIds = new List<string>();
         PlayerCap = cap;
@@ -269,6 +274,7 @@ internal sealed class CustomRunRuleSet
         }
         RandomTagWeights?.NormalizeInPlace();
         AllMiniSizePolicy = string.Equals(AllMiniSizePolicy, "ForceSmall", StringComparison.OrdinalIgnoreCase) ? "ForceSmall" : "StepDown";
+        AllEnchantedMaxSlots = Math.Clamp(AllEnchantedMaxSlots <= 0 ? 2 : AllEnchantedMaxSlots, 1, 5);
         NormalizeExcludedRandomHeroesInPlace();
         NormalizeStartingOfficialEventsInPlace();
         RefreshPowerFlag();
@@ -540,6 +546,7 @@ internal sealed class CustomRunRuleSet
             || SelectedModIds.Count > 0
             || StartingOfficialEventIds.Count > 0
             || AllowMultiplePartnerPortals
+            || MirrorLootEnabled
             || IsEndless
             || !string.IsNullOrWhiteSpace(CustomModeId))
         {
@@ -589,6 +596,8 @@ internal sealed class CustomRunRuleSet
             StartingItems = new List<StartingItemRule>(StartingItems.Count),
             StartingSkills = new List<StartingSkillRule>(StartingSkills.Count),
             MonsterLootChooseOne = MonsterLootChooseOne,
+            MirrorLootEnabled = MirrorLootEnabled,
+            AllEnchantedMaxSlots = Math.Clamp(AllEnchantedMaxSlots <= 0 ? 2 : AllEnchantedMaxSlots, 1, 5),
             EncounterCategoryMultipliers = new Dictionary<string, double>(EncounterCategoryMultipliers, StringComparer.OrdinalIgnoreCase),
             BannedEncounterIds = new List<string>(BannedEncounterIds),
             PlayerCap = PlayerCap,
@@ -621,6 +630,15 @@ internal sealed class CustomRunRuleSet
             StartingOfficialEventIds = new List<string>(StartingOfficialEventIds),
             AllowMultiplePartnerPortals = AllowMultiplePartnerPortals,
             IsEndless = IsEndless,
+            AllMiniSizePolicy = AllMiniSizePolicy,
+            RandomTagWeights = RandomTagWeights != null
+                ? new RandomTagCountWeightsDto
+                {
+                    Weight1 = RandomTagWeights.Weight1,
+                    Weight2 = RandomTagWeights.Weight2,
+                    Weight3 = RandomTagWeights.Weight3,
+                }
+                : new RandomTagCountWeightsDto(),
         };
 
         for (int i = 0; i < StartingItems.Count; i++)
@@ -1383,6 +1401,23 @@ internal sealed partial class CustomGameplayUI
         if (!rules.MonsterLootChooseOne)
         {
             tags.Add("野怪单掉");
+        }
+
+        if (rules.MirrorLootEnabled)
+        {
+            tags.Add("夺舍镜像");
+        }
+
+        if (rules.MutatorIds.Exists(id => string.Equals(id, "all_enchanted", StringComparison.OrdinalIgnoreCase))
+            && rules.AllEnchantedMaxSlots != 2)
+        {
+            tags.Add($"万物附魔×{Math.Clamp(rules.AllEnchantedMaxSlots, 1, 5)}槽");
+        }
+
+        if (string.Equals(rules.SpecialModeId, "AllMini", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(rules.AllMiniSizePolicy, "ForceSmall", StringComparison.OrdinalIgnoreCase))
+        {
+            tags.Add("全员1格");
         }
 
         bool hasMultOverride = false;

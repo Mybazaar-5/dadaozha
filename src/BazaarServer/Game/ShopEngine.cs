@@ -241,7 +241,19 @@ public sealed class ShopEngine
             int masterSeed = rules.FixedRunSeed
                 ?? DailyChallengeSeedGenerator.ComputeMasterSeed(
                     rules.DailyChallengeDate ?? DailyChallengeSeedGenerator.GetTodayDateKeyUtc8());
-            return DailyChallengeSeedGenerator.CreateStreamRng(masterSeed, streamTag, (int)_run.Day, (int)_run.Hour, index);
+            int day = (int)_run.Day;
+            int hour = (int)_run.Hour;
+            int stamp = day * 100 + hour;
+            if (_run.StreamOccurrenceStamp != stamp)
+            {
+                _run.StreamOccurrences.Clear();
+                _run.StreamOccurrenceStamp = stamp;
+            }
+            string key = $"{streamTag}|{index}";
+            int occ = _run.StreamOccurrences.TryGetValue(key, out int n) ? n : 0;
+            _run.StreamOccurrences[key] = occ + 1;
+            string effTag = occ == 0 ? streamTag : $"{streamTag}#{occ}";
+            return DailyChallengeSeedGenerator.CreateStreamRng(masterSeed, effTag, day, hour, index);
         }
         return Rng.Main;
     }
@@ -869,8 +881,31 @@ public sealed class ShopEngine
         ISet<string>? visitedTodayIds,
         CustomRunRuleSet? rules,
         CardArchetypeIndex? archetypeIndex = null,
-        int? spawnCountOverride = null)
+        int? spawnCountOverride = null,
+        bool omitStateTransition = false,
+        bool advanceRerollStream = false)
     {
+        uint hour = _run.Hour;
+        List<string>? prevHour3MonsterIds = null;
+        if (hour == 3 && _run.SelectionSet.Count > 0)
+        {
+            foreach (string selId in _run.SelectionSet)
+            {
+                if (_run.Cards.TryGetValue(selId, out var prevCard) &&
+                    prevCard.Type == ECardType.CombatEncounter)
+                {
+                    string prevTplId = string.IsNullOrWhiteSpace(prevCard.CustomCardId)
+                        ? prevCard.TemplateId.ToString()
+                        : prevCard.CustomCardId!;
+                    if (!string.IsNullOrWhiteSpace(prevTplId))
+                    {
+                        prevHour3MonsterIds ??= new List<string>(3);
+                        prevHour3MonsterIds.Add(prevTplId);
+                    }
+                }
+            }
+        }
+
         var events = new List<IGameSimEvent>();
         events.AddRange(ClearShelf());
         CurrentMaxSelections = null;
@@ -880,11 +915,10 @@ public sealed class ShopEngine
         int day = (int)_run.Day;
         int maxDays = Math.Max(1, _repo.GameMode.NumberOfDays);
         int effectiveDay = Math.Clamp(day, 1, maxDays);
-        uint hour = _run.Hour;
         _chances.CurrentDay = day;
 
         // D2-P1-13：仅跨天或小时真实回退时清空当日已展示去重集，同小时不推进/重抽绝不清空
-        if (hour != 3 && hour != (uint)_repo.GameMode.HoursInADay)
+        if (hour != (uint)_repo.GameMode.HoursInADay)
         {
             if (_run.OfferedDayEncounterDay != _run.Day || _run.Hour < _run.OfferedDayEncounterLastHour)
             {
@@ -893,7 +927,7 @@ public sealed class ShopEngine
         }
 
         HashSet<string>? dailyVisited = null;
-        if (visitedTodayIds is { Count: > 0 } || _run.OfferedDayEncounterIds.Count > 0)
+        if (visitedTodayIds is { Count: > 0 } || _run.OfferedDayEncounterIds.Count > 0 || prevHour3MonsterIds is { Count: > 0 })
         {
             dailyVisited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (visitedTodayIds != null)
@@ -907,6 +941,11 @@ public sealed class ShopEngine
             foreach (string id in _run.OfferedDayEncounterIds)
             {
                 if (!string.IsNullOrWhiteSpace(id))
+                    dailyVisited.Add(id);
+            }
+            if (prevHour3MonsterIds != null)
+            {
+                foreach (string id in prevHour3MonsterIds)
                     dailyVisited.Add(id);
             }
         }
@@ -986,7 +1025,16 @@ public sealed class ShopEngine
             CanExit = false,
         };
 
-        var streamRng = ResolveStreamRng(hour == 3 ? DailyChallengeSeedGenerator.StreamMonster : DailyChallengeSeedGenerator.StreamEncounter);
+        string streamTag = hour == 3 ? DailyChallengeSeedGenerator.StreamMonster : DailyChallengeSeedGenerator.StreamEncounter;
+        var streamRng = ResolveStreamRng(streamTag);
+        if (advanceRerollStream && hour != (uint)_repo.GameMode.HoursInADay)
+        {
+            // 非 Choice 态挂起的重掷请求：推进一条独立随机流（无主种子时前移主随机），确保进入本小时遭遇时拿到真正的重抽结果
+            var nextStreamRng = ResolveStreamRng(streamTag);
+            if (ReferenceEquals(nextStreamRng, Rng.Main))
+                _ = nextStreamRng.Next();
+            streamRng = nextStreamRng;
+        }
 
         // P1-01：处于活跃替换遭遇集（ActiveReplacementSetId / 兼容 ActiveExpeditionId）中时，
         // Hour 2–5 严格由数据驱动替换集注册表发牌；Hour 6 / Hour 1 或自然结束时清空替换集并复位切板。
@@ -994,7 +1042,8 @@ public sealed class ShopEngine
             (!string.IsNullOrWhiteSpace(_run.ActiveReplacementSetId) || !string.IsNullOrWhiteSpace(_run.ActiveExpeditionId)) &&
             TryDealActiveExpeditionHourChoices((int)hour, events))
         {
-            events.Add(new GameSimEventStateTransitioned(ERunState.Choice, null));
+            if (!omitStateTransition)
+                events.Add(new GameSimEventStateTransitioned(ERunState.Choice, null));
             return events;
         }
         else if (hour is 1 or 6 &&
@@ -1016,19 +1065,26 @@ public sealed class ShopEngine
             List<CardPool.CardTemplate> picks;
             if (effectiveRules?.SpecialModeId == ESpecialModeId.BossRush)
             {
-                picks = RollBossRushWaveMonsters(Math.Max(1, day), 3, streamRng, bannedIds);
+                picks = RollBossRushWaveMonsters(Math.Max(1, day), 3, streamRng, bannedIds, dailyVisited);
             }
             else
             {
                 // Day 11+ 无尽/加时天数保留真实 day，避免被 NumberOfDays=10 截断导致 Lv12~15 后期野怪永不出场；D6-P1-10 透传 streamRng
                 picks = RollDayMatchedMonsters(Math.Max(1, day), 3, dailyVisited, bannedIds, streamRng);
             }
+            _run.OfferedDayEncounterDay = _run.Day;
+            _run.OfferedDayEncounterLastHour = _run.Hour;
             foreach (var card in picks)
             {
                 var entry = CreateEncounterCandidate(card, ECardType.CombatEncounter, "cbt");
                 _run.Cards[entry.InstanceId] = entry;
                 _run.SelectionSet.Add(entry.InstanceId);
                 events.Add(new GameSimEventCardDealt(entry.InstanceId, entry.TemplateId.ToString(), ECardType.CombatEncounter));
+                string offeredMonsterId = string.IsNullOrWhiteSpace(entry.CustomCardId)
+                    ? entry.TemplateId.ToString()
+                    : entry.CustomCardId!;
+                if (!string.IsNullOrWhiteSpace(offeredMonsterId))
+                    _run.OfferedDayEncounterIds.Add(offeredMonsterId);
             }
         }
         else if (hour == 6)
@@ -1636,7 +1692,7 @@ public sealed class ShopEngine
             foreach (string selId in _run.SelectionSet)
             {
                 if (_run.Cards.TryGetValue(selId, out var offeredCard) &&
-                    offeredCard.Type is ECardType.EventEncounter or ECardType.PedestalEncounter)
+                    offeredCard.Type is ECardType.EventEncounter or ECardType.PedestalEncounter or ECardType.CombatEncounter)
                 {
                     string offeredTplId = string.IsNullOrWhiteSpace(offeredCard.CustomCardId)
                         ? offeredCard.TemplateId.ToString()
@@ -1647,7 +1703,8 @@ public sealed class ShopEngine
             }
         }
 
-        events.Add(new GameSimEventStateTransitioned(ERunState.Choice, null));
+        if (!omitStateTransition)
+            events.Add(new GameSimEventStateTransitioned(ERunState.Choice, null));
         return events;
     }
 
@@ -4826,7 +4883,8 @@ public sealed class ShopEngine
         int wave,
         int count,
         Random rng,
-        ISet<string>? bannedIds)
+        ISet<string>? bannedIds,
+        ISet<string>? visitedTodayIds = null)
     {
         var waveMonsters = BossRushCatalog.ResolveWaveMonsters(wave, _repo);
         var combatCardsByMonsterId = new Dictionary<string, CardPool.CardTemplate>(StringComparer.OrdinalIgnoreCase);
@@ -4847,21 +4905,34 @@ public sealed class ShopEngine
                 matched.Add(ce);
         }
 
-        // 打乱候选取 count 只 Boss，不足则按高阶日常池补齐
+        // 打乱候选取 count 只 Boss，优先避开当次重抽前已刷出的 Boss，不足再回退放行
         for (int i = matched.Count - 1; i > 0; i--)
         {
             int j = rng.Next(i + 1);
             (matched[i], matched[j]) = (matched[j], matched[i]);
         }
 
-        var result = matched.Take(count).ToList();
+        var fresh = visitedTodayIds is { Count: > 0 }
+            ? matched.Where(c => !visitedTodayIds.Contains(c.Id)).ToList()
+            : matched;
+        var result = fresh.Take(count).ToList();
+        if (result.Count < count && fresh.Count < matched.Count)
+        {
+            var pickedIds = new HashSet<string>(result.Select(r => r.Id), StringComparer.OrdinalIgnoreCase);
+            foreach (var c in matched)
+            {
+                if (result.Count >= count) break;
+                if (pickedIds.Add(c.Id)) result.Add(c);
+            }
+        }
         if (result.Count < count)
         {
-            var fallback = RollDayMatchedMonsters(Math.Max(wave, 8), count, visitedTodayIds: null, bannedIds, rng);
+            var fallback = RollDayMatchedMonsters(Math.Max(wave, 8), count, visitedTodayIds, bannedIds, rng);
+            var pickedIds = new HashSet<string>(result.Select(r => r.Id), StringComparer.OrdinalIgnoreCase);
             foreach (var fb in fallback)
             {
                 if (result.Count >= count) break;
-                if (used.Add(fb.Id)) result.Add(fb);
+                if (pickedIds.Add(fb.Id)) result.Add(fb);
             }
         }
         return result;
@@ -5202,10 +5273,11 @@ public sealed class ShopEngine
     }
 
     /// <summary>
-    /// 战败按对野怪造成的伤害比例精确折算金币与经验：
+    /// 战败按原版 BazaarCardDealer (N+1) 血条阈值分段公式精确折算金币与经验：
     ///   damageRatio = Clamp((monsterMaxHp - monsterRemainingHp) / (double)monsterMaxHp, 0.0, 1.0)
-    ///   gold = Floor(rewardCombatGold * damageRatio) + rewardDefeatGold
-    ///   xp   = Floor(rewardCombatXp   * damageRatio) + rewardDefeatXp
+    ///   跨过第 k/(N+1) 掉血节点即发 k 份奖励（血条上越过几个币/经验节点就精确给几个）：
+    ///   gold = Min(baseCombatGold, Floor(damageRatio * (baseCombatGold + 1) + 1e-9)) + rewardDefeatGold
+    ///   xp   = Min(baseCombatXp,   Floor(damageRatio * (baseCombatXp   + 1) + 1e-9)) + rewardDefeatXp
     /// </summary>
     public static MonsterDefeatRewardResult CalculateMonsterDefeatRewards(
         int monsterMaxHp,
@@ -5224,8 +5296,15 @@ public sealed class ShopEngine
         int baseDefeatGold = Math.Max(0, rewardDefeatGold);
         int baseDefeatXp = Math.Max(0, rewardDefeatXp);
 
-        int goldAwarded = (int)Math.Floor(baseCombatGold * damageRatio + 1e-9) + baseDefeatGold;
-        int xpAwarded = (int)Math.Floor(baseCombatXp * damageRatio + 1e-9) + baseDefeatXp;
+        int combatGoldAwarded = baseCombatGold > 0
+            ? Math.Min(baseCombatGold, (int)Math.Floor(damageRatio * (baseCombatGold + 1) + 1e-9))
+            : 0;
+        int combatXpAwarded = baseCombatXp > 0
+            ? Math.Min(baseCombatXp, (int)Math.Floor(damageRatio * (baseCombatXp + 1) + 1e-9))
+            : 0;
+
+        int goldAwarded = combatGoldAwarded + baseDefeatGold;
+        int xpAwarded = combatXpAwarded + baseDefeatXp;
 
         return new MonsterDefeatRewardResult(
             DamageRatio: damageRatio,

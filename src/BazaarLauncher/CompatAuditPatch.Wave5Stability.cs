@@ -49,6 +49,7 @@ internal static partial class CompatAuditPatch
     private static int _w5SceneUnloadNreGuardedCount;
     private static int _w5FusionAbortedOnCombatCount;
     private static int _w5MovedHandReactivatedCount;
+    private static int _w5MovedClosedStashHiddenCount;
     private static int _w5EncounterPortraitRecoveredCount;
 
     // ── 跨帧序列号与缓存（切局/切场景统一清理）──
@@ -69,6 +70,7 @@ internal static partial class CompatAuditPatch
     private static FieldInfo _w5CardCtrlBoardSectionField;
     private static Func<object, int> _w5CardCtrlGetBoardSectionIntDelegate;
     private static int _w5PlayerBoardSectionIntValue = int.MinValue;
+    private static int _w5StorageBoardSectionIntValue = int.MinValue;
     private static PropertyInfo _w5CardCtrlRigProp;
     private static MethodInfo _w5CardCtrlSetArtLayerDefaultMethod;
     private static MethodInfo _w5CardCtrlRestoreArtLayerMethod;
@@ -183,6 +185,7 @@ internal static partial class CompatAuditPatch
                         try
                         {
                             _w5PlayerBoardSectionIntValue = Convert.ToInt32(Enum.Parse(_w5CardCtrlBoardSectionField.FieldType, "Player"));
+                            _w5StorageBoardSectionIntValue = Convert.ToInt32(Enum.Parse(_w5CardCtrlBoardSectionField.FieldType, "Storage"));
                         }
                         catch { }
                     }
@@ -3643,7 +3646,12 @@ internal static partial class CompatAuditPatch
             if (entities == null || lookup == null || !entities.Contains(instanceId)) return;
 
             var cardObj = entities[instanceId];
-            if (cardObj is not ICard ic || ic.Type != ECardType.Item || ic.Section != EInventorySection.Hand)
+            if (cardObj is not ICard ic || ic.Type != ECardType.Item)
+                return;
+
+            bool isHand = ic.Section == EInventorySection.Hand;
+            bool isStash = ic.Section == EInventorySection.Stash;
+            if (!isHand && !isStash)
                 return;
 
             var ctrl = GameInspector.GetCardControllerFast(lookup, cardObj);
@@ -3653,6 +3661,37 @@ internal static partial class CompatAuditPatch
                 ctrl = _getCardControllerMethod?.Invoke(lookup, new[] { cardObj });
             }
             if (ctrl is not Component comp || comp == null || comp.gameObject == null) return;
+
+            if (isStash)
+            {
+                // 对称守卫：卡片归入 Storage 且背包处于关闭态（!Data.IsStorageOpen，非正常开包动画中）时，
+                // 若原版 !movedLocally 等路径将 GO 激活为 true，立即隐藏防止大卡框架穿透露在上方野怪后方。
+                if (Data.IsStorageOpen) return;
+                if (CardController.IsAnyCardDragging && ReferenceEquals(CardController.DraggedCard, cardObj)) return;
+
+                if (_w5CardCtrlGetBoardSectionIntDelegate != null && _w5StorageBoardSectionIntValue != int.MinValue)
+                {
+                    if (_w5CardCtrlGetBoardSectionIntDelegate(ctrl) != _w5StorageBoardSectionIntValue)
+                        return;
+                }
+                else
+                {
+                    object boardSec = _w5CardCtrlBoardSectionField != null
+                        ? _w5CardCtrlBoardSectionField.GetValue(ctrl)
+                        : GameInspector.GetMember(ctrl, "boardSection");
+                    if (boardSec != null && !string.Equals(boardSec.ToString(), "Storage", StringComparison.Ordinal))
+                        return;
+                }
+
+                if (comp.gameObject.activeSelf)
+                {
+                    comp.gameObject.SetActive(false);
+                    int hiddenCnt = Interlocked.Increment(ref _w5MovedClosedStashHiddenCount);
+                    BazaarLauncherPlugin.Log?.LogInfo(
+                        $"CompatAuditPatch[P2-11]: 关包态移入 Storage 卡牌 {instanceId} 兜底隐藏防穿透 (count={hiddenCnt})");
+                }
+                return;
+            }
 
             // 确认归属玩家区（BazaarBoard.ESections.Player）：通过预编译无装箱整型比对彻底消除 Enum.ToString() 分配
             if (_w5CardCtrlGetBoardSectionIntDelegate != null && _w5PlayerBoardSectionIntValue != int.MinValue)

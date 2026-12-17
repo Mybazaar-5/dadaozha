@@ -993,8 +993,21 @@ public sealed class CustomRunRuleSet
     [JsonPropertyName("startingSkills")]
     public List<PresetCardSpec> StartingSkills { get; set; } = new();
 
+    /// <summary>万物附魔单件物品基础附魔槽合法区间与默认值（1..5，默认 2 保持向后兼容）。</summary>
+    public const int MinAllEnchantedMaxSlots = 1;
+    public const int DefaultAllEnchantedMaxSlots = 2;
+    public const int MaxAllEnchantedMaxSlots = 5;
+
     [JsonPropertyName("monsterLootChooseOne")]
     public bool MonsterLootChooseOne { get; set; } = true;
+
+    /// <summary>夺舍镜像开关：开启后击败 PvP 镜像对手可进入战利品货架挑选对方盘面物品或技能（可与野怪战利品全池自选多选叠加）。</summary>
+    [JsonPropertyName("mirrorLootEnabled")]
+    public bool MirrorLootEnabled { get; set; } = false;
+
+    /// <summary>启用「万物附魔」词条时的单件物品基础附魔槽上限（合法范围 1..5，默认 2 保持完全向后兼容）。</summary>
+    [JsonPropertyName("allEnchantedMaxSlots")]
+    public int AllEnchantedMaxSlots { get; set; } = DefaultAllEnchantedMaxSlots;
 
     [JsonPropertyName("encounterCategoryMultipliers")]
     public Dictionary<string, double> EncounterCategoryMultipliers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -1190,6 +1203,7 @@ public sealed class CustomRunRuleSet
         || (StartingSkills is { Count: > 0 })
         || (StartingOfficialEventIds is { Count: > 0 })
         || AllowMultiplePartnerPortals
+        || MirrorLootEnabled
         || (BannedEncounterIds is { Count: > 0 })
         || !string.IsNullOrWhiteSpace(CustomModeId)
         || (SpecialModeId != ESpecialModeId.DailyChallenge && PresetId != EGameModePreset.PureOfficial)
@@ -1215,6 +1229,7 @@ public sealed class CustomRunRuleSet
         || (StartingSkills is { Count: > 0 })
         || (StartingOfficialEventIds is { Count: > 0 })
         || AllowMultiplePartnerPortals
+        || MirrorLootEnabled
         || (BannedEncounterIds is { Count: > 0 })
         || !string.IsNullOrWhiteSpace(CustomModeId)
         || (SpecialModeId == ESpecialModeId.RandomTags && RandomTagWeights != null && !RandomTagWeights.IsDefaultBalanced());
@@ -1285,6 +1300,7 @@ public sealed class CustomRunRuleSet
             !AllowMultiplePartnerPortals;
 
         bool noLootOrBanMods =
+            !MirrorLootEnabled &&
             (BannedEncounterIds == null || BannedEncounterIds.Count == 0) &&
             (SelectedModIds == null || SelectedModIds.Count == 0) &&
             (HistoricalCardOverrides == null || HistoricalCardOverrides.Count == 0);
@@ -1318,6 +1334,8 @@ public sealed class CustomRunRuleSet
             || self.StartingPrestige != baseline.StartingPrestige
             || self.StartingHealth != baseline.StartingHealth
             || self.MonsterLootChooseOne != baseline.MonsterLootChooseOne
+            || self.MirrorLootEnabled != baseline.MirrorLootEnabled
+            || (self.HasMutator(MutatorCatalog.AllEnchanted) && self.AllEnchantedMaxSlots != baseline.AllEnchantedMaxSlots)
             || self.MonsterLootBonusChoices != baseline.MonsterLootBonusChoices
             || self.MonsterLootTierBonus != baseline.MonsterLootTierBonus
             || Math.Abs(self.ShopHighTierBonusPct - baseline.ShopHighTierBonusPct) > 1e-6
@@ -1480,6 +1498,8 @@ public sealed class CustomRunRuleSet
             StartingItems = ClonePresetList(StartingItems),
             StartingSkills = ClonePresetList(StartingSkills),
             MonsterLootChooseOne = MonsterLootChooseOne,
+            MirrorLootEnabled = MirrorLootEnabled,
+            AllEnchantedMaxSlots = Math.Clamp(AllEnchantedMaxSlots, MinAllEnchantedMaxSlots, MaxAllEnchantedMaxSlots),
             EncounterCategoryMultipliers = CloneMultipliers(EncounterCategoryMultipliers),
             BannedEncounterIds = CloneDistinctIds(BannedEncounterIds),
             PlayerCap = Math.Clamp(PlayerCap, 2, 16),
@@ -3169,14 +3189,14 @@ public static class HextechAugmentCatalog
         };
     }
 
-    /// <summary>计算当前对局允许的单件物品最大非 Tiny 附魔槽数（基础 1，万物附魔 +1，棱彩军械库 +1，硬上限 3）。</summary>
+    /// <summary>计算当前对局允许的单件物品最大非 Tiny 附魔槽数（基础 1；启用万物附魔时取 AllEnchantedMaxSlots [1..5]（默认 2），再叠加棱彩军械库等海克斯加槽，封顶 HardMaxEnchantmentSlots）。</summary>
     public static int ComputeMaxEnchantmentSlots(CustomRunRuleSet? rules, IReadOnlyCollection<string>? activeHextechIds)
     {
         if (rules?.CanonicalPrimaryMode == ESpecialModeId.MultiEnchant)
             return Runtime.CardInstance.UnlimitedEnchantmentSlots;
-        int slots = 1;
-        if (rules?.HasMutator(MutatorCatalog.AllEnchanted) == true)
-            slots += 1;
+        int slots = rules?.HasMutator(MutatorCatalog.AllEnchanted) == true
+            ? Math.Clamp(rules.AllEnchantedMaxSlots, CustomRunRuleSet.MinAllEnchantedMaxSlots, CustomRunRuleSet.MaxAllEnchantedMaxSlots)
+            : 1;
         if (activeHextechIds is { Count: > 0 })
             slots += ResolveSummary(activeHextechIds).ExtraEnchantmentSlots;
         return Math.Clamp(slots, 1, Runtime.CardInstance.HardMaxEnchantmentSlots);

@@ -393,10 +393,11 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
             Assert.Contains("1130986925", md, StringComparison.Ordinal);
             Assert.Contains("https://qm.qq.com/q/fdzbOSoPug", md, StringComparison.Ordinal);
             Assert.Contains("本项目永久开源免费，赞助完全自愿、无任何付费门槛，感谢请作者喝杯咖啡，支持项目长期更新与维护", md, StringComparison.Ordinal);
-            Assert.Contains("平福（捐赠五次）", md, StringComparison.Ordinal);
+            Assert.Contains("平福（捐赠六次）", md, StringComparison.Ordinal);
             Assert.Contains("烟雨风痕", md, StringComparison.Ordinal);
             Assert.Contains("宣。鼎", md, StringComparison.Ordinal);
             Assert.Contains("十八", md, StringComparison.Ordinal);
+            Assert.Contains("一条小鼬鼬", md, StringComparison.Ordinal);
             Assert.Contains("Octp", md, StringComparison.Ordinal);
             Assert.Contains("知命不保", md, StringComparison.Ordinal);
             Assert.Contains("木叶的秋", md, StringComparison.Ordinal);
@@ -414,12 +415,13 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
         string sponsorDialogPath = Path.Combine(repoRoot, "src", "BazaarHub", "UI", "SponsorDialog.cs");
         Assert.True(File.Exists(sponsorDialogPath), $"未找到 SponsorDialog.cs：{sponsorDialogPath}");
         string sponsorDialogSrc = File.ReadAllText(sponsorDialogPath, Encoding.UTF8);
-        Assert.Contains("平福（捐赠五次）", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("平福（捐赠六次）", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("Octp", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("花瓣脱离花蕊（捐赠两次 & 阿里云 OSS 赞助）", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("烟雨风痕", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("宣。鼎", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("十八", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("一条小鼬鼬", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("三位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("四位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
     }

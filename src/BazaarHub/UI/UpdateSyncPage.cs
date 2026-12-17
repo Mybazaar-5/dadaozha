@@ -5,11 +5,55 @@ using BazaarHub.Services;
 namespace BazaarHub.UI;
 
 /// <summary>
+/// 「Mod 与换肤」页在指定 DPI 下的权威像素度量（单一真源：运行时与 --self-test 共用，彻底杜绝硬编码像素在缩小窗或 4K 高缩放下挤压裁切）。
+/// </summary>
+public readonly record struct UpdateSyncDpiMetrics(
+    int PagePadX,
+    int PagePadY,
+    int StatsGridHeight,
+    int MetricHeaderRowHeight,
+    int MetricHintRowHeight,
+    int ProgressColumnWidth,
+    int ProgressBarHeight,
+    int FilesTopHeight,
+    int FilesCardMinHeight,
+    int ModsCardMinHeight);
+
+/// <summary>
 /// 页面 2：「Mod 与换肤」（双端 100% 同构 4 栏第 2 栏）。
 /// 提供插件与汉化词典状态、纯视觉换肤包高亮置顶、本地/服务端 Mod 浏览下载/上传/删除卸载，以及全闪卡快捷开关联动。
 /// </summary>
 public sealed class UpdateSyncPage : UserControl
 {
+    public static UpdateSyncDpiMetrics ComputeDpiMetrics(float dpi) => new(
+        PagePadX: HubDpiLayout.ScalePx(22, dpi),
+        PagePadY: HubDpiLayout.ScalePx(16, dpi),
+        StatsGridHeight: HubDpiLayout.ScalePx(100, dpi),
+        MetricHeaderRowHeight: HubDpiLayout.ScalePx(22, dpi),
+        MetricHintRowHeight: HubDpiLayout.ScalePx(20, dpi),
+        ProgressColumnWidth: HubDpiLayout.ScalePx(168, dpi),
+        ProgressBarHeight: HubDpiLayout.ScalePx(22, dpi),
+        FilesTopHeight: HubDpiLayout.ScalePx(30, dpi),
+        FilesCardMinHeight: HubDpiLayout.ScalePx(132, dpi),
+        ModsCardMinHeight: HubDpiLayout.ScalePx(184, dpi));
+
+    private readonly DarkScrollPanel _scroll;
+    private readonly TableLayoutPanel _root;
+    private readonly SectionHeaderBar _header;
+    private readonly TableLayoutPanel _statsGrid;
+    private readonly TableLayoutPanel[] _metricCardLayouts;
+    private readonly GoldCardPanel _foilCard;
+    private readonly GoldCardPanel _toolbarCard;
+    private readonly TableLayoutPanel _toolbarGrid;
+    private readonly FlowLayoutPanel _toolbarButtonsFlow;
+    private readonly TableLayoutPanel _toolbarStatusPanel;
+    private readonly GoldCardPanel _filesCard;
+    private readonly TableLayoutPanel _filesTop;
+    private readonly GoldCardPanel _modsCard;
+    private readonly TableLayoutPanel _modsTopBar;
+    private readonly Label _lblModsTitle;
+    private readonly FlowLayoutPanel _modsBtnFlow;
+
     private readonly Label _lblPluginVer;
     private readonly Label _lblL10nVer;
     private readonly Label _lblModSummary;
@@ -25,6 +69,9 @@ public sealed class UpdateSyncPage : UserControl
     private readonly GoldToggleChip _chkAutoEquipFoil;
     private readonly Label _lblFoilStatus;
     private bool _suppressFoilToggleEvents;
+    private bool _toolbarStacked;
+    private bool _modsTopBarStacked;
+    private bool _updatingScrollLayout;
 
     public event Action<bool>? SyncRequested; // true = 下载同步, false = 仅检查
     public event Action? OpenModCacheRequested;
@@ -43,24 +90,31 @@ public sealed class UpdateSyncPage : UserControl
         BackColor = HubTheme.BgWindow;
         Dock = DockStyle.Fill;
         DoubleBuffered = true;
-        Padding = new Padding(22, 16, 22, 16);
 
-        var root = new TableLayoutPanel
+        _scroll = new DarkScrollPanel
         {
             Dock = DockStyle.Fill,
+            Padding = new Padding(22, 16, 22, 16)
+        };
+
+        _root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = false,
+            Height = 640,
             ColumnCount = 1,
             RowCount = 6,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
-        HubTheme.EnableDoubleBuffer(root);
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 统一顶部标题条
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 三张版本对比卡
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 全闪卡快捷开关与联动条
-        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 操作栏与进度条
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 42));    // 同步文件明细
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 58));    // 服务器与本地 Mod 列表（纯视觉换肤高亮）
+        HubTheme.EnableDoubleBuffer(_root);
+        _root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 统一顶部标题条
+        _root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 三张版本对比卡
+        _root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 全闪卡快捷开关与联动条
+        _root.RowStyles.Add(new RowStyle(SizeType.AutoSize));       // 操作栏与进度条
+        _root.RowStyles.Add(new RowStyle(SizeType.Percent, 42));    // 同步文件明细
+        _root.RowStyles.Add(new RowStyle(SizeType.Percent, 58));    // 服务器与本地 Mod 列表（纯视觉换肤高亮）
 
         // ── 1. 顶部标题条（零硬编码坐标）─────────────────────────────────
         var btnUpdateGuide = new GoldButton
@@ -99,45 +153,46 @@ public sealed class UpdateSyncPage : UserControl
         };
         btnWorkshop.Click += (_, _) => OpenWorkshopRequested?.Invoke();
 
-        var header = new SectionHeaderBar(
+        _header = new SectionHeaderBar(
             "Mod 与换肤",
             "管理换肤与玩法 Mod、同步插件资源及开关全部闪卡。",
             btnUpdateGuide, btnClean, btnWorkshop);
-        root.Controls.Add(header, 0, 0);
+        _root.Controls.Add(_header, 0, 0);
 
         // ── 2. 三张版本对比统计卡 ────────────────────────────────────────
-        var statsGrid = new TableLayoutPanel
+        _statsGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 96,
+            Height = 100,
             ColumnCount = 3,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0, 0, 0, 10)
         };
-        statsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
-        statsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
-        statsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34f));
+        _statsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+        _statsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.33f));
+        _statsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.34f));
 
-        (GoldCardPanel c1, _lblPluginVer) = CreateMetricCard(
+        (GoldCardPanel c1, _lblPluginVer, TableLayoutPanel m1) = CreateMetricCard(
             "服务端插件版本", "待检查", "游戏核心插件", HubTheme.Gold);
         c1.Margin = new Padding(0, 0, 10, 0);
 
-        (GoldCardPanel c2, _lblL10nVer) = CreateMetricCard(
+        (GoldCardPanel c2, _lblL10nVer, TableLayoutPanel m2) = CreateMetricCard(
             "优化汉化版本", "待检查", "中文翻译词典", HubTheme.StatusBlue);
         c2.Margin = new Padding(0, 0, 10, 0);
 
-        (GoldCardPanel c3, _lblModSummary) = CreateMetricCard(
+        (GoldCardPanel c3, _lblModSummary, TableLayoutPanel m3) = CreateMetricCard(
             "已启用 Mod 与贴图", "待检查", "Mod 与外观资源", HubTheme.StatusGreen);
         c3.Margin = new Padding(0);
 
-        statsGrid.Controls.Add(c1, 0, 0);
-        statsGrid.Controls.Add(c2, 1, 0);
-        statsGrid.Controls.Add(c3, 2, 0);
-        root.Controls.Add(statsGrid, 0, 1);
+        _metricCardLayouts = new[] { m1, m2, m3 };
+        _statsGrid.Controls.Add(c1, 0, 0);
+        _statsGrid.Controls.Add(c2, 1, 0);
+        _statsGrid.Controls.Add(c3, 2, 0);
+        _root.Controls.Add(_statsGrid, 0, 1);
 
         // ── 2.5 全闪卡快捷联动条（1,241 张 · 默认关，与局内 ESC → 设置 → 大盗扎同源） ──
-        var foilCard = new GoldCardPanel
+        _foilCard = new GoldCardPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
@@ -159,12 +214,14 @@ public sealed class UpdateSyncPage : UserControl
         foilFlow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         foilFlow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         foilFlow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        foilFlow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         _chkUnlockAllFoil = new GoldToggleChip
         {
             Text = "解锁全部闪卡",
             Checked = false,
             AutoSize = true,
+            Anchor = AnchorStyles.Left,
             Margin = new Padding(0, 2, 12, 2)
         };
         _chkAutoEquipFoil = new GoldToggleChip
@@ -172,6 +229,7 @@ public sealed class UpdateSyncPage : UserControl
             Text = "自动装备已解锁闪卡",
             Checked = false,
             AutoSize = true,
+            Anchor = AnchorStyles.Left,
             Margin = new Padding(0, 2, 12, 2)
         };
         _chkUnlockAllFoil.CheckedChanged += (_, _) =>
@@ -209,11 +267,11 @@ public sealed class UpdateSyncPage : UserControl
         foilFlow.Controls.Add(_chkUnlockAllFoil, 0, 0);
         foilFlow.Controls.Add(_chkAutoEquipFoil, 1, 0);
         foilFlow.Controls.Add(_lblFoilStatus, 2, 0);
-        foilCard.Controls.Add(foilFlow);
-        root.Controls.Add(foilCard, 0, 2);
+        _foilCard.Controls.Add(foilFlow);
+        _root.Controls.Add(_foilCard, 0, 2);
 
-        // ── 3. 同步操作与进度面板卡 ──────────────────────────────────────
-        var toolbarCard = new GoldCardPanel
+        // ── 3. 同步操作与进度面板卡（宽窗单行、窄窗双行，进度列宽按 DPI 缩放） ──
+        _toolbarCard = new GoldCardPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
@@ -221,21 +279,31 @@ public sealed class UpdateSyncPage : UserControl
             Padding = new Padding(14, 10, 14, 10),
             Margin = new Padding(0, 0, 0, 10)
         };
-        var barLayout = new TableLayoutPanel
+        _toolbarGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 5,
+            ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
-        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        barLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
+        _toolbarGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _toolbarGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _toolbarGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _toolbarButtonsFlow = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false,
+            FlowDirection = FlowDirection.LeftToRight,
+            BackColor = Color.Transparent,
+            Padding = new Padding(0),
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0)
+        };
 
         _btnSyncNow = new GoldButton
         {
@@ -273,6 +341,24 @@ public sealed class UpdateSyncPage : UserControl
         };
         btnOpenCache.Click += (_, _) => OpenModCacheRequested?.Invoke();
 
+        _toolbarButtonsFlow.Controls.Add(_btnSyncNow);
+        _toolbarButtonsFlow.Controls.Add(_btnCheckOnly);
+        _toolbarButtonsFlow.Controls.Add(btnOpenCache);
+
+        _toolbarStatusPanel = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0)
+        };
+        _toolbarStatusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _toolbarStatusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
+        _toolbarStatusPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
         _lblSyncSummary = new Label
         {
             Text = "同步当前服务器的插件与 Mod 资源。",
@@ -285,45 +371,49 @@ public sealed class UpdateSyncPage : UserControl
 
         _progressBar = new GoldProgressBar
         {
-            Dock = DockStyle.Fill,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right,
+            Height = 22,
             ShowPercentage = true,
             Value = 0,
-            Margin = new Padding(8, 8, 0, 8)
+            Margin = new Padding(8, 7, 0, 7)
         };
 
-        barLayout.Controls.Add(_btnSyncNow, 0, 0);
-        barLayout.Controls.Add(_btnCheckOnly, 1, 0);
-        barLayout.Controls.Add(btnOpenCache, 2, 0);
-        barLayout.Controls.Add(_lblSyncSummary, 3, 0);
-        barLayout.Controls.Add(_progressBar, 4, 0);
-        toolbarCard.Controls.Add(barLayout);
-        root.Controls.Add(toolbarCard, 0, 3);
+        _toolbarStatusPanel.Controls.Add(_lblSyncSummary, 0, 0);
+        _toolbarStatusPanel.Controls.Add(_progressBar, 1, 0);
+        _toolbarGrid.Controls.Add(_toolbarButtonsFlow, 0, 0);
+        _toolbarGrid.Controls.Add(_toolbarStatusPanel, 1, 0);
+        _toolbarCard.Controls.Add(_toolbarGrid);
+        _root.Controls.Add(_toolbarCard, 0, 3);
 
         // ── 4. 文件增量同步明细表 ────────────────────────────────────────
-        var filesCard = new GoldCardPanel
+        _filesCard = new GoldCardPanel
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(14, 12, 14, 12),
             Margin = new Padding(0, 0, 0, 10)
         };
-        var filesTop = new TableLayoutPanel
+        _filesTop = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 28,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            MinimumSize = new Size(0, 30),
             ColumnCount = 2,
             RowCount = 1,
             BackColor = Color.Transparent,
             Margin = new Padding(0, 0, 0, 6)
         };
-        filesTop.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        filesTop.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        filesTop.Controls.Add(new Label
+        _filesTop.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _filesTop.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _filesTop.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _filesTop.Controls.Add(new Label
         {
             Text = "同步文件明细",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
-            Dock = DockStyle.Fill,
-            TextAlign = ContentAlignment.MiddleLeft
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 2, 0, 4)
         }, 0, 0);
 
         var filesTableHost = new Panel { Dock = DockStyle.Fill, BackColor = HubTheme.BgInput, Padding = new Padding(1) };
@@ -362,20 +452,20 @@ public sealed class UpdateSyncPage : UserControl
         filesTableHost.Controls.Add(_gridFiles);
         _lblFilesEmpty.BringToFront();
 
-        filesCard.Controls.Add(filesTableHost);
-        filesCard.Controls.Add(filesTop);
-        root.Controls.Add(filesCard, 0, 4);
+        _filesCard.Controls.Add(filesTableHost);
+        _filesCard.Controls.Add(_filesTop);
+        _root.Controls.Add(_filesCard, 0, 4);
 
         // ── 5. 服务器与社区 Mod 列表 ──────────────────────────────────────
-        var modsCard = new GoldCardPanel
+        _modsCard = new GoldCardPanel
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(14, 12, 14, 12),
             Margin = new Padding(0)
         };
 
-        // 使用 TableLayoutPanel 彻底杜绝按钮负坐标重叠
-        var modsTopBar = new TableLayoutPanel
+        // WrapContents = false 根治 TableLayoutPanel AutoSize 列下的永久竖排死锁；窄窗自动切至标题下方整行横排
+        _modsTopBar = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
@@ -385,26 +475,30 @@ public sealed class UpdateSyncPage : UserControl
             BackColor = Color.Transparent,
             Margin = new Padding(0, 0, 0, 6)
         };
-        modsTopBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        modsTopBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _modsTopBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _modsTopBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _modsTopBar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        modsTopBar.Controls.Add(new Label
+        _lblModsTitle = new Label
         {
             Text = "Mod 与纯视觉换肤列表",
             Font = HubTheme.FontSectionTitle,
             ForeColor = HubTheme.TextPrimary,
             AutoSize = true,
-            Anchor = AnchorStyles.Left
-        }, 0, 0);
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(0, 2, 0, 2)
+        };
+        _modsTopBar.Controls.Add(_lblModsTitle, 0, 0);
 
-        var modsBtnFlow = new FlowLayoutPanel
+        _modsBtnFlow = new FlowLayoutPanel
         {
-            Dock = DockStyle.Top,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = true,
+            WrapContents = false,
             FlowDirection = FlowDirection.LeftToRight,
             BackColor = Color.Transparent,
+            Padding = new Padding(0),
+            Anchor = AnchorStyles.Right,
             Margin = new Padding(8, 1, 0, 1)
         };
 
@@ -487,11 +581,11 @@ public sealed class UpdateSyncPage : UserControl
             }
         };
 
-        modsBtnFlow.Controls.Add(btnRefreshCommunity);
-        modsBtnFlow.Controls.Add(btnDownloadMod);
-        modsBtnFlow.Controls.Add(btnUploadMod);
-        modsBtnFlow.Controls.Add(btnDeleteMod);
-        modsTopBar.Controls.Add(modsBtnFlow, 1, 0);
+        _modsBtnFlow.Controls.Add(btnRefreshCommunity);
+        _modsBtnFlow.Controls.Add(btnDownloadMod);
+        _modsBtnFlow.Controls.Add(btnUploadMod);
+        _modsBtnFlow.Controls.Add(btnDeleteMod);
+        _modsTopBar.Controls.Add(_modsBtnFlow, 1, 0);
 
         var modsTableHost = new Panel { Dock = DockStyle.Fill, BackColor = HubTheme.BgInput, Padding = new Padding(1) };
         modsTableHost.Paint += (_, e) =>
@@ -529,16 +623,247 @@ public sealed class UpdateSyncPage : UserControl
         modsTableHost.Controls.Add(_gridMods);
         _lblModsEmpty.BringToFront();
 
-        modsCard.Controls.Add(modsTableHost);
-        modsCard.Controls.Add(modsTopBar);
-        root.Controls.Add(modsCard, 0, 5);
+        _modsCard.Controls.Add(modsTableHost);
+        _modsCard.Controls.Add(_modsTopBar);
+        _root.Controls.Add(_modsCard, 0, 5);
 
-        Controls.Add(root);
+        _scroll.Controls.Add(_root);
+        Controls.Add(_scroll);
 
         AutoScaleDimensions = HubDpiLayout.BaseDpiDimensions;
         AutoScaleMode = AutoScaleMode.Dpi;
         ResumeLayout(false);
         PerformLayout();
+
+        HandleCreated += (_, _) => ApplyHighDpiMetrics();
+        Load += (_, _) => ApplyHighDpiMetrics();
+        VisibleChanged += (_, _) =>
+        {
+            if (Visible)
+            {
+                ApplyHighDpiMetrics();
+            }
+        };
+        _scroll.SizeChanged += (_, _) => UpdateResponsiveAndScrollLayout();
+        _header.SizeChanged += (_, _) => UpdateResponsiveAndScrollLayout();
+        ApplyHighDpiMetrics();
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        ApplyHighDpiMetrics();
+    }
+
+    private void ApplyHighDpiMetrics()
+    {
+        if (IsDisposed || Disposing) return;
+
+        float dpi = DeviceDpi > 0 ? DeviceDpi : HubDpiLayout.BaseDpi;
+        UpdateSyncDpiMetrics m = ComputeDpiMetrics(dpi);
+
+        SuspendLayout();
+        try
+        {
+            _scroll.Padding = new Padding(m.PagePadX, m.PagePadY, m.PagePadX, m.PagePadY);
+
+            int titleRowH = Math.Max(m.MetricHeaderRowHeight, HubTheme.FontSmall.Height + HubTheme.Scale(this, 4));
+            int hintRowH = Math.Max(m.MetricHintRowHeight, HubTheme.FontMonoSmall.Height + HubTheme.Scale(this, 4));
+            int statsMinH = titleRowH + HubTheme.FontMetric.Height + hintRowH + HubTheme.Scale(this, 26);
+            _statsGrid.Height = Math.Max(m.StatsGridHeight, statsMinH);
+
+            foreach (TableLayoutPanel metricLayout in _metricCardLayouts)
+            {
+                if (metricLayout.IsDisposed || metricLayout.RowStyles.Count < 3) continue;
+                metricLayout.RowStyles[0].SizeType = SizeType.Absolute;
+                metricLayout.RowStyles[0].Height = titleRowH;
+                metricLayout.RowStyles[2].SizeType = SizeType.Absolute;
+                metricLayout.RowStyles[2].Height = hintRowH;
+            }
+
+            if (_toolbarStatusPanel.ColumnStyles.Count > 1)
+            {
+                _toolbarStatusPanel.ColumnStyles[1].SizeType = SizeType.Absolute;
+                _toolbarStatusPanel.ColumnStyles[1].Width = m.ProgressColumnWidth;
+            }
+            int progH = Math.Max(m.ProgressBarHeight, HubTheme.FontSmallBold.Height + HubTheme.Scale(this, 6));
+            _progressBar.MinimumSize = new Size(0, progH);
+            _progressBar.Height = progH;
+
+            int filesTopH = Math.Max(m.FilesTopHeight, HubTheme.FontSectionTitle.Height + HubTheme.Scale(this, 8));
+            _filesTop.MinimumSize = new Size(0, filesTopH);
+
+            // 确保全闪卡胶囊芯片在当前显示器 DPI 下尺寸同步，不滞留构造期 96 DPI 宽度
+            foreach (GoldToggleChip chip in new[] { _chkUnlockAllFoil, _chkAutoEquipFoil })
+            {
+                if (chip.IsDisposed) continue;
+                Size pref = chip.GetPreferredSize(Size.Empty);
+                if (chip.Size != pref)
+                {
+                    chip.Size = pref;
+                }
+            }
+        }
+        finally
+        {
+            ResumeLayout(true);
+        }
+
+        UpdateResponsiveAndScrollLayout();
+    }
+
+    private void UpdateResponsiveAndScrollLayout()
+    {
+        if (_updatingScrollLayout || IsDisposed || Disposing) return;
+        _updatingScrollLayout = true;
+        try
+        {
+            float dpi = DeviceDpi > 0 ? DeviceDpi : HubDpiLayout.BaseDpi;
+            UpdateSyncDpiMetrics m = ComputeDpiMetrics(dpi);
+
+            int rootAvailW = Math.Max(0, _scroll.ClientSize.Width - _scroll.Padding.Horizontal);
+            if (IsHandleCreated && rootAvailW > 0)
+            {
+                UpdateToolbarResponsiveLayout(rootAvailW, m);
+                UpdateModsTopBarResponsiveLayout(rootAvailW);
+            }
+
+            int fixedRowsH =
+                MeasureAutoRowHeight(_header, rootAvailW) +
+                (_statsGrid.Height + _statsGrid.Margin.Vertical) +
+                MeasureAutoRowHeight(_foilCard, rootAvailW) +
+                MeasureAutoRowHeight(_toolbarCard, rootAvailW);
+
+            int modsHeaderExtra = _modsTopBarStacked ? HubTheme.Scale(this, 38) : 0;
+            int minTablesH =
+                m.FilesCardMinHeight + _filesCard.Margin.Vertical +
+                m.ModsCardMinHeight + modsHeaderExtra + _modsCard.Margin.Vertical;
+
+            int viewportInnerH = Math.Max(0, _scroll.ClientSize.Height - _scroll.Padding.Vertical);
+            int targetH = Math.Max(viewportInnerH, fixedRowsH + minTablesH);
+            if (targetH > 0 && _root.Height != targetH)
+            {
+                _root.Height = targetH;
+            }
+        }
+        finally
+        {
+            _updatingScrollLayout = false;
+        }
+    }
+
+    private void UpdateToolbarResponsiveLayout(int rootAvailW, UpdateSyncDpiMetrics m)
+    {
+        int cardInnerW = rootAvailW - _toolbarCard.Padding.Horizontal - _toolbarCard.Margin.Horizontal;
+        if (cardInnerW <= 0) return;
+
+        int buttonsW = _toolbarButtonsFlow.GetPreferredSize(Size.Empty).Width;
+        int minSummaryW = HubTheme.Scale(this, 140);
+        int hysteresis = HubTheme.Scale(this, 24);
+        int neededOneRow = buttonsW + m.ProgressColumnWidth + minSummaryW;
+        bool shouldStack = _toolbarStacked
+            ? (cardInnerW < neededOneRow + hysteresis)
+            : (cardInnerW < neededOneRow);
+
+        if (shouldStack == _toolbarStacked) return;
+
+        _toolbarStacked = shouldStack;
+        _toolbarGrid.SuspendLayout();
+        try
+        {
+            if (_toolbarStacked)
+            {
+                _toolbarGrid.RowCount = 2;
+                while (_toolbarGrid.RowStyles.Count < 2)
+                {
+                    _toolbarGrid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                }
+                _toolbarGrid.SetCellPosition(_toolbarButtonsFlow, new TableLayoutPanelCellPosition(0, 0));
+                _toolbarGrid.SetColumnSpan(_toolbarButtonsFlow, 2);
+
+                _toolbarGrid.SetCellPosition(_toolbarStatusPanel, new TableLayoutPanelCellPosition(0, 1));
+                _toolbarGrid.SetColumnSpan(_toolbarStatusPanel, 2);
+                _toolbarStatusPanel.Margin = new Padding(0, HubTheme.Scale(this, 6), 0, 0);
+            }
+            else
+            {
+                _toolbarGrid.SetColumnSpan(_toolbarButtonsFlow, 1);
+                _toolbarGrid.SetCellPosition(_toolbarButtonsFlow, new TableLayoutPanelCellPosition(0, 0));
+
+                _toolbarGrid.SetColumnSpan(_toolbarStatusPanel, 1);
+                _toolbarGrid.SetCellPosition(_toolbarStatusPanel, new TableLayoutPanelCellPosition(1, 0));
+                _toolbarStatusPanel.Margin = new Padding(0);
+                _toolbarGrid.RowCount = 1;
+            }
+        }
+        finally
+        {
+            _toolbarGrid.ResumeLayout(true);
+        }
+    }
+
+    private void UpdateModsTopBarResponsiveLayout(int rootAvailW)
+    {
+        int cardInnerW = rootAvailW - _modsCard.Padding.Horizontal - _modsCard.Margin.Horizontal;
+        if (cardInnerW <= 0) return;
+
+        int titleW = _lblModsTitle.GetPreferredSize(Size.Empty).Width;
+        int buttonsW = _modsBtnFlow.GetPreferredSize(Size.Empty).Width;
+        int gap = HubTheme.Scale(this, 16);
+        int hysteresis = HubTheme.Scale(this, 24);
+        bool shouldStack = _modsTopBarStacked
+            ? (cardInnerW < titleW + buttonsW + gap + hysteresis)
+            : (cardInnerW < titleW + buttonsW + gap);
+
+        if (shouldStack == _modsTopBarStacked) return;
+
+        _modsTopBarStacked = shouldStack;
+        _modsTopBar.SuspendLayout();
+        try
+        {
+            if (_modsTopBarStacked)
+            {
+                _modsTopBar.RowCount = 2;
+                while (_modsTopBar.RowStyles.Count < 2)
+                {
+                    _modsTopBar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                }
+                _modsTopBar.SetCellPosition(_lblModsTitle, new TableLayoutPanelCellPosition(0, 0));
+                _modsTopBar.SetColumnSpan(_lblModsTitle, 2);
+
+                _modsTopBar.SetCellPosition(_modsBtnFlow, new TableLayoutPanelCellPosition(0, 1));
+                _modsTopBar.SetColumnSpan(_modsBtnFlow, 2);
+                _modsBtnFlow.Anchor = AnchorStyles.Left;
+                _modsBtnFlow.Margin = new Padding(0, HubTheme.Scale(this, 6), 0, 2);
+            }
+            else
+            {
+                _modsTopBar.SetColumnSpan(_lblModsTitle, 1);
+                _modsTopBar.SetCellPosition(_lblModsTitle, new TableLayoutPanelCellPosition(0, 0));
+
+                _modsTopBar.SetColumnSpan(_modsBtnFlow, 1);
+                _modsTopBar.SetCellPosition(_modsBtnFlow, new TableLayoutPanelCellPosition(1, 0));
+                _modsBtnFlow.Anchor = AnchorStyles.Right;
+                _modsBtnFlow.Margin = new Padding(HubTheme.Scale(this, 8), 1, 0, 1);
+                _modsTopBar.RowCount = 1;
+            }
+        }
+        finally
+        {
+            _modsTopBar.ResumeLayout(true);
+        }
+    }
+
+    private static int MeasureAutoRowHeight(Control ctrl, int rootAvailW)
+    {
+        if (ctrl.IsDisposed) return 0;
+        int h = ctrl.Height;
+        if (h <= 0 || rootAvailW <= 0)
+        {
+            int avail = Math.Max(1, rootAvailW - ctrl.Margin.Horizontal);
+            h = Math.Max(h, ctrl.GetPreferredSize(new Size(avail, 0)).Height);
+        }
+        return h + ctrl.Margin.Vertical;
     }
 
     public void UpdateFoilSkinsState(HubFoilSkinsState? state, string? statusText = null)
@@ -690,7 +1015,7 @@ public sealed class UpdateSyncPage : UserControl
         _lblModsEmpty.Visible = _gridMods.Rows.Count == 0;
     }
 
-    private static (GoldCardPanel Card, Label ValueLabel) CreateMetricCard(
+    private static (GoldCardPanel Card, Label ValueLabel, TableLayoutPanel Layout) CreateMetricCard(
         string title, string initialValue, string hint, Color accentColor)
     {
         var card = new GoldCardPanel
@@ -709,7 +1034,7 @@ public sealed class UpdateSyncPage : UserControl
             Margin = new Padding(0)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
 
@@ -744,6 +1069,6 @@ public sealed class UpdateSyncPage : UserControl
         layout.Controls.Add(lblValue, 0, 1);
         layout.Controls.Add(lblHint, 0, 2);
         card.Controls.Add(layout);
-        return (card, lblValue);
+        return (card, lblValue, layout);
     }
 }

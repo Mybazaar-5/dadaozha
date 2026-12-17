@@ -735,6 +735,8 @@ public static class GameModeCatalog
             return "custom_mutators";
         if (rules.SpecialModeId == ESpecialModeId.RandomTags && rules.RandomTagWeights != null && !rules.RandomTagWeights.IsDefaultBalanced())
             return "custom_random_tag_weights";
+        if (rules.MirrorLootEnabled)
+            return "mirror_loot";
         if (rules.HasNonDefaultNumericStats())
             return "custom_numeric_stats";
         return null;

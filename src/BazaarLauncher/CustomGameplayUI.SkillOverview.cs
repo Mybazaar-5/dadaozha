@@ -550,10 +550,10 @@ internal sealed partial class CustomGameplayUI
             padH: 10,
             padV: 4);
         _skillOverflowEntryRt = (RectTransform)_skillOverflowEntryBtn.Root.transform;
-        _skillOverflowEntryRt.anchorMin = new Vector2(1f, 0f);
-        _skillOverflowEntryRt.anchorMax = new Vector2(1f, 0f);
-        _skillOverflowEntryRt.pivot = new Vector2(1f, 0f);
-        _skillOverflowEntryRt.anchoredPosition = new Vector2(-18f, 16f);
+        _skillOverflowEntryRt.anchorMin = new Vector2(0f, 0f);
+        _skillOverflowEntryRt.anchorMax = new Vector2(0f, 0f);
+        _skillOverflowEntryRt.pivot = new Vector2(0f, 0f);
+        _skillOverflowEntryRt.anchoredPosition = new Vector2(18f, 44f);
         _skillOverflowEntryRt.sizeDelta = new Vector2(138f, 34f);
         _skillOverflowEntryBtn.Root.SetActive(false);
     }

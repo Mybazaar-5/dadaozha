@@ -98,6 +98,8 @@ public static class RunSnapshotSerializer
         public Dictionary<string, int>? ActiveShelfOriginalPrices { get; set; }
         public Dictionary<string, double>? TakeoverChanceBonuses { get; set; }
         public bool PendingClearExpeditionAfterLoot { get; set; }
+        public bool PendingAdvanceDayAfterMirrorLoot { get; set; }
+        public bool PendingRerollNextChoiceEncounters { get; set; }
         public int RngSeed { get; set; }
         public int MasterSeed { get; set; }
         public string? SeedText { get; set; }
@@ -486,6 +488,8 @@ public static class RunSnapshotSerializer
             SelectionsMadeInCurrentContext = run.SelectionsMadeInCurrentContext,
             CurrentMaxSelections = run.CurrentMaxSelections,
             PendingClearExpeditionAfterLoot = run.PendingClearExpeditionAfterLoot,
+            PendingAdvanceDayAfterMirrorLoot = run.PendingAdvanceDayAfterMirrorLoot,
+            PendingRerollNextChoiceEncounters = run.PendingRerollNextChoiceEncounters,
             RngSeed = run.RngSeed,
             MasterSeed = run.MasterSeed,
             SeedText = run.SeedText,
@@ -838,6 +842,8 @@ public static class RunSnapshotSerializer
             CurrentMaxSelections = dto.CurrentMaxSelections.HasValue ? Math.Max(1, dto.CurrentMaxSelections.Value) : null,
             StartSelectionDone = dto.StartSelectionDone,
             PendingClearExpeditionAfterLoot = dto.PendingClearExpeditionAfterLoot,
+            PendingAdvanceDayAfterMirrorLoot = dto.PendingAdvanceDayAfterMirrorLoot,
+            PendingRerollNextChoiceEncounters = dto.PendingRerollNextChoiceEncounters,
             RngSeed = dto.RngSeed,
             MasterSeed = dto.MasterSeed,
             SeedText = dto.SeedText,

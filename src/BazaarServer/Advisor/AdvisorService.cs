@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using BazaarCore.Combat;
 using BazaarCore.Data;
@@ -162,6 +163,29 @@ public sealed class AdvisorCardEnchantmentsResponse
     public string CardName { get; init; } = string.Empty;
     public string Tier { get; init; } = "Bronze";
     public List<AdvisorCardEnchantmentItemDto> Enchantments { get; init; } = new();
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Code { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Error { get; init; }
+}
+
+public sealed class AdvisorEncounterPreviewChoiceDto
+{
+    public string Title { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+}
+
+public sealed class AdvisorEncounterPreviewResponse
+{
+    public bool Ok { get; init; }
+    public bool Supported { get; init; }
+    public string TemplateId { get; init; } = string.Empty;
+    public string Title { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public List<string> Rules { get; init; } = new();
+    public List<AdvisorEncounterPreviewChoiceDto> Choices { get; init; } = new();
+    public int TotalChoices { get; init; }
+    public bool HasDynamicPool { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Code { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -454,6 +478,565 @@ public sealed class AdvisorService
             Tier = coreTier.ToString(),
             Enchantments = items,
         });
+    }
+
+    private const int MaxEncounterPreviewChoices = 24;
+    private static readonly Regex EncounterPlaceholderRegex = new(@"\{([^}]+)\}", RegexOptions.Compiled);
+    private static readonly Regex EncounterRichTextTagRegex = new(@"<[^>]+>", RegexOptions.Compiled);
+
+    /// <summary>
+    /// 纯只读查询指定非战斗奇遇/祭坛遭遇（含内置与第三方 Mod 奇遇）的中文预览摘要、选择规则与静态候选项；
+    /// 自动排除 CombatEncounter / PvpEncounter，绝不消耗 RNG 或改写任何对局状态。
+    /// </summary>
+    public (int StatusCode, AdvisorEncounterPreviewResponse Response) GetEncounterPreview(
+        string? accountId,
+        string? templateId,
+        GameDataRepository? fallbackRepo)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return (400, new AdvisorEncounterPreviewResponse
+            {
+                Ok = false,
+                Supported = false,
+                Code = "INVALID_TEMPLATE_ID",
+                Error = "templateId 不能为空。",
+            });
+        }
+
+        string cleanId = templateId.Trim();
+        GameDataRepository? repo = null;
+        if (!string.IsNullOrWhiteSpace(accountId))
+        {
+            var session = FindSessionForAccount(_sessions, accountId);
+            if (session != null)
+            {
+                var handle = SessionRegistry.Get(session.Sid);
+                repo = handle?.Engine?.ActiveRepository;
+            }
+        }
+        repo ??= fallbackRepo;
+        if (repo == null)
+        {
+            return (503, new AdvisorEncounterPreviewResponse
+            {
+                Ok = false,
+                Supported = false,
+                TemplateId = cleanId,
+                Code = "DATA_NOT_READY",
+                Error = "卡牌数据仓库尚未就绪。",
+            });
+        }
+
+        var tpl = ResolveEncounterTemplateReadOnly(repo, cleanId);
+        if (tpl == null)
+        {
+            return (404, new AdvisorEncounterPreviewResponse
+            {
+                Ok = false,
+                Supported = false,
+                TemplateId = cleanId,
+                Code = "CARD_NOT_FOUND",
+                Error = "未找到对应遭遇模板。",
+            });
+        }
+
+        if (!IsPreviewSupportedEncounterType(tpl.Type))
+        {
+            return (200, new AdvisorEncounterPreviewResponse
+            {
+                Ok = true,
+                Supported = false,
+                TemplateId = tpl.Id ?? cleanId,
+            });
+        }
+
+        string title = ResolveEncounterDisplayTitle(tpl, repo);
+        string description = ResolveEncounterDisplayDescription(tpl, repo);
+        var rules = ExtractEncounterPreviewRules(tpl);
+        var (choices, totalChoices, hasDynamicPool) = ExtractEncounterPreviewChoices(tpl, repo);
+
+        return (200, new AdvisorEncounterPreviewResponse
+        {
+            Ok = true,
+            Supported = true,
+            TemplateId = tpl.Id ?? cleanId,
+            Title = title,
+            Description = description,
+            Rules = rules,
+            Choices = choices,
+            TotalChoices = totalChoices,
+            HasDynamicPool = hasDynamicPool,
+        });
+    }
+
+    private static CoreCardTemplate? ResolveEncounterTemplateReadOnly(GameDataRepository repo, string cleanId)
+    {
+        var direct = repo.GetCard(cleanId);
+        if (direct != null) return direct;
+
+        if (Guid.TryParse(cleanId, out var wireGuid) && wireGuid != Guid.Empty)
+        {
+            foreach (var candidate in repo.CardsById.Values)
+            {
+                if (candidate == null || string.IsNullOrWhiteSpace(candidate.Id)) continue;
+                if (Guid.TryParse(candidate.Id, out _)) continue;
+                if (StandaloneCardIdentity.ResolveWireGuid(candidate.Id) == wireGuid)
+                    return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsPreviewSupportedEncounterType(string? cardType)
+    {
+        if (string.IsNullOrWhiteSpace(cardType)) return false;
+        if (string.Equals(cardType, "CombatEncounter", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(cardType, "PvpEncounter", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return string.Equals(cardType, "EventEncounter", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(cardType, "PedestalEncounter", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(cardType, "EncounterStep", StringComparison.OrdinalIgnoreCase)
+            || cardType.Contains("Encounter", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ResolveEncounterDisplayTitle(CoreCardTemplate tpl, GameDataRepository repo)
+    {
+        string? raw = repo.Localization?.GetLocalizedText(tpl.Localization?.Title)
+            ?? tpl.Localization?.Title?.Text;
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            string cleaned = CleanEncounterPreviewDisplayText(RenderEncounterPreviewText(raw, tpl));
+            if (!string.IsNullOrWhiteSpace(cleaned))
+                return cleaned;
+        }
+        return CleanEncounterPreviewDisplayText(GhostBoardValidator.ResolveCardNameZh(tpl, repo));
+    }
+
+    private static string ResolveEncounterDisplayDescription(CoreCardTemplate tpl, GameDataRepository repo)
+    {
+        var parts = new List<string>();
+        string? rawDesc = repo.Localization?.GetLocalizedText(tpl.Localization?.Description)
+            ?? tpl.Localization?.Description?.Text;
+        if (!string.IsNullOrWhiteSpace(rawDesc))
+        {
+            string rendered = CleanEncounterPreviewDisplayText(RenderEncounterPreviewText(rawDesc, tpl));
+            if (!string.IsNullOrWhiteSpace(rendered))
+                parts.Add(rendered);
+        }
+
+        if (parts.Count == 0 && tpl.Localization?.Tooltips is { Count: > 0 } tooltips)
+        {
+            var seenLines = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var tip in tooltips)
+            {
+                string? rawTip = repo.Localization?.GetLocalizedText(tip.Content) ?? tip.Content?.Text;
+                if (string.IsNullOrWhiteSpace(rawTip)) continue;
+                string rendered = CleanEncounterPreviewDisplayText(RenderEncounterPreviewText(rawTip, tpl));
+                if (!string.IsNullOrWhiteSpace(rendered) && seenLines.Add(rendered))
+                    parts.Add(rendered);
+            }
+        }
+
+        return string.Join("；", parts);
+    }
+
+    private static List<string> ExtractEncounterPreviewRules(CoreCardTemplate tpl)
+    {
+        var rules = new List<string>(5);
+        var selCtx = tpl.SelectionContext;
+        if (selCtx == null)
+            return rules;
+
+        double? limitVal = TryExtractStaticFixedValue(selCtx.SpawnContext?.Limit);
+        if (limitVal is >= 1)
+            rules.Add($"至多 {(int)Math.Round(limitVal.Value)} 项");
+
+        var r = selCtx.Rules;
+        if (r != null)
+        {
+            rules.Add(r.CanSelectMultiple ? "可多选" : "单选");
+            if (r.SelectionIsFree)
+                rules.Add("免费选择");
+            if (r.CanExit)
+                rules.Add("可离开");
+            if (r.RerollRules != null)
+            {
+                int? allowedRerolls = r.RerollRules.GetEffectiveAllowedRerolls();
+                if (!allowedRerolls.HasValue || allowedRerolls.Value > 0)
+                {
+                    int startingCost = r.RerollRules.GetEffectiveStartingCost();
+                    rules.Add($"首次刷新 {startingCost} 金");
+                }
+            }
+        }
+
+        return rules;
+    }
+
+    private static (List<AdvisorEncounterPreviewChoiceDto> Choices, int TotalChoices, bool HasDynamicPool)
+        ExtractEncounterPreviewChoices(CoreCardTemplate tpl, GameDataRepository repo)
+    {
+        var choices = new List<AdvisorEncounterPreviewChoiceDto>();
+        int totalChoices = 0;
+        bool hasDynamicPool = false;
+
+        RuleNode? spawnContext = tpl.SelectionContext?.SpawnContext;
+        if (spawnContext == null && tpl.Abilities != null)
+        {
+            foreach (var ab in tpl.Abilities.Values)
+            {
+                if (ab?.Action != null &&
+                    string.Equals(ab.Action.Type, "TActionGameDealCards", StringComparison.OrdinalIgnoreCase) &&
+                    ab.Action.SpawnContext != null)
+                {
+                    spawnContext = ab.Action.SpawnContext;
+                    break;
+                }
+            }
+        }
+
+        if (spawnContext == null)
+            return (choices, totalChoices, hasDynamicPool);
+
+        var seenRefIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenDisplayPairs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void InspectFilters(IReadOnlyList<RuleNode>? filters)
+        {
+            if (filters == null || filters.Count == 0) return;
+            foreach (var filter in filters)
+            {
+                if (filter == null || string.IsNullOrWhiteSpace(filter.Type)) continue;
+                if (string.Equals(filter.Type, "TSpawnFilterIdList", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (filter.Ids == null || filter.Ids.Count == 0) continue;
+                    foreach (string rawRefId in filter.Ids)
+                    {
+                        if (string.IsNullOrWhiteSpace(rawRefId)) continue;
+                        string refId = rawRefId.Trim();
+                        if (!seenRefIds.Add(refId)) continue;
+
+                        var refTpl = ResolveEncounterTemplateReadOnly(repo, refId);
+                        if (refTpl == null) continue;
+                        if (refTpl.Type is not ("EncounterStep" or "EventEncounter" or "PedestalEncounter" or "Item" or "Skill"))
+                            continue;
+
+                        string refTitle = ResolveEncounterDisplayTitle(refTpl, repo);
+                        string refDesc = ResolveEncounterDisplayDescription(refTpl, repo);
+                        if (string.IsNullOrWhiteSpace(refTitle) && string.IsNullOrWhiteSpace(refDesc))
+                            continue;
+
+                        string dedupKey = $"{refTitle}\u001F{refDesc}";
+                        if (!seenDisplayPairs.Add(dedupKey))
+                            continue;
+
+                        totalChoices++;
+                        if (choices.Count < MaxEncounterPreviewChoices)
+                        {
+                            choices.Add(new AdvisorEncounterPreviewChoiceDto
+                            {
+                                Title = refTitle,
+                                Description = refDesc,
+                            });
+                        }
+                    }
+                }
+                else
+                {
+                    hasDynamicPool = true;
+                }
+            }
+        }
+
+        InspectFilters(spawnContext.Filters);
+        if (spawnContext.Groups != null)
+        {
+            foreach (var group in spawnContext.Groups)
+            {
+                if (group == null) continue;
+                InspectFilters(group.Filters);
+            }
+        }
+
+        return (choices, totalChoices, hasDynamicPool);
+    }
+
+    public static string RenderEncounterPreviewText(string raw, CoreCardTemplate tpl)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        bool isZh = ContainsCjkChar(raw);
+
+        string replaced = EncounterPlaceholderRegex.Replace(raw, match =>
+        {
+            string token = match.Groups[1].Value.Trim();
+            var tail = raw.AsSpan(match.Index + match.Length).TrimStart();
+            bool hasUnitSuffix = tail.StartsWith("秒") || tail.StartsWith("second", StringComparison.OrdinalIgnoreCase);
+
+            if (TryResolveStaticPlaceholder(token, tpl, hasUnitSuffix, isZh, out string resolved))
+                return resolved;
+
+            // 动态或无法静态确定的占位符做友好降级，完整保留整句说明，绝不输出 [?] 或丢弃整句
+            return isZh ? "按当前属性" : "scaled";
+        });
+
+        return replaced.Replace("[?]", string.Empty, StringComparison.Ordinal);
+    }
+
+    private static bool TryResolveStaticPlaceholder(
+        string token,
+        CoreCardTemplate tpl,
+        bool hasUnitSuffix,
+        bool isZh,
+        out string rendered)
+    {
+        rendered = string.Empty;
+        var parts = token.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length < 2)
+        {
+            if (TryReadStaticTemplateAttribute(tpl, token, out double directVal))
+            {
+                rendered = FormatStaticPreviewNumber(directVal, token, actionType: null, hasUnitSuffix, isZh);
+                return true;
+            }
+            return false;
+        }
+
+        string kind = parts[0];
+        string id = parts[1];
+        string? subKind = parts.Length >= 3 ? parts[2] : null;
+
+        if (kind.Equals("ability", StringComparison.OrdinalIgnoreCase))
+        {
+            var ab = FindAbilityById(tpl, id);
+            if (ab?.Action != null &&
+                TryResolveStaticActionValue(ab.Action, subKind, tpl, hasUnitSuffix, isZh, out rendered))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        if (kind.Equals("aura", StringComparison.OrdinalIgnoreCase))
+        {
+            var au = FindAuraById(tpl, id);
+            if (au?.Action != null &&
+                TryResolveStaticActionValue(au.Action, subKind, tpl, hasUnitSuffix, isZh, out rendered))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        if (kind.Equals("item", StringComparison.OrdinalIgnoreCase) ||
+            kind.Equals("attr", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryReadStaticTemplateAttribute(tpl, id, out double attrVal))
+            {
+                rendered = FormatStaticPreviewNumber(attrVal, id, actionType: null, hasUnitSuffix, isZh);
+                return true;
+            }
+            return false;
+        }
+
+        return false;
+    }
+
+    private static AbilityDefinition? FindAbilityById(CoreCardTemplate tpl, string id)
+    {
+        if (tpl.Abilities == null || tpl.Abilities.Count == 0) return null;
+        if (tpl.Abilities.TryGetValue(id, out var direct)) return direct;
+        foreach (var ab in tpl.Abilities.Values)
+        {
+            if (string.Equals(ab.Id, id, StringComparison.OrdinalIgnoreCase))
+                return ab;
+        }
+        return null;
+    }
+
+    private static AuraDefinition? FindAuraById(CoreCardTemplate tpl, string id)
+    {
+        if (tpl.Auras == null || tpl.Auras.Count == 0) return null;
+        if (tpl.Auras.TryGetValue(id, out var direct)) return direct;
+        foreach (var au in tpl.Auras.Values)
+        {
+            if (string.Equals(au.Id, id, StringComparison.OrdinalIgnoreCase))
+                return au;
+        }
+        return null;
+    }
+
+    private static bool TryResolveStaticActionValue(
+        RuleNode action,
+        string? subKind,
+        CoreCardTemplate tpl,
+        bool hasUnitSuffix,
+        bool isZh,
+        out string rendered)
+    {
+        rendered = string.Empty;
+
+        if (string.Equals(subKind, "targets", StringComparison.OrdinalIgnoreCase))
+        {
+            double? targetFixed = TryExtractStaticFixedValue(action.TargetCount);
+            if (targetFixed.HasValue)
+            {
+                rendered = Math.Max(1, Math.Round(targetFixed.Value)).ToString("0", CultureInfo.InvariantCulture);
+                return true;
+            }
+            return false;
+        }
+
+        if (string.Equals(subKind, "mod", StringComparison.OrdinalIgnoreCase))
+        {
+            var baseNode = action.ReferenceValue ?? action.GetValueNode(GameDatabaseLoader.JsonOptions);
+            double? modFixed = TryExtractStaticFixedValue(baseNode?.Modifier?.Value ?? action.Modifier?.Value);
+            if (modFixed.HasValue)
+            {
+                rendered = Math.Round(modFixed.Value, 1).ToString("0.#", CultureInfo.InvariantCulture);
+                return true;
+            }
+            return false;
+        }
+
+        double? staticVal = TryExtractStaticFixedValue(action.ReferenceValue)
+            ?? TryExtractStaticFixedValue(action.GetValueNode(GameDatabaseLoader.JsonOptions))
+            ?? action.GetFixedNumericValue()
+            ?? TryExtractStaticFixedValue(action.SpawnContext?.Limit)
+            ?? TryExtractStaticFixedValue(action.Limit)
+            ?? TryExtractStaticFixedValue(action.Duration);
+
+        if (staticVal.HasValue)
+        {
+            rendered = FormatStaticPreviewNumber(staticVal.Value, action.AttributeType, action.Type, hasUnitSuffix, isZh);
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(action.AttributeType) &&
+            TryReadStaticTemplateAttribute(tpl, action.AttributeType, out double attrVal))
+        {
+            rendered = FormatStaticPreviewNumber(attrVal, action.AttributeType, action.Type, hasUnitSuffix, isZh);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static double? TryExtractStaticFixedValue(RuleNode? node)
+    {
+        if (node == null) return null;
+        if (!string.IsNullOrEmpty(node.Type) &&
+            !string.Equals(node.Type, "TFixedValue", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        double? raw = node.GetFixedNumericValue();
+        if (!raw.HasValue) return null;
+
+        double val = raw.Value;
+        if (node.Modifier != null)
+        {
+            double? mod = TryExtractStaticFixedValue(node.Modifier.Value);
+            if (!mod.HasValue) return null;
+            val = node.Modifier.ModifyMode switch
+            {
+                "Add" => val + mod.Value,
+                "Subtract" => val - mod.Value,
+                "Multiply" => val * mod.Value,
+                "Divide" when Math.Abs(mod.Value) > 1e-9 => val / mod.Value,
+                _ => val,
+            };
+        }
+        return double.IsFinite(val) ? val : null;
+    }
+
+    private static bool TryReadStaticTemplateAttribute(CoreCardTemplate tpl, string attrName, out double value)
+    {
+        value = 0;
+        if (tpl.Tiers == null || tpl.Tiers.Count == 0 || string.IsNullOrWhiteSpace(attrName))
+            return false;
+
+        string tierKey = !string.IsNullOrWhiteSpace(tpl.StartingTier) ? tpl.StartingTier! : "Bronze";
+        if (tpl.Tiers.TryGetValue(tierKey, out var tierData) &&
+            tierData.Attributes != null &&
+            tierData.Attributes.TryGetValue(attrName, out value))
+        {
+            return true;
+        }
+
+        foreach (var td in tpl.Tiers.Values)
+        {
+            if (td?.Attributes != null && td.Attributes.TryGetValue(attrName, out value))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static string FormatStaticPreviewNumber(
+        double val,
+        string? attrName,
+        string? actionType,
+        bool hasUnitSuffix,
+        bool isZh)
+    {
+        bool isDuration = actionType is "TActionCardHaste" or "TActionCardSlow" or "TActionCardFreeze" or "TActionCardCharge"
+            || IsPreviewDurationMsAttribute(attrName);
+        if (isDuration && Math.Abs(val) >= 100)
+        {
+            double sec = val / 1000.0;
+            string secStr = sec.ToString("0.##", CultureInfo.InvariantCulture);
+            if (hasUnitSuffix) return secStr;
+            return isZh ? $"{secStr}秒" : $"{secStr}s";
+        }
+        return Math.Round(val, 1).ToString("0.#", CultureInfo.InvariantCulture);
+    }
+
+    private static bool IsPreviewDurationMsAttribute(string? attrName)
+    {
+        if (string.IsNullOrEmpty(attrName)) return false;
+        return attrName.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Haste", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Slow", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("Freeze", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("HasteAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("SlowAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("FreezeAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.Equals("ChargeAmount", StringComparison.OrdinalIgnoreCase)
+            || attrName.EndsWith("Duration", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string CleanEncounterPreviewDisplayText(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        string noTags = EncounterRichTextTagRegex.Replace(raw, string.Empty);
+        string normalized = noTags.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        var lines = normalized.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var sb = new StringBuilder(normalized.Length);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line.Length == 0) continue;
+            if (sb.Length > 0) sb.Append('\n');
+            sb.Append(line);
+        }
+        return sb.ToString();
+    }
+
+    private static bool ContainsCjkChar(string text)
+    {
+        for (int i = 0; i < text.Length; i++)
+        {
+            char ch = text[i];
+            if (ch >= '\u4E00' && ch <= '\u9FFF') return true;
+        }
+        return false;
     }
 
     /// <summary>

@@ -228,6 +228,25 @@ internal sealed class AdvisorCardEnchantmentsDto
     public List<AdvisorCardEnchantmentEntryDto> Enchantments = new();
 }
 
+internal sealed class AdvisorEncounterChoiceDto
+{
+    public string Title = string.Empty;
+    public string Description = string.Empty;
+}
+
+internal sealed class AdvisorEncounterPreviewDto
+{
+    public bool Ok;
+    public bool Supported;
+    public string TemplateId = string.Empty;
+    public string Title = string.Empty;
+    public string Description = string.Empty;
+    public List<string> Rules = new();
+    public List<AdvisorEncounterChoiceDto> Choices = new();
+    public int TotalChoices;
+    public bool HasDynamicPool;
+}
+
 internal sealed class AdvisorPreviewResponseDto
 {
     public bool Ok;
@@ -724,6 +743,63 @@ internal static class AdvisorHudCore
                         Summary = summary,
                     });
                 }
+            }
+            return dto;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static AdvisorEncounterPreviewDto ParseEncounterPreviewJson(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            var root = JObject.Parse(json);
+            var dto = new AdvisorEncounterPreviewDto
+            {
+                Ok = ReadBool(root, "ok", "Ok"),
+                Supported = ReadBool(root, "supported", "Supported"),
+                TemplateId = ReadStr(root, "templateId", "TemplateId"),
+                Title = ReadStr(root, "title", "Title"),
+                Description = ReadStr(root, "description", "Description"),
+                TotalChoices = ReadInt(root, "totalChoices", "TotalChoices"),
+                HasDynamicPool = ReadBool(root, "hasDynamicPool", "HasDynamicPool"),
+            };
+
+            if ((root["rules"] ?? root["Rules"]) is JArray rArr)
+            {
+                for (int i = 0; i < rArr.Count; i++)
+                {
+                    string rule = rArr[i]?.ToString()?.Trim();
+                    if (!string.IsNullOrEmpty(rule))
+                    {
+                        dto.Rules.Add(rule);
+                    }
+                }
+            }
+
+            if ((root["choices"] ?? root["Choices"]) is JArray cArr)
+            {
+                for (int i = 0; i < cArr.Count; i++)
+                {
+                    if (cArr[i] is not JObject cObj) continue;
+                    string title = ReadStr(cObj, "title", "Title").Trim();
+                    string desc = ReadStr(cObj, "description", "Description").Trim();
+                    if (title.Length == 0 && desc.Length == 0) continue;
+                    dto.Choices.Add(new AdvisorEncounterChoiceDto
+                    {
+                        Title = title,
+                        Description = desc,
+                    });
+                }
+            }
+
+            if (dto.TotalChoices < dto.Choices.Count)
+            {
+                dto.TotalChoices = dto.Choices.Count;
             }
             return dto;
         }
@@ -1597,10 +1673,12 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private static PropertyInfo _cardCtrlCardDataProp;
     private static PropertyInfo _cardCtrlAnyDraggingProp;
+    private static PropertyInfo _cardCtrlIsVisibleProp;
     private static Type _cardPreviewBaseType;
 
     private static Type _encounterCtrlType;
     private static FieldInfo _encounterPortraitField;
+    private static PropertyInfo _encounterIsHeroPortraitProp;
 
     private static PropertyInfo _boardMgrInstanceProp;
     private static PropertyInfo _boardMgrStorageMovingProp;
@@ -1612,6 +1690,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private static MethodInfo _tooltipParentHasLockedMethod;
     private static PropertyInfo _tooltipParentIsVisibleProp;
     private static PropertyInfo _tooltipParentIsDisplayedProp;
+    private static FieldInfo _tooltipParentCardCtrlField;
 
     private static PropertyInfo _tooltipCurrentCardProp;
     private static PropertyInfo _tooltipCanvasContentRtProp;
@@ -1785,6 +1864,28 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private GameObject _enchantmentDrawerGo;
     private TextMeshProUGUI _enchantmentDrawerTitleText;
     private TextMeshProUGUI _enchantmentDrawerBodyText;
+
+    // 4c. 右侧非战斗事件预览面板（按 templateId 内存缓存零延迟切换，自动避让右侧 F8/F5 贴边栏与右下战斗计时条）
+    private readonly Dictionary<string, AdvisorEncounterPreviewDto> _encounterPreviewCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _encounterPreviewInFlight = new(StringComparer.OrdinalIgnoreCase);
+    private WeakReference<Component> _selectedEncounterRef;
+    private string _selectedEncounterTemplateId = string.Empty;
+    private string _encounterDismissedTemplateId = string.Empty;
+    private bool _encounterCardHovered;
+    private bool _encounterPreviewPanelHovered;
+    private float _encounterExitHideDeadline;
+    private volatile AdvisorEncounterPreviewDto _activeEncounterPreview;
+    private volatile bool _encounterPreviewDirty;
+    private string _lastRenderedEncounterPreviewKey = string.Empty;
+    private GameObject _encounterPreviewGo;
+    private RectTransform _encounterPreviewRt;
+    private TextMeshProUGUI _encounterPreviewTitleText;
+    private TextMeshProUGUI _encounterPreviewDescText;
+    private TextMeshProUGUI _encounterPreviewRulesText;
+    private TextMeshProUGUI _encounterPreviewChoicesHeaderText;
+    private NativeUguiFactory.ScrollViewHandle _encounterPreviewScroll;
+    private LayoutElement _encounterPreviewScrollLayout;
+    private TextMeshProUGUI _encounterPreviewFooterText;
 
     // 5. 原生 Tooltip 底部挂载行追踪（OnDisable 彻底销毁）
     private static int _inTooltipResetDepth;
@@ -2123,6 +2224,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             _cardCtrlCardDataProp = cardCtrlType.GetProperty("CardData", anyInst);
             _cardCtrlAnyDraggingProp = cardCtrlType.GetProperty("IsAnyCardDragging", anyStatic);
+            _cardCtrlIsVisibleProp = cardCtrlType.GetProperty("IsCardVisible", anyInst);
             _getCardAnyDragging = CompileStaticBoolGetter(_cardCtrlAnyDraggingProp);
         }
 
@@ -2133,6 +2235,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         if (encounterCtrlType != null)
         {
             _encounterPortraitField = encounterCtrlType.GetField("portrait", anyInst);
+            _encounterIsHeroPortraitProp = encounterCtrlType.GetProperty("IsHeroPortrait", anyInst);
         }
 
         Type boardMgrType = GameInspector.FindTypeSafe("BoardManager");
@@ -2161,6 +2264,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _callTooltipParentHasLocked = CompileInstanceNoArgBoolCall(tooltipParentType, _tooltipParentHasLockedMethod);
             _tooltipParentIsVisibleProp = tooltipParentType.GetProperty("IsPrimaryTooltipVisible", anyInst);
             _tooltipParentIsDisplayedProp = tooltipParentType.GetProperty("IsPrimaryTooltipDisplayed", anyInst);
+            _tooltipParentCardCtrlField = tooltipParentType.GetField("_cardTooltipController", anyInst);
             _getTooltipParentIsVisible = CompileInstanceBoolGetter(tooltipParentType, _tooltipParentIsVisibleProp);
             _getTooltipParentIsDisplayed = CompileInstanceBoolGetter(tooltipParentType, _tooltipParentIsDisplayedProp);
         }
@@ -2449,6 +2553,12 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             {
                 _lastAuthGeneration = authGen;
                 _lastServerBase = srvBase;
+                lock (_asyncLock)
+                {
+                    _encounterPreviewCache.Clear();
+                    _encounterPreviewInFlight.Clear();
+                }
+                ClearEncounterPreviewState();
                 RestartSseSubscription();
                 TriggerStatePollAsync();
             }
@@ -2473,6 +2583,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         // S029：仅在背包开合/进战边沿清理失配预览（防止未触发 OnPointerExit 致关背包残留背包预览或开背包残留商店预览，0 新增轮询）
         if (enteredCombatEdge)
         {
+            ClearEncounterPreviewState();
             if (_hoverSm.HasHover || _activePreview != null)
             {
                 _hoverSm.Clear();
@@ -2481,6 +2592,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         }
         else if (storageToggled)
         {
+            if (storageOpen) ClearEncounterPreviewState();
             var curPrev = _activePreview;
             bool activeIsStash = curPrev != null
                 && string.Equals(curPrev.CandidateType, "StashItem", StringComparison.OrdinalIgnoreCase);
@@ -2560,12 +2672,18 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _enchantmentDirty = false;
             ApplyActiveEnchantmentPreviewToUi();
         }
+        if (_encounterPreviewDirty)
+        {
+            _encounterPreviewDirty = false;
+            ApplyEncounterPreviewToUi();
+        }
 
-        // 10. 更新世界投影锚点（野怪徽标 & LKI 背包提醒）与右下角战斗计时/倍速/暂停控制栏
+        // 10. 更新世界投影锚点（野怪徽标 & LKI 背包提醒）、右侧事件预览面板与右下角战斗计时/倍速/暂停控制栏
         bool tooltipLocked = HasAnyLockedTooltipControllersSafe();
         bool anyTooltipOpen = tooltipLocked || IsPrimaryTooltipOpenSafe();
         UpdateCurvePanelVisibility();
         UpdateWorldAnchoredOverlays(storageOpen, inCombat, inPostCombat, tooltipLocked, anyTooltipOpen);
+        TickEncounterPreviewPanel(nowUnscaled, storageOpen, inCombat, inPostCombat, tooltipLocked);
         TickCombatControlPanel(inCombat, tooltipLocked);
     }
 
@@ -2599,6 +2717,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _monsterMoreInFlight.Clear();
             _monsterMoreInFlightCount = 0;
             _enchantmentInFlight.Clear();
+            _encounterPreviewInFlight.Clear();
+            _encounterPreviewCache.Clear();
         }
         _sseConnected = false;
         _latestState = null;
@@ -2607,6 +2727,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         _enchantmentDirty = false;
         _lastEnchantmentQueryKey = string.Empty;
         _enchantmentCache.Clear();
+        ClearEncounterPreviewState();
+        _encounterDismissedTemplateId = string.Empty;
         _lastObservedStateObj = null;
         _lastObservedStateNameInt = int.MinValue;
         _hasStashAnchoredPos = false;
@@ -2925,10 +3047,22 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void HandleCardHoverEnter(object ctrlObj, bool isSkillProxy)
     {
-        if (!_wasInRun || !IsHudMasterEnabled() || !IsHoverPreviewFeatureEnabled()) return;
-        if (IsAnyCardDragging() || HasAnyLockedTooltipControllersSafe()) return;
+        if (!_wasInRun || !IsHudMasterEnabled()) return;
         if (ctrlObj is not Component ctrlComp || !ctrlComp || !ctrlComp.gameObject || !ctrlComp.gameObject.activeInHierarchy) return;
         if (_cardPreviewBaseType != null && _cardPreviewBaseType.IsInstanceOfType(ctrlComp)) return;
+
+        // 非战斗事件预览采集（复用既有 CardController.OnPointerEnter 钩子，0 新增 Hook 冲突；选中其他卡立即隐藏）
+        if (!isSkillProxy && _encounterCtrlType != null && _encounterCtrlType.IsInstanceOfType(ctrlComp))
+        {
+            HandleEncounterHoverEnter(ctrlComp);
+        }
+        else
+        {
+            ClearEncounterPreviewState();
+        }
+
+        if (!IsHoverPreviewFeatureEnabled()) return;
+        if (IsAnyCardDragging() || HasAnyLockedTooltipControllersSafe()) return;
 
         object cardObj = isSkillProxy
             ? ReadSkillProxyCard(ctrlObj)
@@ -3019,6 +3153,11 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private void HandleCardHoverExit(object ctrlObj, bool isSkillProxy)
     {
         if (ctrlObj is not Component ctrlComp || !ctrlComp) return;
+        if (!isSkillProxy && _encounterCtrlType != null && _encounterCtrlType.IsInstanceOfType(ctrlComp))
+        {
+            HandleEncounterHoverExit(ctrlComp);
+        }
+
         object cardObj = isSkillProxy
             ? ReadSkillProxyCard(ctrlObj)
             : ReadCardControllerCardData(ctrlObj);
@@ -3488,6 +3627,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         BuildStashDigestHud(_hudCanvas.transform);
         BuildCombatControlPanelHud(_hudCanvas.transform);
         BuildCurvePanelHud(_hudCanvas.transform);
+        BuildEncounterPreviewHud(_hudCanvas.transform);
         SetAllHudVisibility(false);
     }
 
@@ -3536,6 +3676,16 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             _enchantmentDrawerBodyText = null;
             _chipTooltipToggleBtn = null;
             _chipEnchantToggleBtn = null;
+            _encounterPreviewGo = null;
+            _encounterPreviewRt = null;
+            _encounterPreviewTitleText = null;
+            _encounterPreviewDescText = null;
+            _encounterPreviewRulesText = null;
+            _encounterPreviewChoicesHeaderText = null;
+            _encounterPreviewScroll = null;
+            _encounterPreviewScrollLayout = null;
+            _encounterPreviewFooterText = null;
+            _lastRenderedEncounterPreviewKey = string.Empty;
         }
 
         Array.Clear(_monsterBadges, 0, _monsterBadges.Length);
@@ -4556,6 +4706,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         if (_curvePanelGo != null && _curvePanelGo.activeSelf != visible) _curvePanelGo.SetActive(visible);
         if (_stashDigestGo != null && _stashDigestGo.activeSelf != visible) _stashDigestGo.SetActive(visible);
         if (_combatControlGo != null && _combatControlGo.activeSelf != visible) _combatControlGo.SetActive(visible);
+        if (!visible && _encounterPreviewGo != null && _encounterPreviewGo.activeSelf) _encounterPreviewGo.SetActive(false);
         for (int i = 0; i < _monsterBadges.Length; i++)
         {
             if (_monsterBadges[i]?.Root != null && _monsterBadges[i].Root.activeSelf != visible)
@@ -5025,6 +5176,606 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             LayoutRebuilder.MarkLayoutForRebuild(_curvePanelRt);
         }
+    }
+
+    // ── UI ④.5：右侧非战斗事件预览面板（大盗扎暖棕描金风格 + 内存缓存零延迟切换）──
+
+    private void BuildEncounterPreviewHud(Transform parent)
+    {
+        _encounterPreviewGo = _ui.CreateCard(
+            "AdvisorEncounterPreviewPanel",
+            parent,
+            NativeUguiFactory.ColPanelBg,
+            NativeUguiFactory.ColGold,
+            padH: 10,
+            padV: 8,
+            spacing: 6f);
+        _encounterPreviewRt = (RectTransform)_encounterPreviewGo.transform;
+        _encounterPreviewRt.anchorMin = new Vector2(1f, 0.5f);
+        _encounterPreviewRt.anchorMax = new Vector2(1f, 0.5f);
+        _encounterPreviewRt.pivot = new Vector2(1f, 0.5f);
+        _encounterPreviewRt.sizeDelta = new Vector2(316f, 360f);
+
+        var rootVlg = _encounterPreviewGo.GetComponent<VerticalLayoutGroup>();
+        if (rootVlg != null)
+        {
+            rootVlg.childControlWidth = true;
+            rootVlg.childControlHeight = true;
+            rootVlg.childForceExpandWidth = true;
+            rootVlg.childForceExpandHeight = false;
+        }
+
+        var panelHover = _encounterPreviewGo.AddComponent<MonsterBadgePopoverTrigger>();
+        panelHover.OnHoverChanged = hovered =>
+        {
+            _encounterPreviewPanelHovered = hovered;
+            if (!hovered && !_encounterCardHovered && !IsTrackedEncounterTooltipLocked())
+            {
+                _encounterExitHideDeadline = Time.unscaledTime + 0.12f;
+            }
+        };
+
+        // 1. 顶栏：事件标题 + × 关闭按钮
+        var hdrBox = _ui.CreateBox("HeaderBar", _encounterPreviewGo.transform, NativeUguiFactory.ColHeaderBg, rounded: true, raycastTarget: true);
+        var hdrHlg = hdrBox.AddComponent<HorizontalLayoutGroup>();
+        hdrHlg.padding = new RectOffset(8, 6, 5, 5);
+        hdrHlg.spacing = 6f;
+        hdrHlg.childAlignment = TextAnchor.MiddleLeft;
+        hdrHlg.childControlWidth = true;
+        hdrHlg.childControlHeight = true;
+        hdrHlg.childForceExpandWidth = false;
+        hdrHlg.childForceExpandHeight = false;
+        NativeUguiFactory.SetLayout(hdrBox, minH: 30f);
+
+        _encounterPreviewTitleText = _ui.CreateText(
+            "Title",
+            hdrBox.transform,
+            "事件预览",
+            14f,
+            NativeUguiFactory.ColGold,
+            FontStyles.Bold,
+            TextAlignmentOptions.MidlineLeft,
+            wrap: true);
+        NativeUguiFactory.SetLayout(_encounterPreviewTitleText.gameObject, flexW: 1f, minH: 22f);
+
+        var closeBtn = _ui.CreateButton(
+            "BtnCloseEncounterPreview",
+            hdrBox.transform,
+            "×",
+            14f,
+            NativeUguiFactory.ColBtnNormal,
+            NativeUguiFactory.ColDangerBg,
+            NativeUguiFactory.ColCream,
+            DismissCurrentEncounterPreview,
+            borderColor: NativeUguiFactory.ColGoldDim,
+            fontStyle: FontStyles.Bold,
+            padH: 4,
+            padV: 0);
+        NativeUguiFactory.SetLayout(closeBtn.Root, minW: 24f, prefW: 24f, minH: 24f, prefH: 24f);
+
+        // 2. 事件简介
+        _encounterPreviewDescText = _ui.CreateText(
+            "Description",
+            _encounterPreviewGo.transform,
+            "",
+            12f,
+            NativeUguiFactory.ColCream,
+            FontStyles.Normal,
+            TextAlignmentOptions.TopLeft,
+            wrap: true);
+        _encounterPreviewDescText.gameObject.SetActive(false);
+
+        // 3. 浅绿规则行
+        _encounterPreviewRulesText = _ui.CreateText(
+            "Rules",
+            _encounterPreviewGo.transform,
+            "",
+            11.5f,
+            new Color(0.525f, 0.937f, 0.675f, 1f),
+            FontStyles.Normal,
+            TextAlignmentOptions.TopLeft,
+            wrap: true);
+        _encounterPreviewRulesText.gameObject.SetActive(false);
+
+        // 4. 可能选项分组头 + 可滚动列表
+        _encounterPreviewChoicesHeaderText = _ui.CreateText(
+            "ChoicesHeader",
+            _encounterPreviewGo.transform,
+            "可能选项",
+            11.5f,
+            NativeUguiFactory.ColGold,
+            FontStyles.Bold,
+            TextAlignmentOptions.MidlineLeft,
+            wrap: true);
+
+        _encounterPreviewScroll = _ui.CreateScrollView("EncounterChoicesScroll", _encounterPreviewGo.transform);
+        if (_encounterPreviewScroll.ScrollRect != null)
+        {
+            _encounterPreviewScroll.ScrollRect.scrollSensitivity = 28f;
+        }
+        if (_encounterPreviewScroll.Content != null)
+        {
+            var contentVlg = _encounterPreviewScroll.Content.GetComponent<VerticalLayoutGroup>();
+            if (contentVlg != null)
+            {
+                contentVlg.spacing = 5f;
+                contentVlg.padding = new RectOffset(2, 4, 2, 6);
+            }
+        }
+        _encounterPreviewScrollLayout = _encounterPreviewScroll.Root.GetComponent<LayoutElement>()
+            ?? _encounterPreviewScroll.Root.AddComponent<LayoutElement>();
+        _encounterPreviewScrollLayout.minHeight = 56f;
+        _encounterPreviewScrollLayout.preferredHeight = 200f;
+        _encounterPreviewScrollLayout.flexibleHeight = 1f;
+
+        // 5. 底部提示
+        _encounterPreviewFooterText = _ui.CreateText(
+            "Footer",
+            _encounterPreviewGo.transform,
+            "事件预览 · 以本局为准",
+            10.8f,
+            NativeUguiFactory.ColMuted,
+            FontStyles.Normal,
+            TextAlignmentOptions.MidlineRight,
+            wrap: false);
+        NativeUguiFactory.SetLayout(_encounterPreviewFooterText.gameObject, minH: 16f, prefH: 16f);
+
+        _encounterPreviewGo.SetActive(false);
+    }
+
+    private void HandleEncounterHoverEnter(Component ctrlComp)
+    {
+        if (ctrlComp == null)
+        {
+            ClearEncounterPreviewState();
+            return;
+        }
+        try
+        {
+            if (_encounterIsHeroPortraitProp?.GetValue(ctrlComp) is bool isHero && isHero)
+            {
+                ClearEncounterPreviewState();
+                return;
+            }
+
+            object cardObj = ReadCardControllerCardData(ctrlComp);
+            if (cardObj == null)
+            {
+                ClearEncounterPreviewState();
+                return;
+            }
+
+            object typeVal = GameInspector.GetMember(cardObj, "Type");
+            bool isSupportedType = typeVal is ECardType ct
+                ? (ct == ECardType.EventEncounter || ct == ECardType.PedestalEncounter)
+                : (string.Equals(typeVal?.ToString(), "EventEncounter", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(typeVal?.ToString(), "PedestalEncounter", StringComparison.OrdinalIgnoreCase));
+            if (!isSupportedType)
+            {
+                ClearEncounterPreviewState();
+                return;
+            }
+
+            string rawTpl = GameInspector.GetMember(cardObj, "TemplateId")?.ToString()?.Trim();
+            if (!Guid.TryParse(rawTpl, out Guid tplGuid) || tplGuid == Guid.Empty)
+            {
+                ClearEncounterPreviewState();
+                return;
+            }
+            string templateId = tplGuid.ToString("D").ToLowerInvariant();
+
+            _selectedEncounterRef = new WeakReference<Component>(ctrlComp);
+            _encounterCardHovered = true;
+            _encounterExitHideDeadline = 0f;
+            _encounterDismissedTemplateId = string.Empty;
+
+            if (!string.Equals(_selectedEncounterTemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+            {
+                _selectedEncounterTemplateId = templateId;
+                _activeEncounterPreview = null;
+                _encounterPreviewDirty = true;
+            }
+
+            AdvisorEncounterPreviewDto cached = null;
+            lock (_asyncLock)
+            {
+                _encounterPreviewCache.TryGetValue(templateId, out cached);
+            }
+            if (cached != null)
+            {
+                _activeEncounterPreview = cached;
+                _encounterPreviewDirty = true;
+                return;
+            }
+
+            FetchEncounterPreviewAsync(templateId);
+        }
+        catch (Exception ex)
+        {
+            DiagLog.SwallowOnce("CombatAdvisorHud.HandleEncounterHoverEnter", ex);
+        }
+    }
+
+    private void HandleEncounterHoverExit(Component ctrlComp)
+    {
+        if (ctrlComp == null || string.IsNullOrEmpty(_selectedEncounterTemplateId)) return;
+        if (_selectedEncounterRef != null && _selectedEncounterRef.TryGetTarget(out Component tracked) && tracked != null && !ReferenceEquals(tracked, ctrlComp))
+        {
+            return;
+        }
+        _encounterCardHovered = false;
+        _encounterExitHideDeadline = Time.unscaledTime + 0.22f;
+    }
+
+    private void DismissCurrentEncounterPreview()
+    {
+        _encounterDismissedTemplateId = _selectedEncounterTemplateId ?? string.Empty;
+        _encounterPreviewPanelHovered = false;
+        _encounterCardHovered = false;
+        if (_encounterPreviewGo != null && _encounterPreviewGo.activeSelf)
+        {
+            _encounterPreviewGo.SetActive(false);
+        }
+    }
+
+    private void ClearEncounterPreviewState()
+    {
+        _selectedEncounterRef = null;
+        _selectedEncounterTemplateId = string.Empty;
+        _encounterCardHovered = false;
+        _encounterPreviewPanelHovered = false;
+        _encounterExitHideDeadline = 0f;
+        _activeEncounterPreview = null;
+        _encounterPreviewDirty = false;
+        if (_encounterPreviewGo != null && _encounterPreviewGo.activeSelf)
+        {
+            _encounterPreviewGo.SetActive(false);
+        }
+    }
+
+    private void FetchEncounterPreviewAsync(string templateId)
+    {
+        if (!_moduleActive || string.IsNullOrWhiteSpace(templateId)) return;
+
+        CancellationToken token;
+        lock (_asyncLock)
+        {
+            if (_moduleCts == null || _moduleCts.IsCancellationRequested) return;
+            if (!_encounterPreviewInFlight.Add(templateId)) return;
+            token = _moduleCts.Token;
+        }
+
+        string queryPath = $"/api/advisor/encounter-preview?templateId={Uri.EscapeDataString(templateId)}";
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var resp = await NameAuth.GetJsonAsync(queryPath, token).ConfigureAwait(false);
+                if (!token.IsCancellationRequested && resp.Ok && !string.IsNullOrWhiteSpace(resp.Body))
+                {
+                    var parsed = AdvisorHudCore.ParseEncounterPreviewJson(resp.Body);
+                    if (parsed != null && parsed.Ok)
+                    {
+                        if (string.IsNullOrWhiteSpace(parsed.TemplateId))
+                        {
+                            parsed.TemplateId = templateId;
+                        }
+                        lock (_asyncLock)
+                        {
+                            if (_encounterPreviewCache.Count >= 128)
+                            {
+                                _encounterPreviewCache.Clear();
+                            }
+                            _encounterPreviewCache[templateId] = parsed;
+                        }
+                        if (string.Equals(_selectedEncounterTemplateId, templateId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _activeEncounterPreview = parsed;
+                            _encounterPreviewDirty = true;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                DiagLog.SwallowOnce("CombatAdvisorHud.EncounterPreview", ex);
+            }
+            finally
+            {
+                lock (_asyncLock)
+                {
+                    _encounterPreviewInFlight.Remove(templateId);
+                }
+            }
+        }, token);
+    }
+
+    private void ApplyEncounterPreviewToUi()
+    {
+        if (_encounterPreviewGo == null || _encounterPreviewScroll?.Content == null) return;
+
+        var dto = _activeEncounterPreview;
+        if (dto == null || !dto.Ok || !dto.Supported)
+        {
+            if (_encounterPreviewGo.activeSelf) _encounterPreviewGo.SetActive(false);
+            return;
+        }
+
+        string renderKey = $"{dto.TemplateId}|{dto.Title}|{dto.Choices.Count}|{dto.TotalChoices}|{dto.HasDynamicPool}";
+        if (!string.Equals(_lastRenderedEncounterPreviewKey, renderKey, StringComparison.Ordinal))
+        {
+            _lastRenderedEncounterPreviewKey = renderKey;
+
+            if (_encounterPreviewTitleText != null)
+            {
+                _encounterPreviewTitleText.text = string.IsNullOrWhiteSpace(dto.Title) ? "事件预览" : dto.Title.Trim();
+            }
+
+            if (_encounterPreviewDescText != null)
+            {
+                bool hasDesc = !string.IsNullOrWhiteSpace(dto.Description);
+                _encounterPreviewDescText.gameObject.SetActive(hasDesc);
+                if (hasDesc) _encounterPreviewDescText.text = dto.Description.Trim();
+            }
+
+            if (_encounterPreviewRulesText != null)
+            {
+                bool hasRules = dto.Rules != null && dto.Rules.Count > 0;
+                _encounterPreviewRulesText.gameObject.SetActive(hasRules);
+                if (hasRules) _encounterPreviewRulesText.text = string.Join("  ·  ", dto.Rules);
+            }
+
+            if (_encounterPreviewChoicesHeaderText != null)
+            {
+                int shown = dto.Choices?.Count ?? 0;
+                int total = Math.Max(shown, dto.TotalChoices);
+                string hdr = total > shown
+                    ? $"可能选项（显示前 {shown} / 共 {total} 项）"
+                    : (shown > 0 ? $"可能选项（{shown}）" : "可能选项");
+                if (dto.HasDynamicPool) hdr += " · 含随机池";
+                _encounterPreviewChoicesHeaderText.text = hdr;
+            }
+
+            Transform content = _encounterPreviewScroll.Content;
+            for (int i = content.childCount - 1; i >= 0; i--)
+            {
+                UnityEngine.Object.Destroy(content.GetChild(i).gameObject);
+            }
+
+            if (dto.Choices != null && dto.Choices.Count > 0)
+            {
+                Color itemBorder = new Color(NativeUguiFactory.ColGoldDim.r, NativeUguiFactory.ColGoldDim.g, NativeUguiFactory.ColGoldDim.b, 0.55f);
+                for (int i = 0; i < dto.Choices.Count; i++)
+                {
+                    var ch = dto.Choices[i];
+                    if (ch == null) continue;
+                    var itemCard = _ui.CreateCard(
+                        "Choice_" + i,
+                        content,
+                        NativeUguiFactory.ColSubCardBg,
+                        itemBorder,
+                        padH: 8,
+                        padV: 5,
+                        spacing: 2f);
+                    if (!string.IsNullOrWhiteSpace(ch.Title))
+                    {
+                        _ui.CreateText(
+                            "Title",
+                            itemCard.transform,
+                            ch.Title,
+                            12f,
+                            NativeUguiFactory.ColGold,
+                            FontStyles.Bold,
+                            TextAlignmentOptions.TopLeft,
+                            wrap: true);
+                    }
+                    if (!string.IsNullOrWhiteSpace(ch.Description))
+                    {
+                        _ui.CreateText(
+                            "Desc",
+                            itemCard.transform,
+                            ch.Description,
+                            11.2f,
+                            NativeUguiFactory.ColCream,
+                            FontStyles.Normal,
+                            TextAlignmentOptions.TopLeft,
+                            wrap: true);
+                    }
+                }
+            }
+            else
+            {
+                string emptyHint = dto.HasDynamicPool
+                    ? "该事件选项会按本局进度动态生成。"
+                    : "暂无可提前展示的固定选项。";
+                _ui.CreateText("EmptyHint", content, emptyHint, 11.5f, NativeUguiFactory.ColMuted, FontStyles.Normal, TextAlignmentOptions.TopLeft, wrap: true);
+            }
+
+            if (_encounterPreviewScroll.ScrollRect != null)
+            {
+                _encounterPreviewScroll.ScrollRect.verticalNormalizedPosition = 1f;
+            }
+            LayoutRebuilder.ForceRebuildLayoutImmediate(_encounterPreviewScroll.Content);
+        }
+
+        ApplyEncounterPreviewLayout(dto);
+    }
+
+    private void ApplyEncounterPreviewLayout(AdvisorEncounterPreviewDto dto)
+    {
+        if (_encounterPreviewRt == null) return;
+
+        float canvasW = _canvasRt != null && _canvasRt.rect.width > 200f ? _canvasRt.rect.width : 1920f;
+        float canvasH = _canvasRt != null && _canvasRt.rect.height > 200f ? _canvasRt.rect.height : 1080f;
+
+        bool f8DockedRight = !string.Equals(BazaarLauncherPlugin.HudDockSide?.Value, "Left", StringComparison.OrdinalIgnoreCase);
+        float rightMargin = f8DockedRight ? (HudEdgeDockMath.TuckedWidth + 14f) : 16f;
+        const float topReserve = 84f;
+        const float bottomReserve = 108f; // 完整避让右下角战斗计时/倍速控制栏
+
+        float panelW = Mathf.Clamp(canvasW * 0.21f, 276f, 336f);
+        float maxPanelH = Mathf.Clamp(canvasH - topReserve - bottomReserve, 240f, 540f);
+
+        int choiceCount = dto?.Choices?.Count ?? 0;
+        float estChoicesH = choiceCount > 0 ? Mathf.Clamp(choiceCount * 58f + 12f, 68f, maxPanelH - 140f) : 44f;
+        if (_encounterPreviewScrollLayout != null)
+        {
+            _encounterPreviewScrollLayout.preferredHeight = estChoicesH;
+        }
+
+        float estHeaderAndMetaH = 92f
+            + (dto != null && !string.IsNullOrWhiteSpace(dto.Description) ? 40f : 0f)
+            + (dto != null && dto.Rules != null && dto.Rules.Count > 0 ? 26f : 0f);
+        float panelH = Mathf.Clamp(estHeaderAndMetaH + estChoicesH, 176f, maxPanelH);
+        float centerY = (bottomReserve - topReserve) * 0.5f;
+
+        Vector2 wantSize = new Vector2(panelW, panelH);
+        Vector2 wantPos = new Vector2(-rightMargin, centerY);
+        if ((_encounterPreviewRt.sizeDelta - wantSize).sqrMagnitude > 0.5f)
+        {
+            _encounterPreviewRt.sizeDelta = wantSize;
+        }
+        if ((_encounterPreviewRt.anchoredPosition - wantPos).sqrMagnitude > 0.5f)
+        {
+            _encounterPreviewRt.anchoredPosition = wantPos;
+        }
+    }
+
+    private void TickEncounterPreviewPanel(
+        float nowUnscaled,
+        bool storageOpen,
+        bool inCombat,
+        bool inPostCombat,
+        bool tooltipLocked)
+    {
+        if (_encounterPreviewGo == null) return;
+        if (string.IsNullOrEmpty(_selectedEncounterTemplateId))
+        {
+            if (_encounterPreviewGo.activeSelf) _encounterPreviewGo.SetActive(false);
+            return;
+        }
+
+        bool modalOpen = ReadIsModalOverlayBlockingWorldOverlays()
+            || (CustomGameplayUI.Instance != null
+                && (CustomGameplayUI.Instance.IsModalPanelOpen || CustomGameplayUI.Instance.IsSkillOverviewOpen));
+        bool stateBlocked = IsRunStateBlockingEncounterPreview(_lastObservedStateObj ?? ReadDataCurrentStateObj());
+        bool lockedOtherTooltip = tooltipLocked && !IsTrackedEncounterTooltipLocked();
+
+        if (!_wasInRun
+            || !IsHudMasterEnabled()
+            || storageOpen
+            || inCombat
+            || inPostCombat
+            || ReadIsStorageMoving()
+            || modalOpen
+            || stateBlocked
+            || lockedOtherTooltip
+            || IsAnyCardDragging())
+        {
+            ClearEncounterPreviewState();
+            return;
+        }
+
+        // 校验被追踪的 EncounterController 仍存活、可见且未换绑
+        Component trackedComp = null;
+        if (_selectedEncounterRef == null || !_selectedEncounterRef.TryGetTarget(out trackedComp) || !trackedComp || !trackedComp.gameObject || !trackedComp.gameObject.activeInHierarchy)
+        {
+            ClearEncounterPreviewState();
+            return;
+        }
+        try
+        {
+            if (_cardCtrlIsVisibleProp != null && _cardCtrlIsVisibleProp.GetValue(trackedComp) is bool vis && !vis)
+            {
+                ClearEncounterPreviewState();
+                return;
+            }
+            object curCard = ReadCardControllerCardData(trackedComp);
+            string curTplRaw = curCard != null ? GameInspector.GetMember(curCard, "TemplateId")?.ToString()?.Trim() : null;
+            if (!Guid.TryParse(curTplRaw, out Guid curGuid)
+                || !string.Equals(curGuid.ToString("D"), _selectedEncounterTemplateId, StringComparison.OrdinalIgnoreCase))
+            {
+                ClearEncounterPreviewState();
+                return;
+            }
+        }
+        catch
+        {
+            ClearEncounterPreviewState();
+            return;
+        }
+
+        if (string.Equals(_selectedEncounterTemplateId, _encounterDismissedTemplateId, StringComparison.OrdinalIgnoreCase))
+        {
+            if (_encounterPreviewGo.activeSelf) _encounterPreviewGo.SetActive(false);
+            return;
+        }
+
+        if (!_encounterCardHovered && !_encounterPreviewPanelHovered && !IsTrackedEncounterTooltipLocked())
+        {
+            if (nowUnscaled >= _encounterExitHideDeadline)
+            {
+                ClearEncounterPreviewState();
+                return;
+            }
+        }
+
+        var dto = _activeEncounterPreview;
+        bool canShow = dto != null
+            && dto.Ok
+            && dto.Supported
+            && (string.IsNullOrWhiteSpace(dto.TemplateId)
+                || string.Equals(dto.TemplateId.Trim(), _selectedEncounterTemplateId, StringComparison.OrdinalIgnoreCase));
+
+        if (_encounterPreviewGo.activeSelf != canShow)
+        {
+            _encounterPreviewGo.SetActive(canShow);
+        }
+        if (canShow)
+        {
+            ApplyEncounterPreviewLayout(dto);
+        }
+    }
+
+    private bool IsTrackedEncounterTooltipLocked()
+    {
+        if (string.IsNullOrEmpty(_selectedEncounterTemplateId)) return false;
+        try
+        {
+            object parent = _getDataTooltipParent != null
+                ? _getDataTooltipParent()
+                : _dataTooltipParentProp?.GetValue(null);
+            if (parent == null || (parent is UnityEngine.Object puo && !puo)) return false;
+            object primaryCtrl = _tooltipParentCardCtrlField?.GetValue(parent);
+            if (primaryCtrl is not Component ctrlComp || !ctrlComp || !IsTooltipControllerLocked(ctrlComp))
+            {
+                return false;
+            }
+            object cardObj = ReadTooltipCurrentCard(ctrlComp);
+            if (cardObj == null) return false;
+            string tplRaw = GameInspector.GetMember(cardObj, "TemplateId")?.ToString()?.Trim();
+            return Guid.TryParse(tplRaw, out Guid g)
+                && string.Equals(g.ToString("D"), _selectedEncounterTemplateId, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsRunStateBlockingEncounterPreview(object curState)
+    {
+        if (curState == null) return true;
+        string name = curState.GetType().Name;
+        return name.IndexOf("Combat", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Replay", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("EndOfRun", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Victory", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Defeat", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Recap", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Menu", StringComparison.OrdinalIgnoreCase) >= 0
+            || name.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     // ── 世界坐标投影更新（野怪徽标 & LKI 背包提醒胶囊）────────────────────────

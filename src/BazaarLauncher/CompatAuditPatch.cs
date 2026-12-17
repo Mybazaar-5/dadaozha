@@ -211,6 +211,9 @@ internal static partial class CompatAuditPatch
         ["w5SceneUnloadNreGuarded"] = Volatile.Read(ref _w5SceneUnloadNreGuardedCount),
         ["w5FusionAbortedOnCombat"] = Volatile.Read(ref _w5FusionAbortedOnCombatCount),
         ["w5MovedHandReactivated"] = Volatile.Read(ref _w5MovedHandReactivatedCount),
+        ["w5MovedClosedStashHidden"] = Volatile.Read(ref _w5MovedClosedStashHiddenCount),
+        ["legendTooltipDeduped"] = Volatile.Read(ref _legendTooltipDedupedCount),
+        ["legendSecondaryTrayCleared"] = Volatile.Read(ref _legendSecondaryTrayClearedCount),
         ["w5EncounterPortraitRecovered"] = Volatile.Read(ref _w5EncounterPortraitRecoveredCount),
         ["heroSwitchGuardRecovered"] = Volatile.Read(ref _heroSwitchGuardRecoveredCount),
         ["levelUpStashGuardRecovered"] = Volatile.Read(ref _levelUpStashGuardRecoveredCount),
@@ -364,6 +367,7 @@ internal static partial class CompatAuditPatch
         PatchGameSimHandler(patcher);
         PatchSkillPresentationManager(patcher);
         PatchCardTooltipCooldownGuard(patcher);
+        PatchLegendTooltipFix(patcher);
         PatchCardQuestGroupData(patcher);
         PatchHealthBarRewardController(patcher);
         PatchResumeAndEndOfRunControllers(patcher);

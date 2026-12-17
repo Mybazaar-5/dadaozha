@@ -813,6 +813,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static MethodInfo _cardShowMethod;
     private static MethodInfo _cardSetDestroyPosMethod;
     private static PropertyInfo _cardAnimatorProp;
+    private static PropertyInfo _cardIsVisibleProp;
     private static PropertyInfo _itemCardDataProp;
     private static PropertyInfo _itemVfxCtrlProp;
     private static MethodInfo _vfxUpdateHeatedMethod;
@@ -820,7 +821,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static MethodInfo _skillResetPosMethod;
     private static MethodInfo _skillResetRigMethod;
     private static MethodInfo _skillShowVfxMethod;
-    private static int _cardFaceUpHash = Animator.StringToHash("CardFaceUp");
+    private static int _cardFaceUpHash = Animator.StringToHash("FaceUp");
     private static bool _cardFaceUpHashResolved;
 
     // ChestSceneController
@@ -1130,6 +1131,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             _cardShowMethod ??= _cardControllerType.GetMethod("ShowCard", anyInst, null, new[] { typeof(bool) }, null);
             _cardSetDestroyPosMethod ??= _cardControllerType.GetMethod("SetCardDestroyPosition", anyInst, null, Type.EmptyTypes, null);
             _cardAnimatorProp ??= _cardControllerType.GetProperty("Animator", anyInst);
+            _cardIsVisibleProp ??= _cardControllerType.GetProperty("IsCardVisible", anyInst);
         }
 
         _dataType ??= GameInspector.FindTypeSafe("TheBazaar.Data");
@@ -2914,27 +2916,44 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 await Task.Yield();
             }
 
+            List<(object Ctrl, object CardData)> pendingFaceUp = null;
+
             for (int i = 0; i < cards.Count; i++)
             {
                 var cardCtrl = cards[i];
                 if (cardCtrl == null || (cardCtrl is UnityEngine.Object cuo && cuo == null)) continue;
 
+                bool isItemCtrl = _itemControllerType != null && _itemControllerType.IsInstanceOfType(cardCtrl);
+                object cardData = null;
+                if (isItemCtrl)
+                {
+                    try { cardData = _itemCardDataProp?.GetValue(cardCtrl); } catch { }
+                }
+
+                // 严格顺序：先 ShowCard(true) 激活视觉节点，再经 AnimatorHasBoolParam 写 FaceUp=true，最后 SetCardDestroyPosition()
+                try { _cardShowMethod?.Invoke(cardCtrl, new object[] { true }); } catch { }
                 try
                 {
-                    if (_cardAnimatorProp?.GetValue(cardCtrl) is Animator anim && AnimatorHasBoolParam(anim, _cardFaceUpHash))
+                    if (_cardAnimatorProp?.GetValue(cardCtrl) is Animator anim && anim != null)
                     {
-                        anim.SetBool(_cardFaceUpHash, true);
+                        if (AnimatorHasBoolParam(anim, _cardFaceUpHash))
+                        {
+                            anim.SetBool(_cardFaceUpHash, true);
+                        }
+                        else if (isItemCtrl && cardData != null && (!anim.isInitialized || !anim.isActiveAndEnabled))
+                        {
+                            pendingFaceUp ??= new List<(object, object)>(4);
+                            pendingFaceUp.Add((cardCtrl, cardData));
+                        }
                     }
                 }
                 catch { }
-                try { _cardShowMethod?.Invoke(cardCtrl, new object[] { true }); } catch { }
                 try { _cardSetDestroyPosMethod?.Invoke(cardCtrl, null); } catch { }
 
-                if (_itemControllerType != null && _itemControllerType.IsInstanceOfType(cardCtrl))
+                if (isItemCtrl)
                 {
                     try
                     {
-                        var cardData = _itemCardDataProp?.GetValue(cardCtrl);
                         var vfxCtrl = _itemVfxCtrlProp?.GetValue(cardCtrl);
                         if (cardData != null && vfxCtrl != null && GameInspector.GetMember(cardData, "Attributes") is IDictionary attrs)
                         {
@@ -2945,6 +2964,58 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                         }
                     }
                     catch { }
+                }
+            }
+
+            // 同帧 Animator 尚未初始化/激活的物品卡，最多等待 4 帧后补设 FaceUp=true（0 新增 Hook）
+            if (pendingFaceUp != null && pendingFaceUp.Count > 0)
+            {
+                for (int frame = 0; frame < 4 && pendingFaceUp.Count > 0; frame++)
+                {
+                    await Task.Yield();
+                    if (BazaarLauncherPlugin.SkipBoardRevealEffect?.Value != true) break;
+
+                    for (int j = pendingFaceUp.Count - 1; j >= 0; j--)
+                    {
+                        var entry = pendingFaceUp[j];
+                        if (entry.Ctrl is not UnityEngine.Object uo || uo == null)
+                        {
+                            pendingFaceUp.RemoveAt(j);
+                            continue;
+                        }
+                        try
+                        {
+                            object curData = _itemCardDataProp?.GetValue(entry.Ctrl);
+                            if (curData == null || !ReferenceEquals(curData, entry.CardData))
+                            {
+                                pendingFaceUp.RemoveAt(j);
+                                continue;
+                            }
+                            if (_cardIsVisibleProp != null && _cardIsVisibleProp.GetValue(entry.Ctrl) is bool vis && !vis)
+                            {
+                                pendingFaceUp.RemoveAt(j);
+                                continue;
+                            }
+                            if (_cardAnimatorProp?.GetValue(entry.Ctrl) is not Animator anim || anim == null)
+                            {
+                                pendingFaceUp.RemoveAt(j);
+                                continue;
+                            }
+                            if (AnimatorHasBoolParam(anim, _cardFaceUpHash))
+                            {
+                                anim.SetBool(_cardFaceUpHash, true);
+                                pendingFaceUp.RemoveAt(j);
+                            }
+                            else if (anim.isInitialized && anim.isActiveAndEnabled)
+                            {
+                                pendingFaceUp.RemoveAt(j);
+                            }
+                        }
+                        catch
+                        {
+                            pendingFaceUp.RemoveAt(j);
+                        }
+                    }
                 }
             }
         }

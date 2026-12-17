@@ -173,6 +173,10 @@ public static class CombatSimConverter
     {
         public List<(float Percent, int ThresholdHp, bool Emitted)> GoldMarkers { get; } = new();
         public List<(float Percent, int ThresholdHp, bool Emitted)> XpMarkers { get; } = new();
+        public int MaxGoldToEmit { get; set; }
+        public int MaxXpToEmit { get; set; }
+        public int GoldEmittedCount { get; set; }
+        public int XpEmittedCount { get; set; }
     }
 
     private sealed class FrameCombatantState
@@ -479,7 +483,9 @@ public static class CombatSimConverter
         Func<string, Guid?>? resolveWireTemplateGuid = null,
         Action<string, string, Guid>? onRuntimeCardTransformed = null,
         int? spawnP1MaxHp = null,
-        int? spawnP2MaxHp = null)
+        int? spawnP2MaxHp = null,
+        int? pveGoldPool = null,
+        int? pveXpPool = null)
     {
         bool effectiveIsDraw = isDrawOverride ?? result.IsDraw;
         bool playerWon = string.Equals(result.WinnerPlayerId, "player", StringComparison.OrdinalIgnoreCase);
@@ -506,8 +512,12 @@ public static class CombatSimConverter
         int frameCount = Math.Clamp((totalMs / FrameStepMs) + 1, 12, maxFrames);
 
         // 配置 PvE 血条奖励阈值（CoinRewardListener / ExperienceRewardListener 按 Ceil(pct * MaxHp) 精确匹配）
+        // 阈值节点始终按野怪满额奖池 N 做 (N + 1) 等分生成；战中发射数量严格受实际跨过节点的已得奖励数约束。
         int oppMaxHp = timeline.Count > 0 ? Math.Max(1, timeline[0].P2MaxHp) : 100;
-        var rewardTracker = BuildRewardTracker(sim, oppMaxHp, result.Player2RemainingHp, pveGoldReceived, pveXpReceived);
+        int effectiveGoldPool = pveGoldPool ?? pveGoldReceived;
+        int effectiveXpPool = pveXpPool ?? pveXpReceived;
+        var rewardTracker = BuildRewardTracker(
+            sim, oppMaxHp, effectiveGoldPool, effectiveXpPool, pveGoldReceived, pveXpReceived);
 
         // Wave 4A #5 + P1-03 + 问题 #1：首帧玩家基线默认严格对齐 firstSnap（包含 CombatSpawnSim 同步后的倍率血量 P1MaxHp/P2MaxHp），
         // 并依据 TimeMs == 0 的开战瞬发事件及海克斯/词条纯战中暴击/爆伤增量精确回推开战前基线，确保 Frame 0 准确发射属性差分。
@@ -646,6 +656,8 @@ public static class CombatSimConverter
             {
                 FinalizeFrameTransformBatches(frame, frameTransformBatches);
             }
+            // BUG-2ZDN：超密 50ms 帧纯视觉动作事件合流（仅当单帧 > 24 条时触发，100% 保留全部状态差分与结构事件）
+            CoalesceDenseFrameVisualEvents(frame.Events);
 
             // 保护客户端 DataExtensions.Update：若本帧存在 HealthAdjustments 且净额与实际 HP 差分不一致，强制携带最终 Health 校准
             if (curSnap != null && prevSnap != null)
@@ -3847,52 +3859,35 @@ public static class CombatSimConverter
     private static RewardThresholdTracker BuildRewardTracker(
         CombatSim sim,
         int oppMaxHp,
-        int oppRemHp,
-        int pveGoldReceived,
-        int pveXpReceived)
+        int pveGoldPool,
+        int pveXpPool,
+        int pveGoldEarned,
+        int pveXpEarned)
     {
         var tracker = new RewardThresholdTracker();
-        float remainingRatio = Math.Clamp(oppRemHp / (float)Math.Max(1, oppMaxHp), 0f, 1f);
+        int safeMaxHp = Math.Max(1, oppMaxHp);
 
-        void Populate(int rewardAmount, List<float> simThresholds, List<(float Percent, int ThresholdHp, bool Emitted)> list)
+        void Populate(int poolAmount, List<float> simThresholds, List<(float Percent, int ThresholdHp, bool Emitted)> list)
         {
-            if (rewardAmount <= 0) return;
+            if (poolAmount <= 0) return;
 
-            int markerCount = Math.Clamp(rewardAmount, 1, 4);
-            var candidates = new List<float>();
-
-            if (remainingRatio >= 0.999f)
+            // 对齐原版 BazaarCardDealer.CalculateMonsterGoldReward：按野怪满额奖池 N 做 (N + 1) 等分，
+            // 例如 4 金分布在 0.8 / 0.6 / 0.4 / 0.2，无论胜负始终完整下发给客户端，不因战败 0 奖励变空也不剧透胜负。
+            int markerCount = Math.Clamp(poolAmount, 1, 20);
+            float denom = markerCount + 1;
+            for (int i = 0; i < markerCount; i++)
             {
-                // 极罕见零伤却有兜底奖励的场景：放一个 1.0f 终点刻度保证视觉与事件一致
-                candidates.Add(1.0f);
-            }
-            else
-            {
-                // 按造成伤害的区间均匀布点，保证至少 1 个阈值落在 [remainingRatio, 1.0) 内，且胜场最后点落在 0.0f
-                float span = 1.0f - remainingRatio;
-                for (int i = 1; i <= markerCount; i++)
-                {
-                    float pct = i == markerCount && remainingRatio <= 0.001f
-                        ? 0.0f
-                        : MathF.Round(1.0f - (span * i / markerCount), 2);
-                    if (pct < remainingRatio) pct = MathF.Round(remainingRatio, 2);
-                    if (!candidates.Any(c => MathF.Abs(c - pct) < 0.01f))
-                        candidates.Add(pct);
-                }
-            }
-
-            // 按从高到低排序（战斗中敌方血量从高往下扣，依次经过每个阈值）
-            candidates.Sort((a, b) => b.CompareTo(a));
-            foreach (float pct in candidates)
-            {
+                float pct = (markerCount - i) / denom;
                 simThresholds.Add(pct);
-                int thresholdHp = (int)MathF.Ceiling(pct * oppMaxHp);
+                int thresholdHp = (int)MathF.Ceiling(pct * safeMaxHp);
                 list.Add((pct, thresholdHp, false));
             }
         }
 
-        Populate(pveGoldReceived, sim.OpponentHealthThresholdsForGold, tracker.GoldMarkers);
-        Populate(pveXpReceived, sim.OpponentHealthThresholdsForXp, tracker.XpMarkers);
+        Populate(pveGoldPool, sim.OpponentHealthThresholdsForGold, tracker.GoldMarkers);
+        Populate(pveXpPool, sim.OpponentHealthThresholdsForXp, tracker.XpMarkers);
+        tracker.MaxGoldToEmit = Math.Clamp(pveGoldEarned, 0, tracker.GoldMarkers.Count);
+        tracker.MaxXpToEmit = Math.Clamp(pveXpEarned, 0, tracker.XpMarkers.Count);
         return tracker;
     }
 
@@ -3904,26 +3899,135 @@ public static class CombatSimConverter
     {
         for (int i = 0; i < tracker.GoldMarkers.Count; i++)
         {
+            if (tracker.GoldEmittedCount >= tracker.MaxGoldToEmit) break;
             var m = tracker.GoldMarkers[i];
             if (m.Emitted) continue;
             if (forceFlushRemaining || currentOppHp <= m.ThresholdHp)
             {
                 tracker.GoldMarkers[i] = (m.Percent, m.ThresholdHp, true);
+                tracker.GoldEmittedCount++;
                 frame.Events.Add(new CombatSimEventMonsterGoldReceived { HealthAmount = m.ThresholdHp });
             }
         }
 
         for (int i = 0; i < tracker.XpMarkers.Count; i++)
         {
+            if (tracker.XpEmittedCount >= tracker.MaxXpToEmit) break;
             var m = tracker.XpMarkers[i];
             if (m.Emitted) continue;
             if (forceFlushRemaining || currentOppHp <= m.ThresholdHp)
             {
                 tracker.XpMarkers[i] = (m.Percent, m.ThresholdHp, true);
+                tracker.XpEmittedCount++;
                 frame.Events.Add(new CombatSimEventMonsterXpReceived { HealthAmount = m.ThresholdHp });
             }
         }
     }
+
+    public const int DenseFrameVisualEventTriggerCount = 24;
+    public const int DenseFrameMaxVisualEventsPerSourceAction = 2;
+    public const int DenseFrameMaxTotalVisualEvents = 32;
+
+    /// <summary>
+    /// BUG-2ZDN：当单 50ms 战斗帧事件数超过 24 条（如巅峰飞核+多重附魔高频爆发）时，
+    /// 合并冗余纯视觉触发/投射物/光环事件，防止原版客户端在 3x 倍速下单帧超时陷入同步阻塞卡死；
+    /// 100% 保留全部结构/生命周期/死亡/沙暴/变形/摧毁/奖励/属性删除/任务/附魔事件与玩家/卡牌状态差分。
+    /// </summary>
+    public static void CoalesceDenseFrameVisualEvents(List<ICombatSimEvent> frameEvents)
+    {
+        if (frameEvents == null || frameEvents.Count <= DenseFrameVisualEventTriggerCount)
+            return;
+
+        HashSet<string>? protectedTransformExecIds = null;
+        for (int i = 0; i < frameEvents.Count; i++)
+        {
+            if (frameEvents[i] is CombatSimEventCardTransformed trans &&
+                !string.IsNullOrEmpty(trans.ExecutionContextId))
+            {
+                protectedTransformExecIds ??= new HashSet<string>(StringComparer.Ordinal);
+                protectedTransformExecIds.Add(trans.ExecutionContextId);
+            }
+        }
+
+        var perSourceActionCount = new Dictionary<(string Source, int Kind, int Action), int>();
+        int keptVisualCount = 0;
+        int writeIdx = 0;
+
+        for (int i = 0; i < frameEvents.Count; i++)
+        {
+            var ev = frameEvents[i];
+            if (!TryClassifyCoalescableVisualEvent(ev, protectedTransformExecIds, out var key))
+            {
+                frameEvents[writeIdx++] = ev;
+                continue;
+            }
+
+            if (keptVisualCount >= DenseFrameMaxTotalVisualEvents)
+                continue;
+
+            perSourceActionCount.TryGetValue(key, out int seen);
+            if (seen >= DenseFrameMaxVisualEventsPerSourceAction)
+                continue;
+
+            perSourceActionCount[key] = seen + 1;
+            keptVisualCount++;
+            frameEvents[writeIdx++] = ev;
+        }
+
+        if (writeIdx < frameEvents.Count)
+            frameEvents.RemoveRange(writeIdx, frameEvents.Count - writeIdx);
+    }
+
+    private static bool TryClassifyCoalescableVisualEvent(
+        ICombatSimEvent ev,
+        HashSet<string>? protectedTransformExecIds,
+        out (string Source, int Kind, int Action) key)
+    {
+        if (ev is CombatSimEventEffectExecuted exec)
+        {
+            if (protectedTransformExecIds != null &&
+                !string.IsNullOrEmpty(exec.ExecutionContextId) &&
+                protectedTransformExecIds.Contains(exec.ExecutionContextId))
+            {
+                key = default;
+                return false;
+            }
+            if (IsStructuralEffectAction(exec.ActionType))
+            {
+                key = default;
+                return false;
+            }
+            key = (exec.Source?.ToString() ?? string.Empty, 0, (int)exec.ActionType);
+            return true;
+        }
+
+        if (ev is CombatSimEventEffectTriggered trig)
+        {
+            key = (trig.Source?.ToString() ?? string.Empty, 1, 0);
+            return true;
+        }
+
+        if (ev is CombatSimEventEffectAuraExecuted aura)
+        {
+            key = (aura.Source?.ToString() ?? string.Empty, 2, 0);
+            return true;
+        }
+
+        key = default;
+        return false;
+    }
+
+    private static bool IsStructuralEffectAction(EActionCommandType actionType)
+        => actionType is EActionCommandType.CardDestroy
+            or EActionCommandType.CardDisable
+            or EActionCommandType.CardTransform
+            or EActionCommandType.CardTransformDestroyed
+            or EActionCommandType.CardBeginSandstorm
+            or EActionCommandType.CardRepair
+            or EActionCommandType.CardEnchant
+            or EActionCommandType.CardEnchantRemove
+            or EActionCommandType.CardUpgrade
+            or EActionCommandType.CardTiny;
 
     private static CombatSimPlayerUpdate? BuildPlayerUpdate(
         CombatSim sim,

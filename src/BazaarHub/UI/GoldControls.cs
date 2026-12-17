@@ -403,13 +403,28 @@ public sealed class GoldButton : Control
         set { _icon = value; ApplyAutoSizeIfEnabled(); Invalidate(); }
     }
 
+    private Size MeasureButtonText()
+    {
+        string text = string.IsNullOrEmpty(Text) ? " " : Text;
+        const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+        if (IsHandleCreated && !IsDisposed && !Disposing)
+        {
+            try
+            {
+                using Graphics g = CreateGraphics();
+                return TextRenderer.MeasureText(g, text, Font, new Size(2400, 200), flags);
+            }
+            catch
+            {
+                // 回退默认设备上下文测量
+            }
+        }
+        return TextRenderer.MeasureText(text, Font, new Size(2400, 200), flags);
+    }
+
     public override Size GetPreferredSize(Size proposedSize)
     {
-        Size textSize = TextRenderer.MeasureText(
-            string.IsNullOrEmpty(Text) ? " " : Text,
-            Font,
-            new Size(2400, 200),
-            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        Size textSize = MeasureButtonText();
 
         int padX = HubTheme.Scale(this, 14);
         int padY = HubTheme.Scale(this, 8);
@@ -435,10 +450,17 @@ public sealed class GoldButton : Control
     protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
     {
         base.ScaleControl(factor, specified);
-        if (_autoSize)
+        // 仅在句柄已创建（DeviceDpi 为真实显示器 DPI）时重算，避免隐藏页构造期 96 DPI 覆盖刚缩放的尺寸
+        if (_autoSize && IsHandleCreated)
         {
             ApplyAutoSizeIfEnabled();
         }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyAutoSizeIfEnabled();
     }
 
     protected override void OnDpiChangedAfterParent(EventArgs e)
@@ -1955,15 +1977,41 @@ public sealed class GoldToggleChip : Control
         }
     }
 
+    internal const TextFormatFlags TextDrawFlags =
+        TextFormatFlags.Left |
+        TextFormatFlags.VerticalCenter |
+        TextFormatFlags.EndEllipsis |
+        TextFormatFlags.SingleLine |
+        TextFormatFlags.NoPadding;
+
+    private Size MeasureChipText()
+    {
+        string text = string.IsNullOrEmpty(Text) ? " " : Text;
+        const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+        if (IsHandleCreated && !IsDisposed && !Disposing)
+        {
+            try
+            {
+                using Graphics g = CreateGraphics();
+                return TextRenderer.MeasureText(g, text, Font, new Size(2000, 200), flags);
+            }
+            catch
+            {
+                // 回退默认设备上下文测量
+            }
+        }
+        return TextRenderer.MeasureText(text, Font, new Size(2000, 200), flags);
+    }
+
     public override Size GetPreferredSize(Size proposedSize)
     {
-        Size sz = TextRenderer.MeasureText(
-            string.IsNullOrEmpty(Text) ? " " : Text,
-            Font,
-            new Size(2000, 200),
-            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-        int leading = HubTheme.Scale(this, 9 + 14 + 7);
-        int trailing = HubTheme.Scale(this, 12);
+        Size sz = MeasureChipText();
+        int boxX = HubTheme.Scale(this, 9);
+        int boxSz = HubTheme.Scale(this, 14);
+        int gap = HubTheme.Scale(this, 7);
+        int leading = boxX + boxSz + gap;
+        // OnPaint 右侧留白为 Scale(6)，此处预留 Scale(14) 保证至少 +8dp 宽裕，根治 EndEllipsis 吃字
+        int trailing = HubTheme.Scale(this, 14);
         int prefW = Math.Max(HubTheme.Scale(this, 96), leading + sz.Width + trailing);
         int prefH = Math.Max(HubTheme.Scale(this, 32), sz.Height + HubTheme.Scale(this, 12));
         return new Size(prefW, prefH);
@@ -1982,10 +2030,18 @@ public sealed class GoldToggleChip : Control
     protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
     {
         base.ScaleControl(factor, specified);
-        if (_autoSize)
+        // 仅在句柄已创建时重算，避免隐藏页构造期（DeviceDpi=96）撤销 WinForms 自动缩放
+        if (_autoSize && IsHandleCreated)
         {
             ApplyAutoSizeIfEnabled();
         }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyAutoSizeIfEnabled();
+        Invalidate();
     }
 
     protected override void OnTextChanged(EventArgs e)
@@ -2119,7 +2175,7 @@ public sealed class GoldToggleChip : Control
             Font,
             textRect,
             textColor,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+            TextDrawFlags);
     }
 }
 
@@ -2718,10 +2774,17 @@ public sealed class GoldProgressBar : Control
 }
 
 /// <summary>
-/// 统一页面顶部标题栏（TableLayoutPanel 布局，彻底消灭硬编码坐标错位）。
+/// 统一页面顶部标题栏（TableLayoutPanel 布局，操作按钮固定水平横排，副标题响应式折行，超窄窗自动双行兜底）。
 /// </summary>
 public sealed class SectionHeaderBar : Panel
 {
+    private readonly TableLayoutPanel _grid;
+    private readonly TableLayoutPanel _titleStack;
+    private readonly Label _lblSubtitle;
+    private readonly FlowLayoutPanel? _actionsFlow;
+    private bool _stacked;
+    private bool _updatingResponsiveLayout;
+
     public SectionHeaderBar(string title, string subtitle, params Control[] rightActions)
     {
         Dock = DockStyle.Top;
@@ -2730,7 +2793,7 @@ public sealed class SectionHeaderBar : Panel
         BackColor = Color.Transparent;
         Margin = new Padding(0, 0, 0, 10);
 
-        var grid = new TableLayoutPanel
+        _grid = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
             AutoSize = true,
@@ -2740,66 +2803,154 @@ public sealed class SectionHeaderBar : Panel
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        HubTheme.EnableDoubleBuffer(_grid);
+        _grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         if (rightActions.Length > 0)
         {
-            grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            _grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         }
+        _grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        var titleStack = new TableLayoutPanel
+        _titleStack = new TableLayoutPanel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             RowCount = 2,
             BackColor = Color.Transparent,
-            Margin = new Padding(0)
+            Margin = new Padding(0, 0, rightActions.Length > 0 ? 12 : 0, 0)
         };
-        titleStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        titleStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        titleStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _titleStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _titleStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        _titleStack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        titleStack.Controls.Add(new Label
+        _titleStack.Controls.Add(new Label
         {
             Text = title,
             Font = HubTheme.FontPageTitle,
             ForeColor = HubTheme.TextPrimary,
             AutoSize = true,
+            Dock = DockStyle.Top,
             Margin = new Padding(0, 0, 0, 2)
         }, 0, 0);
 
-        titleStack.Controls.Add(new Label
+        _lblSubtitle = new Label
         {
             Text = subtitle,
             Font = HubTheme.FontSmall,
             ForeColor = HubTheme.TextSecondary,
             AutoSize = true,
+            Dock = DockStyle.Top,
             Margin = new Padding(0)
-        }, 0, 1);
+        };
+        HubDpiLayout.BindResponsiveWrap(_lblSubtitle, _titleStack);
+        _titleStack.Controls.Add(_lblSubtitle, 0, 1);
 
-        grid.Controls.Add(titleStack, 0, 0);
+        _grid.Controls.Add(_titleStack, 0, 0);
 
         if (rightActions.Length > 0)
         {
-            var actionsFlow = new FlowLayoutPanel
+            // WrapContents = false 根治 TableLayoutPanel AutoSize 列下的构造期折行裁切死锁
+            _actionsFlow = new FlowLayoutPanel
             {
-                Dock = DockStyle.Top,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                WrapContents = true,
+                WrapContents = false,
                 FlowDirection = FlowDirection.LeftToRight,
                 BackColor = Color.Transparent,
-                Margin = new Padding(12, 4, 0, 0)
+                Padding = new Padding(0),
+                Anchor = AnchorStyles.Right,
+                Margin = new Padding(0, 2, 0, 2)
             };
             foreach (Control action in rightActions)
             {
-                actionsFlow.Controls.Add(action);
+                _actionsFlow.Controls.Add(action);
             }
-            grid.Controls.Add(actionsFlow, 1, 0);
+            _grid.Controls.Add(_actionsFlow, 1, 0);
         }
 
-        Controls.Add(grid);
+        Controls.Add(_grid);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UpdateResponsiveLayout();
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        UpdateResponsiveLayout();
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        UpdateResponsiveLayout();
+    }
+
+    private void UpdateResponsiveLayout()
+    {
+        if (_actionsFlow == null || !IsHandleCreated || IsDisposed || Disposing || _updatingResponsiveLayout) return;
+        int availW = ClientSize.Width - Padding.Horizontal;
+        if (availW <= 0) return;
+
+        int actionsW = _actionsFlow.GetPreferredSize(Size.Empty).Width;
+        int minTitleW = HubTheme.Scale(this, 180);
+        int hysteresis = HubTheme.Scale(this, 24);
+        bool shouldStack = _stacked
+            ? (availW < minTitleW + actionsW + hysteresis)
+            : (availW < minTitleW + actionsW);
+
+        if (shouldStack == _stacked) return;
+
+        _updatingResponsiveLayout = true;
+        try
+        {
+            _stacked = shouldStack;
+            _grid.SuspendLayout();
+            try
+            {
+                if (_stacked)
+                {
+                    _grid.RowCount = 2;
+                    while (_grid.RowStyles.Count < 2)
+                    {
+                        _grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                    }
+                    _grid.SetCellPosition(_titleStack, new TableLayoutPanelCellPosition(0, 0));
+                    _grid.SetColumnSpan(_titleStack, 2);
+                    _titleStack.Margin = new Padding(0);
+
+                    _grid.SetCellPosition(_actionsFlow, new TableLayoutPanelCellPosition(0, 1));
+                    _grid.SetColumnSpan(_actionsFlow, 2);
+                    _actionsFlow.Anchor = AnchorStyles.Left;
+                    _actionsFlow.Margin = new Padding(0, HubTheme.Scale(this, 8), 0, 2);
+                }
+                else
+                {
+                    _grid.SetColumnSpan(_titleStack, 1);
+                    _grid.SetCellPosition(_titleStack, new TableLayoutPanelCellPosition(0, 0));
+                    _titleStack.Margin = new Padding(0, 0, HubTheme.Scale(this, 12), 0);
+
+                    _grid.SetColumnSpan(_actionsFlow, 1);
+                    _grid.SetCellPosition(_actionsFlow, new TableLayoutPanelCellPosition(1, 0));
+                    _actionsFlow.Anchor = AnchorStyles.Right;
+                    _actionsFlow.Margin = new Padding(0, 2, 0, 2);
+                    _grid.RowCount = 1;
+                }
+            }
+            finally
+            {
+                _grid.ResumeLayout(true);
+            }
+        }
+        finally
+        {
+            _updatingResponsiveLayout = false;
+        }
     }
 }
 

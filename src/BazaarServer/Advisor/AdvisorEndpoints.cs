@@ -274,6 +274,22 @@ public static class AdvisorEndpoints
                 fallbackRepo);
             return Results.Json(resp, AdvisorJsonOpts, statusCode: status);
         });
+
+        // ── 6. GET /api/advisor/encounter-preview（PC + 安卓共享非战斗奇遇/祭坛只读预览）────
+        app.MapGet("/api/advisor/encounter-preview", (HttpContext ctx) =>
+        {
+            var auth = plannerSessions.ResolveAuth(ctx, accounts);
+            if (!auth.IsAuthenticated || auth.Principal == null)
+                return AuthError(auth);
+
+            string? templateId = ctx.Request.Query["templateId"].FirstOrDefault();
+            var fallbackRepo = app.Services.GetService<GameDataRepository>();
+            var (status, resp) = advisor.GetEncounterPreview(
+                auth.Principal.AccountId,
+                templateId,
+                fallbackRepo);
+            return Results.Json(resp, AdvisorJsonOpts, statusCode: status);
+        });
     }
 
     private static async Task WriteSseStateFrameAsync(HttpResponse response, AdvisorStateDto state, CancellationToken ct)

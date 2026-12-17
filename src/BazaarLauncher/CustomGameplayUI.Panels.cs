@@ -188,6 +188,7 @@ internal sealed partial class CustomGameplayUI
         public Func<CustomRunRuleSet> GetRules;
         public Func<RuleEditorBuffer> GetBuf;
         public NativeUguiFactory.ToggleHandle MonsterLootToggle;
+        public NativeUguiFactory.ToggleHandle MirrorLootToggle;
 
         public TMP_InputField GoldInput;
         public TMP_InputField IncomeInput;
@@ -2600,6 +2601,26 @@ internal sealed partial class CustomGameplayUI
             NativeUguiFactory.SetLayout(w.PromptTendencyLayer2Toggle.Root, minW: 215f, prefW: 230f, minH: 26f);
         }
 
+        // 叠加项 4：夺舍镜像（与野怪战利品全池自选同级，支持多选叠加）
+        var mirrorLootRow = _ui.CreateHorizontalRow("Layer2MirrorLootRow", overlayCard.transform, spacing: 10f);
+        w.MirrorLootToggle = _ui.CreateToggle(
+            "MirrorLootToggle",
+            mirrorLootRow.transform,
+            "夺舍镜像（击败镜像对手后可挑对方战利品）",
+            false,
+            v =>
+            {
+                var r = getRules();
+                if (r != null)
+                {
+                    r.MirrorLootEnabled = v;
+                    r.RefreshPowerFlag();
+                }
+                onEdited?.Invoke();
+            },
+            fontSize: 13f);
+        NativeUguiFactory.SetLayout(w.MirrorLootToggle.Root, flexW: 1f, minH: 26f);
+
         // ═══════════════════════════════════════════════════════════════════════
         // 区块 3：自由爽玩调节（可叠加，绝不把上方核心玩法切回标准经典！）
         // ═══════════════════════════════════════════════════════════════════════
@@ -4576,6 +4597,11 @@ internal sealed partial class CustomGameplayUI
                 var meta = FindMutatorMetadata(mutId, _catalog);
                 bool isBloodMarket = string.Equals(mutId, "blood_market", StringComparison.OrdinalIgnoreCase);
                 string name = meta != null && !string.IsNullOrWhiteSpace(meta.NameZh) ? meta.NameZh : mutId;
+                if (string.Equals(mutId, "all_enchanted", StringComparison.OrdinalIgnoreCase))
+                {
+                    int slotCap = Math.Clamp(displayRules.AllEnchantedMaxSlots <= 0 ? 2 : displayRules.AllEnchantedMaxSlots, 1, 5);
+                    name = $"{name}·{slotCap}槽";
+                }
                 string delta = meta != null ? FormatMutatorScoreDelta(meta.ScoreMultiplierDelta) : "";
                 string desc = meta?.DescZh ?? "";
                 string nameColor = isBloodMarket ? "#FCA5A5" : "#FDE68A";
@@ -5107,6 +5133,7 @@ internal sealed partial class CustomGameplayUI
             sb.AppendLine($"- 全随机+4轮内必遇真人：{(r.HumanMatchEvery4Rounds ? "[开启]" : "[关闭]")}");
             sb.AppendLine($"- 真人决战到底吃鸡：{(r.LastHumanStandingMode ? "[开启]" : "[关闭]")}");
             sb.AppendLine($"- 野怪掉落全池任选1件：{(r.MonsterLootChooseOne ? "[默认开启]" : "[关闭(原版单掉)]")}");
+            sb.AppendLine($"- 夺舍镜像：{(r.MirrorLootEnabled ? "[开启]" : "[关闭]")}");
             sb.AppendLine($"- 允许选手自选0-3流派：{(r.AllowTendencySelection ? "[开启]" : "[关闭]")}");
             sb.AppendLine($"- 开局数值：金币 {r.StartingGold} / 收入 {r.StartingIncome} / 经验 {r.StartingExperience} / 声望 {r.StartingPrestige} / 生命 {r.StartingHealth}");
 
@@ -5328,6 +5355,7 @@ internal sealed partial class CustomGameplayUI
         rules.EnsureCollections();
 
         w.MonsterLootToggle.Toggle.SetIsOnWithoutNotify(rules.MonsterLootChooseOne);
+        w.MirrorLootToggle?.Toggle?.SetIsOnWithoutNotify(rules.MirrorLootEnabled);
         w.PromptTendencyLayer2Toggle?.Toggle?.SetIsOnWithoutNotify(rules.PromptTendencyBeforeRun);
         SyncStatsInputs(w, rules, buf);
 
@@ -5886,7 +5914,8 @@ internal sealed partial class CustomGameplayUI
         }
 
         if (w.MutatorsContainer == null) return layoutChanged;
-        string fp = $"{_catalogLoaded}|{mutList.Count}|{maxMutators}|{curMode}|{string.Join(",", rules.MutatorIds)}";
+        int allEnchantedSlots = Math.Clamp(rules.AllEnchantedMaxSlots <= 0 ? 2 : rules.AllEnchantedMaxSlots, 1, 5);
+        string fp = $"{_catalogLoaded}|{mutList.Count}|{maxMutators}|{curMode}|{allEnchantedSlots}|{string.Join(",", rules.MutatorIds)}";
         if (string.Equals(fp, w.BuiltMutatorsFingerprint, StringComparison.Ordinal)) return layoutChanged;
         w.BuiltMutatorsFingerprint = fp;
 
@@ -5905,14 +5934,19 @@ internal sealed partial class CustomGameplayUI
         }
 
         bool reachedCap = rules.MutatorIds.Count >= maxMutators;
+        bool allEnchantedSelected = rules.MutatorIds.Exists(id => string.Equals(id, "all_enchanted", StringComparison.OrdinalIgnoreCase));
         GameObject curRow = null;
+        bool rowHasAllEnchanted = false;
         for (int i = 0; i < validMutators.Count; i++)
         {
             if (i % 2 == 0)
             {
                 curRow = _ui.CreateHorizontalRow("MutRow_" + (i / 2), w.MutatorsContainer, spacing: 6f);
+                rowHasAllEnchanted = false;
             }
             var m = validMutators[i];
+            bool isAllEnchantedMut = string.Equals(m.Id, "all_enchanted", StringComparison.OrdinalIgnoreCase);
+            if (isAllEnchantedMut) rowHasAllEnchanted = true;
             bool selected = rules.MutatorIds.Exists(id => string.Equals(id, m.Id, StringComparison.OrdinalIgnoreCase));
             bool sharesConflictWithSelected = !selected && !string.IsNullOrWhiteSpace(m.ConflictGroup)
                 && rules.MutatorIds.Exists(id =>
@@ -6027,10 +6061,98 @@ internal sealed partial class CustomGameplayUI
                 padH: 10,
                 padV: 6);
             NativeUguiFactory.SetLayout(btn.Root, minW: 260f, flexW: 1f, minH: 64f, prefH: 68f);
+
+            // 若当前行包含「万物附魔」，紧贴该行下方渲染轻巧的「万物附魔槽上限（1~5）」选择器
+            bool isEndOfRow = (i % 2 == 1) || (i == validMutators.Count - 1);
+            if (isEndOfRow && rowHasAllEnchanted)
+            {
+                if (i % 2 == 0 && curRow != null)
+                {
+                    var spacerEarly = new GameObject("MutRowSpacer", typeof(RectTransform));
+                    spacerEarly.transform.SetParent(curRow.transform, worldPositionStays: false);
+                    NativeUguiFactory.SetLayout(spacerEarly, minW: 260f, flexW: 1f, minH: 64f, prefH: 68f);
+                }
+
+                var slotCard = _ui.CreateCard(
+                    "AllEnchantedMaxSlotsBar",
+                    w.MutatorsContainer,
+                    NativeUguiFactory.ColSubCardBg,
+                    allEnchantedSelected ? NativeUguiFactory.ColGold : NativeUguiFactory.ColGoldDim,
+                    padH: 10,
+                    padV: 5,
+                    spacing: 4f);
+                var slotRow = _ui.CreateHorizontalRow("SlotRow", slotCard.transform, spacing: 6f);
+                string slotTitle = allEnchantedSelected
+                    ? $"万物附魔槽上限（每件物品最多 {allEnchantedSlots} 个附魔）"
+                    : "万物附魔槽上限（勾选「万物附魔」后生效）";
+                var slotLbl = _ui.CreateText(
+                    "SlotLbl",
+                    slotRow.transform,
+                    slotTitle,
+                    12f,
+                    allEnchantedSelected ? NativeUguiFactory.ColGold : NativeUguiFactory.ColMuted,
+                    allEnchantedSelected ? FontStyles.Bold : FontStyles.Normal,
+                    wrap: false);
+                NativeUguiFactory.SetLayout(slotLbl.gameObject, flexW: 1f, minH: 24f);
+
+                for (int slotVal = 1; slotVal <= 5; slotVal++)
+                {
+                    int capturedSlot = slotVal;
+                    bool isCurSlot = allEnchantedSlots == capturedSlot;
+                    Color sBg = isCurSlot
+                        ? (allEnchantedSelected ? NativeUguiFactory.ColGoldBtn : new Color(0.36f, 0.28f, 0.14f, 0.92f))
+                        : (modeBlocksSelfMutators ? NativeUguiFactory.ColBtnDisabled : NativeUguiFactory.ColBtnNormal);
+                    Color sHover = isCurSlot
+                        ? NativeUguiFactory.ColGoldBtnHover
+                        : (modeBlocksSelfMutators ? NativeUguiFactory.ColBtnDisabled : NativeUguiFactory.ColBtnHover);
+                    Color sBorder = isCurSlot ? NativeUguiFactory.ColGold : NativeUguiFactory.ColGoldDim;
+                    Color sTxt = isCurSlot ? Color.white : (modeBlocksSelfMutators ? NativeUguiFactory.ColMuted : NativeUguiFactory.ColCream);
+
+                    var sBtn = _ui.CreateButton(
+                        "BtnAllEnchSlot_" + capturedSlot,
+                        slotRow.transform,
+                        $"{capturedSlot} 槽",
+                        12f,
+                        sBg,
+                        sHover,
+                        sTxt,
+                        () =>
+                        {
+                            var r = w.GetRules();
+                            if (r == null) return;
+                            if (!CustomRunRuleSet.ModeAllowsFlavorAdjustments(r.SpecialModeId))
+                            {
+                                ShowToastBanner("每日同种子固定使用今日官方配方，无法调节词条参数。", isError: false);
+                                return;
+                            }
+                            r.EnsureCollections();
+                            r.AllEnchantedMaxSlots = capturedSlot;
+                            if (!r.MutatorIds.Exists(id => string.Equals(id, "all_enchanted", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                int liveCap = ResolveMaxSelectedMutators(_catalog);
+                                if (r.MutatorIds.Count < liveCap)
+                                {
+                                    r.MutatorIds.Add("all_enchanted");
+                                }
+                            }
+                            r.RefreshPowerFlag();
+                            if (w.OnEdited != null) w.OnEdited();
+                            else if (w.IsTournament) { _lobbyDirty = true; RefreshSummaryIndicators(); }
+                            else MarkNormalRulesDirtyAndRefresh();
+                            SyncWave23AdvancedControlsUi(w, r);
+                            if (_mainScroll?.Content != null) LayoutRebuilder.ForceRebuildLayoutImmediate(_mainScroll.Content);
+                        },
+                        borderColor: sBorder,
+                        fontStyle: isCurSlot ? FontStyles.Bold : FontStyles.Normal,
+                        padH: 6,
+                        padV: 2);
+                    NativeUguiFactory.SetLayout(sBtn.Root, minW: 44f, prefW: 48f, minH: 24f);
+                }
+            }
         }
 
-        // 若总词条数为奇数，在末行补透明占位避免单张卡片拉满整行宽度
-        if (validMutators.Count % 2 == 1 && curRow != null)
+        // 若总词条数为奇数且末行未在上面提前补占位，在末行补透明占位避免单张卡片拉满整行宽度
+        if (validMutators.Count % 2 == 1 && curRow != null && !rowHasAllEnchanted)
         {
             var spacer = new GameObject("MutRowSpacer", typeof(RectTransform));
             spacer.transform.SetParent(curRow.transform, worldPositionStays: false);

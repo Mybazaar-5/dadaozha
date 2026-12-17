@@ -27,7 +27,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 27 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 28 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -75,6 +75,7 @@ public static class SelfTestRunner
             await RunCase("25. [Wave173] 4K/2K/1080p 高 DPI 布局限幅 + savedAtUtc 时间戳解析 + 自动同步云存档防覆盖冲突矩阵", () => TestWave173HighDpiAndCloudAutoSyncAsync(sandboxRoot));
             await RunCase("26. [#140] PC 在线更新 <pkgRoot>\\BazaarHub\\ 子目录布局归位包根目录 + 换壳落子目录 + 平铺目录兼容", () => TestOssSubdirHubLayoutAndPayloadRoutingAsync(sandboxRoot));
             await RunCase("27. [B241] 4K 200%/250% 高 DPI 侧边栏/首页云存档卡片/CloudSaveDialog 防裁切度量与水平空间契约", () => TestHighDpiCloudSaveAndQuickLaunchMetricsAsync());
+            await RunCase("28. [#5264-#5283] Mod 与换肤页 4 处排版根治契约（GoldToggleChip 防吃字 / SectionHeaderBar & 底部按钮横排 / DarkScrollPanel & 高 DPI 度量）", () => TestUpdateSyncPageLayoutAndHighDpiContractAsync());
         }
         finally
         {
@@ -1115,11 +1116,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.6","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.7","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.6"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.7"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1160,10 +1161,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "17.6", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.6，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "17.7", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.7，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("17.6+a972971") == "17.6", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("17.6.2") == "17.6.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("17.7+a972971") == "17.7", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("17.7.2") == "17.7.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1549,7 +1550,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.6","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.7","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -1998,7 +1999,7 @@ redirect_output_log = false
 
         string largeZip = Path.Combine(caseRoot, "large_10mb.bazaarsave.zip");
         SaveBackupOperationResult largeExp = SaveBackupService.ExportOfflineStandaloneBackup(
-            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.6");
+            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.7");
         Assert(largeExp.Success && File.Exists(largeZip), $">10 MB 离线导出必须成功（不受 8 MB 限制），实际：{largeExp.Message}");
         Assert(new FileInfo(largeZip).Length > 9L * 1024 * 1024, "验证测试大包压缩后真实超过 9 MB");
 
@@ -2130,7 +2131,7 @@ redirect_output_log = false
             schemaVersion = 1,
             version = "99.0",
             releaseNotesZh = "测试在线热更新：新增功能与修复问题。",
-            minHubVersion = "17.6",
+            minHubVersion = "17.7",
             pc = new
             {
                 fullPackage = new { url = "/public/releases/stable/full.zip", sha256 = deltaDllSha, sizeBytes = 1024L },
@@ -2360,7 +2361,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "17.6");
+                currentVersionOverride: "17.7");
             Assert(checkOk.Success && checkOk.IsConfigured && checkOk.SignatureVerified && checkOk.HasUpdate,
                 $"在线更新检查应通过验签并发现新版：{checkOk.Message}");
             Assert(checkOk.ChangedFiles.Count == 1 && checkOk.ChangedFiles[0].RelativePath == "BepInEx/plugins/BazaarLauncher.dll",
@@ -2384,7 +2385,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "17.6");
+                currentVersionOverride: "17.7");
             Assert(!checkTampered.Success && !checkTampered.SignatureVerified,
                 "服务端下发被篡改的 latest.json 时必须验签拒收");
 
@@ -2430,8 +2431,8 @@ redirect_output_log = false
         Directory.CreateDirectory(caseRoot);
 
         // 1. 验证 BuildAtomicHubSwapCmdScript 对含中文与空格路径的跨版换壳与 .bak 回滚保护
-        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.6\BazaarHub.exe";
-        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.6\_update_staging\BazaarHub.new.exe";
+        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.7\BazaarHub.exe";
+        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.7\_update_staging\BazaarHub.new.exe";
         string swapScript = OssOnlineUpdateService.BuildAtomicHubSwapCmdScript(42424, chineseStagedExe, chineseLiveExe);
 
         Assert(swapScript.StartsWith("@echo off", StringComparison.Ordinal), "换壳脚本首行必须为 @echo off");
@@ -3083,7 +3084,7 @@ redirect_output_log = false
     private static async Task TestOssSubdirHubLayoutAndPayloadRoutingAsync(string sandboxRoot)
     {
         string caseRoot = Path.Combine(sandboxRoot, "case26_oss_subdir_hub_layout");
-        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v17.6");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v17.7");
         string hubSubDir = Path.Combine(pkgRoot, "BazaarHub");
         string gameDir = Path.Combine(caseRoot, "TheBazaarGame");
 
@@ -3149,7 +3150,7 @@ redirect_output_log = false
         var manifestObj = new
         {
             schemaVersion = 1,
-            version = "17.6",
+            version = "17.7",
             publishedAtUtc = "2026-12-16T08:00:00Z",
             releaseNotesZh = "测试整包目录路由与离线载荷更新",
             minHubVersion = "17.0",
@@ -3206,7 +3207,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "17.6");
+                currentVersionOverride: "17.7");
 
             Assert(check.Success && check.SignatureVerified && check.ChangedFiles.Count == 8,
                 $"整包布局更新检查应命中全部 8 项，实际 success={check.Success}, count={check.ChangedFiles.Count}, msg={check.Message}");
@@ -3263,7 +3264,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "17.6");
+                currentVersionOverride: "17.7");
             Assert(recheck.Success && recheck.SkippedUpToDateCount == 7 && recheck.ChangedFiles.Count == 1 && recheck.ChangedFiles[0].RelativePath == "BazaarHub.exe",
                 $"二次复检应命中 7 项最新跳过并仅余 BazaarHub.exe，实际 skip={recheck.SkippedUpToDateCount}, changed={recheck.ChangedFiles.Count}");
         });
@@ -3339,6 +3340,147 @@ redirect_output_log = false
             int minIconBtnWidth = HubDpiLayout.ScalePx(110, dpi);
             Assert(smallestBtnColWidth >= minIconBtnWidth,
                 $"{label} 首页云存档 5 按钮行最窄列宽不足：{smallestBtnColWidth} < {minIconBtnWidth} (contentW={contentWidth})");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestUpdateSyncPageLayoutAndHighDpiContractAsync()
+    {
+        // 1. UpdateSyncDpiMetrics 随 96..240 DPI 严格单调递增，杜绝 4K 200%/250% 硬编码压扁
+        float[] dpis = { 96f, 120f, 144f, 168f, 192f, 240f };
+        UpdateSyncDpiMetrics? prev = null;
+        foreach (float dpi in dpis)
+        {
+            UpdateSyncDpiMetrics m = UpdateSyncPage.ComputeDpiMetrics(dpi);
+            if (prev.HasValue)
+            {
+                Assert(m.StatsGridHeight > prev.Value.StatsGridHeight, $"StatsGridHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(m.MetricHeaderRowHeight > prev.Value.MetricHeaderRowHeight, $"MetricHeaderRowHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(m.MetricHintRowHeight > prev.Value.MetricHintRowHeight, $"MetricHintRowHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(m.ProgressColumnWidth > prev.Value.ProgressColumnWidth, $"ProgressColumnWidth 必须随 DPI({dpi}) 单调增长");
+                Assert(m.ProgressBarHeight > prev.Value.ProgressBarHeight, $"ProgressBarHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(m.FilesTopHeight > prev.Value.FilesTopHeight, $"FilesTopHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(m.FilesCardMinHeight > prev.Value.FilesCardMinHeight, $"FilesCardMinHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(m.ModsCardMinHeight > prev.Value.ModsCardMinHeight, $"ModsCardMinHeight 必须随 DPI({dpi}) 单调增长");
+            }
+            prev = m;
+        }
+
+        UpdateSyncDpiMetrics m200 = UpdateSyncPage.ComputeDpiMetrics(192f);
+        UpdateSyncDpiMetrics m250 = UpdateSyncPage.ComputeDpiMetrics(240f);
+        Assert(m200.StatsGridHeight >= 200 && m200.ProgressColumnWidth >= 336 && m200.FilesTopHeight >= 60,
+            $"4K@200% 度量未按 2x 缩放：{m200}");
+        Assert(m250.StatsGridHeight >= 250 && m250.ProgressColumnWidth >= 420 && m250.FilesTopHeight >= 75,
+            $"4K@250% 度量未按 2.5x 缩放：{m250}");
+
+        // 2. GoldToggleChip OnPaint 必须包含 NoPadding 与 GetPreferredSize 对齐，防「解锁全部闪...」吃字
+        Assert((GoldToggleChip.TextDrawFlags & TextFormatFlags.NoPadding) == TextFormatFlags.NoPadding,
+            "GoldToggleChip.TextDrawFlags 必须包含 TextFormatFlags.NoPadding 以匹配 GetPreferredSize 测量口径");
+
+        // 3. 在隔离 STA 线程上无头校验真实 UpdateSyncPage 控件树（不创建/弹出任何窗口）
+        Exception? staError = null;
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                using var page = new UpdateSyncPage();
+
+                // 3A. 顶层必须包裹 DarkScrollPanel，杜绝窗口缩小时表格压扁与溢出
+                string firstChildType = page.Controls.Count > 0 ? page.Controls[0].GetType().Name : "none";
+                Assert(page.Controls.Count == 1 && page.Controls[0] is DarkScrollPanel,
+                    $"UpdateSyncPage 必须以 DarkScrollPanel 为顶层滚动宿主，实际子控件：{page.Controls.Count} / {firstChildType}");
+
+                List<Control> allControls = new();
+                void Collect(Control parent)
+                {
+                    foreach (Control c in parent.Controls)
+                    {
+                        allControls.Add(c);
+                        Collect(c);
+                    }
+                }
+                Collect(page);
+
+                // 3B. 两个闪卡 GoldToggleChip 优选宽度必须大于文本测量 + 复选框占位 + 右边距，保留安全余量
+                foreach (string chipText in new[] { "解锁全部闪卡", "自动装备已解锁闪卡" })
+                {
+                    GoldToggleChip? chip = allControls.OfType<GoldToggleChip>().FirstOrDefault(c => c.Text == chipText);
+                    Assert(chip != null, $"未找到全闪卡开关芯片：{chipText}");
+                    System.Drawing.Size pref = chip!.GetPreferredSize(System.Drawing.Size.Empty);
+                    System.Drawing.Size measured = TextRenderer.MeasureText(
+                        chipText,
+                        chip.Font,
+                        new System.Drawing.Size(2000, 200),
+                        TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                    int textX = HubTheme.Scale(chip, 9) + HubTheme.Scale(chip, 14) + HubTheme.Scale(chip, 7);
+                    int rightPad = HubTheme.Scale(chip, 6);
+                    int availTextW = pref.Width - textX - rightPad;
+                    Assert(availTextW >= measured.Width + HubTheme.Scale(chip, 6),
+                        $"GoldToggleChip「{chipText}」文本可用宽不足以防止 EndEllipsis 吃字：avail={availTextW}, measured={measured.Width}, prefW={pref.Width}");
+                }
+
+                // 3C. 顶部 SectionHeaderBar 操作栏必须 WrapContents=false、窄探测不塌缩，且副标题绑定响应式折行
+                SectionHeaderBar? header = allControls.OfType<SectionHeaderBar>().FirstOrDefault();
+                Assert(header != null, "未找到顶部 SectionHeaderBar");
+                List<Control> headerChildren = new();
+                void CollectHeader(Control p)
+                {
+                    foreach (Control c in p.Controls)
+                    {
+                        headerChildren.Add(c);
+                        CollectHeader(c);
+                    }
+                }
+                CollectHeader(header!);
+
+                FlowLayoutPanel? headerFlow = headerChildren.OfType<FlowLayoutPanel>().FirstOrDefault();
+                Assert(headerFlow != null && !headerFlow.WrapContents,
+                    "SectionHeaderBar 操作区 FlowLayoutPanel 必须设置 WrapContents=false 以根治 AutoSize 列折行裁切死锁");
+                Assert(headerFlow!.Controls.Count == 3,
+                    $"SectionHeaderBar 应包含 3 个操作按钮，实际 {headerFlow.Controls.Count}");
+
+                int headerBtnSumW = headerFlow.Controls.Cast<Control>()
+                    .Sum(c => c.GetPreferredSize(System.Drawing.Size.Empty).Width + c.Margin.Horizontal);
+                System.Drawing.Size headerFlowNarrowProbe = headerFlow.GetPreferredSize(new System.Drawing.Size(1, 0));
+                Assert(headerFlowNarrowProbe.Width >= headerBtnSumW - 2,
+                    $"SectionHeaderBar 操作区在窄探测(width=1)下发生折行塌缩：probeW={headerFlowNarrowProbe.Width} < sumW={headerBtnSumW}");
+
+                Label? subtitleLabel = headerChildren.OfType<Label>()
+                    .FirstOrDefault(l => l.Text.Contains("管理换肤与玩法", StringComparison.Ordinal));
+                Assert(subtitleLabel != null && subtitleLabel.MaximumSize.Width > 0,
+                    "SectionHeaderBar 副标题必须绑定 HubDpiLayout.BindResponsiveWrap（MaximumSize.Width > 0）");
+
+                // 3D. 底部 4 按钮区 modsBtnFlow 必须 WrapContents=false 且窄探测保持单行总宽不竖排堆叠
+                FlowLayoutPanel? modsBtnFlow = allControls.OfType<FlowLayoutPanel>()
+                    .FirstOrDefault(f => f.Controls.Cast<Control>().Any(c => c.Text == "刷新列表"));
+                Assert(modsBtnFlow != null && !modsBtnFlow.WrapContents,
+                    "底部 Mod 操作栏 modsBtnFlow 必须设置 WrapContents=false 以根治 4 按钮永久竖排堆叠");
+                Assert(modsBtnFlow!.Controls.Count == 4,
+                    $"底部 modsBtnFlow 应包含 4 个按钮，实际 {modsBtnFlow.Controls.Count}");
+
+                int modsBtnSumW = modsBtnFlow.Controls.Cast<Control>()
+                    .Sum(c => c.GetPreferredSize(System.Drawing.Size.Empty).Width + c.Margin.Horizontal);
+                System.Drawing.Size modsFlowNarrowProbe = modsBtnFlow.GetPreferredSize(new System.Drawing.Size(1, 0));
+                Assert(modsFlowNarrowProbe.Width >= modsBtnSumW - 2,
+                    $"底部 modsBtnFlow 在窄探测(width=1)下发生竖排塌缩：probeW={modsFlowNarrowProbe.Width} < sumW={modsBtnSumW}");
+
+                // 3E. 两个 DataGridView 均使用深色底色，防止缩放时角落出现白块
+                List<DataGridView> grids = allControls.OfType<DataGridView>().ToList();
+                Assert(grids.Count == 2 && grids.All(g => g.BackColor == HubTheme.BgInput && g.BackgroundColor == HubTheme.BgInput),
+                    $"UpdateSyncPage 两个 DataGridView 均须配置深色 BackColor/BackgroundColor，实际数量={grids.Count}");
+            }
+            catch (Exception ex)
+            {
+                staError = ex;
+            }
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        staThread.Join();
+        if (staError != null)
+        {
+            throw staError;
         }
 
         return Task.CompletedTask;

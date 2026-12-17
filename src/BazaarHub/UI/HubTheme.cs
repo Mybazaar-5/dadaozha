@@ -281,7 +281,23 @@ public static class HubTheme
     {
         EnableDoubleBuffer(grid);
         ApplyDarkScrollBar(grid);
+        // DataGridView 实际使用内部子 VScrollBar/HScrollBar 控件，需显式应用暗色皮肤并设置 BackColor 防角落白块
+        foreach (Control child in grid.Controls)
+        {
+            if (child is ScrollBar)
+            {
+                ApplyDarkScrollBar(child);
+            }
+        }
+        grid.ControlAdded += (_, e) =>
+        {
+            if (e.Control is ScrollBar)
+            {
+                ApplyDarkScrollBar(e.Control);
+            }
+        };
 
+        grid.BackColor = BgInput;
         grid.BackgroundColor = BgInput;
         grid.BorderStyle = BorderStyle.None;
         grid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;

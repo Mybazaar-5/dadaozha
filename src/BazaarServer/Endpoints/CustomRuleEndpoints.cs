@@ -1257,6 +1257,10 @@ public static class CustomRuleEndpoints
             next.AllowMultiplePartnerPortals = current.AllowMultiplePartnerPortals;
             next.GhostOpponentMode = current.GhostOpponentMode;
             next.SelectedGhostLineupId = current.SelectedGhostLineupId;
+            next.AllMiniSizePolicy = current.AllMiniSizePolicy;
+            next.RandomTagWeights = current.RandomTagWeights?.NormalizedCopy();
+            next.MirrorLootEnabled = current.MirrorLootEnabled;
+            next.AllEnchantedMaxSlots = current.AllEnchantedMaxSlots;
             if (current.HistoricalCardOverrides is { Count: > 0 })
             {
                 next.HistoricalCardOverrides = new Dictionary<string, string>(

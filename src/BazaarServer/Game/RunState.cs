@@ -356,6 +356,12 @@ public sealed class RunState
     /// <summary>是否在退出当前战败 Loot 退场步骤后清空远征替换集状态（先执行 RewardDefeat 退场步骤再清理远征）。</summary>
     public bool PendingClearExpeditionAfterLoot { get; set; }
 
+    /// <summary>是否在离开当前夺舍镜像战利品货架后按 PvP 结算推进至下一天（确保 Hour 6 胜后夺舍完不卡日且兼容 Fates 压栈）。</summary>
+    public bool PendingAdvanceDayAfterMirrorLoot { get; set; }
+
+    /// <summary>在非遭遇选择态卖出重掷代币/罗盘后挂起，下一次返回或进入每小时遭遇选择（非 Hour 6 PvP）时自动重掷并清零。</summary>
+    public bool PendingRerollNextChoiceEncounters { get; set; }
+
     /// <summary>下一次构建全量 GameSim 时需随包临时附带的瞬态卡牌（如技能二合一融合源卡 Placement(Owner=Player)），构建后自动清空。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public List<CardEntry> PendingTransientSimCards { get; } = new();

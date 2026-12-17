@@ -635,7 +635,7 @@ public sealed class EncountersLootAndWhitelistTests
     [Theory]
     [InlineData(1000, 1000, 10, 4, 1, 1, 0.0, 1, 1)]   // 0% 伤血：仅得基础战败保底奖励
     [InlineData(1000, 500, 10, 4, 1, 1, 0.5, 6, 3)]    // 50% 伤血：5 + 1 = 6 金币，2 + 1 = 3 经验
-    [InlineData(1000, 200, 10, 4, 1, 1, 0.8, 9, 4)]    // 80% 伤血：8 + 1 = 9 金币，Floor(3.2) + 1 = 4 经验
+    [InlineData(1000, 200, 10, 4, 1, 1, 0.8, 9, 5)]    // 80% 伤血：原版 N+1 分母 Floor(0.8*11)+1=9 金币，Floor(0.8*5)+1=5 经验
     public void CalculateMonsterDefeatRewards_ShouldScaleGoldAndXpByDamageRatio(
         int maxHp,
         int remHp,

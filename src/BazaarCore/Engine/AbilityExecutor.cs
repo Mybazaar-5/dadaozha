@@ -1470,7 +1470,9 @@ public static class AbilityExecutor
                             }
                         }
 
+                        bool trackDerivedCooldownMax = IsDerivedCooldownMaxAttribute(attr);
                         double prev = card.GetAttribute(attr);
+                        double prevEffectiveCd = trackDerivedCooldownMax ? card.GetAttribute("CooldownMax") : 0.0;
                         int timedTokenId = 0;
                         if (attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase))
                         {
@@ -1584,6 +1586,23 @@ public static class AbilityExecutor
                                 SyncDirectQuestAttributeProgress(card, attr, prev, cur, cardOwner, sourceCard, ctx);
                             }
                             DispatchDetailed(ctx, "TTriggerOnCardAttributeChanged", cardOwner, sourceCard, card, cardOwner, attr, prev, cur);
+                        }
+                        if (trackDerivedCooldownMax && !card.IsDestroyed && !card.IsDisabled)
+                        {
+                            double curEffectiveCd = card.GetAttribute("CooldownMax");
+                            if (Math.Abs(curEffectiveCd - prevEffectiveCd) > 1e-6)
+                            {
+                                double prevDelta = ctx.LastAttributeChangeDelta;
+                                ctx.LastAttributeChangeDelta = curEffectiveCd - prevEffectiveCd;
+                                try
+                                {
+                                    DispatchDetailed(ctx, "TTriggerOnCardAttributeChanged", cardOwner, sourceCard, card, cardOwner, "CooldownMax", prevEffectiveCd, curEffectiveCd);
+                                }
+                                finally
+                                {
+                                    ctx.LastAttributeChangeDelta = prevDelta;
+                                }
+                            }
                         }
                     }
                     return true;
@@ -3348,7 +3367,9 @@ public static class AbilityExecutor
                 : sourceCard;
             if (targetCard == null) return false;
 
+            bool trackDerivedCooldownMax = IsDerivedCooldownMaxAttribute(attr);
             double prev = targetCard.GetAttribute(attr);
+            double prevEffectiveCd = trackDerivedCooldownMax ? targetCard.GetAttribute("CooldownMax") : 0.0;
             if (prev + 1e-9 < amt) return false;
             if (amt > 0)
             {
@@ -3370,6 +3391,24 @@ public static class AbilityExecutor
                     var cardOwner = TargetResolver.FindOwner(targetCard, ctx);
                     DispatchDetailed(ctx, "TTriggerOnCardAttributeChanged", cardOwner, sourceCard, targetCard, cardOwner, attr, prev, cur);
                 }
+                if (trackDerivedCooldownMax && !targetCard.IsDestroyed && !targetCard.IsDisabled)
+                {
+                    double curEffectiveCd = targetCard.GetAttribute("CooldownMax");
+                    if (Math.Abs(curEffectiveCd - prevEffectiveCd) > 1e-6)
+                    {
+                        var cardOwner = TargetResolver.FindOwner(targetCard, ctx);
+                        double prevDelta = ctx.LastAttributeChangeDelta;
+                        ctx.LastAttributeChangeDelta = curEffectiveCd - prevEffectiveCd;
+                        try
+                        {
+                            DispatchDetailed(ctx, "TTriggerOnCardAttributeChanged", cardOwner, sourceCard, targetCard, cardOwner, "CooldownMax", prevEffectiveCd, curEffectiveCd);
+                        }
+                        finally
+                        {
+                            ctx.LastAttributeChangeDelta = prevDelta;
+                        }
+                    }
+                }
             }
             return true;
         }
@@ -3378,6 +3417,11 @@ public static class AbilityExecutor
         RuleExecutionContext.NotifyUnknownRuleType(ctx, "TActionCost", cost.Type);
         return false;
     }
+
+    /// <summary>判断属性变更是否会派生改变目标卡的有效 <c>CooldownMax</c>（含 1000ms 官方下限）。</summary>
+    internal static bool IsDerivedCooldownMaxAttribute(string attr)
+        => attr.Equals("PercentCooldownReduction", StringComparison.OrdinalIgnoreCase)
+        || attr.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase);
 
     private static double EvalActionAmount(RuleNode action, CardInstance sourceCard, RuleExecutionContext ctx, string fallbackAttr, double defaultVal = 0)
     {

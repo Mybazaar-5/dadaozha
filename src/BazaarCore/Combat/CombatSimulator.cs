@@ -1264,6 +1264,42 @@ public static class CombatSimulator
 
         List<(PlayerState Owner, CardInstance Card, string AttrName, double PrevValue, double CurValue)>? pendingInitAuraQuestChanges = null;
 
+        void CollectWatchedCooldownMaxCards(
+            PlayerState side,
+            Dictionary<string, List<IndexedAbility>> trigIdx,
+            ref List<(PlayerState Owner, CardInstance Card, double PrevCd)>? watched,
+            ref bool watchAllBoardCards)
+        {
+            if (watchAllBoardCards) return;
+            if (!trigIdx.TryGetValue("TTriggerOnCardAttributeChanged", out var abList) || abList.Count == 0)
+                return;
+            for (int i = 0; i < abList.Count; i++)
+            {
+                var entry = abList[i];
+                if (entry.Card.IsDestroyed || entry.Card.IsDisabled) continue;
+                var attrFilter = entry.Ability.Trigger?.ResolveAttributeChangedFilter(isPlayer: false);
+                if (!string.Equals(attrFilter, "CooldownMax", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var subj = entry.Ability.Trigger?.Subject;
+                if (subj == null || string.Equals(subj.Type, "TTargetCardSelf", StringComparison.Ordinal))
+                {
+                    watched ??= new List<(PlayerState, CardInstance, double)>(2);
+                    bool exists = false;
+                    for (int j = 0; j < watched.Count; j++)
+                    {
+                        if (ReferenceEquals(watched[j].Card, entry.Card)) { exists = true; break; }
+                    }
+                    if (!exists)
+                        watched.Add((side, entry.Card, entry.Card.GetAttribute("CooldownMax")));
+                }
+                else
+                {
+                    watchAllBoardCards = true;
+                    return;
+                }
+            }
+        }
+
         void RecalculateCombatAuras(bool emitFlyingTriggers = true, bool allowCyclicStep = true)
         {
             auraDirty = false;
@@ -1271,6 +1307,30 @@ public static class CombatSimulator
             bool hasPrevTrackedAuras = prevAuraTargets != null && prevAuraTargets.Count > 0;
             if (!auraTracker.HasAnyCombatAura && !AuraEngine.HasAnyAuraSource(p1, p2) && !AuraEngine.HasAnyAppliedAuraModifiers(p1, p2) && !hasPrevTrackedAuras)
                 return;
+            List<(PlayerState Owner, CardInstance Card, double PrevCd)>? watchedCooldownMaxCards = null;
+            if (emitFlyingTriggers && fightStarted && p1BaseCtx != null && p2BaseCtx != null)
+            {
+                if (triggerIndexDirty) EnsureTriggerIndex();
+                bool watchAllBoard = false;
+                CollectWatchedCooldownMaxCards(p1, p1TriggerIndex, ref watchedCooldownMaxCards, ref watchAllBoard);
+                CollectWatchedCooldownMaxCards(p2, p2TriggerIndex, ref watchedCooldownMaxCards, ref watchAllBoard);
+                if (watchAllBoard)
+                {
+                    watchedCooldownMaxCards = new List<(PlayerState, CardInstance, double)>(p1.Hand.Cards.Count + p2.Hand.Cards.Count);
+                    for (int i = 0; i < p1.Hand.Cards.Count; i++)
+                    {
+                        var c = p1.Hand.Cards[i];
+                        if (!c.IsDestroyed && !c.IsDisabled)
+                            watchedCooldownMaxCards.Add((p1, c, c.GetAttribute("CooldownMax")));
+                    }
+                    for (int i = 0; i < p2.Hand.Cards.Count; i++)
+                    {
+                        var c = p2.Hand.Cards[i];
+                        if (!c.IsDestroyed && !c.IsDisabled)
+                            watchedCooldownMaxCards.Add((p2, c, c.GetAttribute("CooldownMax")));
+                    }
+                }
+            }
             List<(PlayerState Owner, CardInstance Card, string AttrName, double PrevValue)>? watchedQuestAttrs = null;
             if (questDispatchDepth < 4 && (p1HasQuests || p2HasQuests))
             {
@@ -1327,6 +1387,18 @@ public static class CombatSimulator
             finally
             {
                 auraRecalcDepth--;
+            }
+
+            if (watchedCooldownMaxCards != null)
+            {
+                for (int ci = 0; ci < watchedCooldownMaxCards.Count; ci++)
+                {
+                    var (cOwner, cCard, prevCd) = watchedCooldownMaxCards[ci];
+                    if (cCard.IsDestroyed || cCard.IsDisabled) continue;
+                    double curCd = cCard.GetAttribute("CooldownMax");
+                    if (Math.Abs(curCd - prevCd) > 1e-6)
+                        DispatchEvent("TTriggerOnCardAttributeChanged", cOwner, cCard, cCard, cOwner, "CooldownMax", prevCd, curCd);
+                }
             }
 
             if (watchedQuestAttrs != null && questDispatchDepth < 4)
@@ -3482,14 +3554,21 @@ public static class CombatSimulator
                 if (exp.Card != null)
                 {
                     bool hadKeyBefore = exp.Card.HasAnyAttributeKey(exp.Attribute);
+                    bool trackDerivedCooldownMax = AbilityExecutor.IsDerivedCooldownMaxAttribute(exp.Attribute);
                     double prev = exp.Card.GetAttribute(exp.Attribute);
+                    double prevEffectiveCd = trackDerivedCooldownMax ? exp.Card.GetAttribute("CooldownMax") : 0.0;
                     if (exp.TokenId > 0)
                         exp.Card.RevertTimedCombatModifier(exp.TokenId);
                     else
                         exp.Card.RevertCombatAttributeModifier(exp.Attribute, exp.Operation, exp.Value);
                     double cur = exp.Card.GetAttribute(exp.Attribute);
+                    double curEffectiveCd = trackDerivedCooldownMax ? exp.Card.GetAttribute("CooldownMax") : 0.0;
+                    bool derivedCdChanged = trackDerivedCooldownMax
+                        && !exp.Card.IsDestroyed
+                        && !exp.Card.IsDisabled
+                        && Math.Abs(curEffectiveCd - prevEffectiveCd) > 1e-6;
                     bool keyDeleted = hadKeyBefore && !exp.Card.HasAnyAttributeKey(exp.Attribute);
-                    if (Math.Abs(cur - prev) > 1e-6 || keyDeleted)
+                    if (Math.Abs(cur - prev) > 1e-6 || keyDeleted || derivedCdChanged)
                     {
                         var owner = FindCardOwnerFast(exp.Card) ?? p2;
                         if (exp.Attribute.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
@@ -3529,6 +3608,8 @@ public static class CombatSimulator
                         }
                         if (Math.Abs(cur - prev) > 1e-6)
                             DispatchEvent("TTriggerOnCardAttributeChanged", owner, exp.Card, exp.Card, owner, exp.Attribute, prev, cur);
+                        if (derivedCdChanged)
+                            DispatchEvent("TTriggerOnCardAttributeChanged", owner, exp.Card, exp.Card, owner, "CooldownMax", prevEffectiveCd, curEffectiveCd);
                     }
                 }
                 else if (exp.Player != null)
