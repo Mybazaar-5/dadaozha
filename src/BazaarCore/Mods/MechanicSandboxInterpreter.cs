@@ -312,6 +312,63 @@ public static class MechanicSandboxInterpreter
                         runtime.QueuePostCombatModifyAttr(targets[t], attr, step.Operation ?? "Add", val, def.Id, step.GrantIfMissing);
                     break;
                 }
+
+                case "projectstashtohand":
+                {
+                    double ratio = (step.Value ?? step.Amount) != null
+                        ? EvaluateValue(step.Value ?? step.Amount, def, attachment, selfCard, ownerPlayer, opponentPlayer, pipeEvent, runtime)
+                        : 0.5;
+                    IReadOnlyList<CardInstance>? explicitTargets = step.TargetSpec != null
+                        ? runtime.ResolveTargets(
+                            step.TargetSpec, selfCard, ownerPlayer, opponentPlayer, pipeEvent,
+                            k => ResolveParamString(k, def, attachment),
+                            k => ResolveParamNumber(k, def, attachment))
+                        : null;
+                    runtime.ProjectStashToHand(ownerPlayer, selfCard, explicitTargets, ratio);
+                    break;
+                }
+
+                case "proxyfirestashcard":
+                {
+                    int? intervalMs = step.IntervalMs != null
+                        ? (int)Math.Round(EvaluateValue(step.IntervalMs, def, attachment, selfCard, ownerPlayer, opponentPlayer, pipeEvent, runtime))
+                        : null;
+                    runtime.ProxyFireStashCard(ownerPlayer, selfCard, intervalMs);
+                    break;
+                }
+
+                case "triggerhalfchargedmulticast":
+                {
+                    int? intervalMs = step.IntervalMs != null
+                        ? (int)Math.Round(EvaluateValue(step.IntervalMs, def, attachment, selfCard, ownerPlayer, opponentPlayer, pipeEvent, runtime))
+                        : null;
+                    runtime.TriggerHalfChargedMulticast(ownerPlayer, selfCard, intervalMs);
+                    break;
+                }
+
+                case "enablecircularboard":
+                {
+                    int chargeMs = (step.Amount ?? step.Value) != null
+                        ? (int)Math.Round(EvaluateValue(step.Amount ?? step.Value, def, attachment, selfCard, ownerPlayer, opponentPlayer, pipeEvent, runtime))
+                        : 0;
+                    runtime.EnableCircularBoard(ownerPlayer, chargeMs);
+                    break;
+                }
+
+                case "enablelagburst":
+                {
+                    int burstMs = (step.DelayMs ?? step.PayloadValue) != null
+                        ? (int)Math.Round(EvaluateValue(step.DelayMs ?? step.PayloadValue, def, attachment, selfCard, ownerPlayer, opponentPlayer, pipeEvent, runtime))
+                        : 1000;
+                    double boostPct = (step.Amount ?? step.Value) != null
+                        ? EvaluateValue(step.Amount ?? step.Value, def, attachment, selfCard, ownerPlayer, opponentPlayer, pipeEvent, runtime)
+                        : 45.0;
+                    int periodicMs = step.IntervalMs != null
+                        ? (int)Math.Round(EvaluateValue(step.IntervalMs, def, attachment, selfCard, ownerPlayer, opponentPlayer, pipeEvent, runtime))
+                        : 0;
+                    runtime.EnableLagBurst(ownerPlayer, burstMs, boostPct, periodicMs);
+                    break;
+                }
             }
         }
         return StepFlowControl.Continue;

@@ -523,7 +523,7 @@ public sealed class CustomMutatorRuleSummary
 }
 
 /// <summary>
-/// 全局 14 条肉鸽突变词条权威目录与冲突消解工具。
+/// 全局 15 条肉鸽突变词条权威目录与冲突消解工具。
 /// </summary>
 public static class MutatorCatalog
 {
@@ -544,8 +544,9 @@ public static class MutatorCatalog
     public const string EventCarnival = "event_carnival";
     public const string IronmanNoFates = "ironman_no_fates";
     public const string CrossHeroChaos = "cross_hero_chaos";
+    public const string VersionChaos = "version_chaos";
 
-    /// <summary>全部 14 条肉鸽突变词条定义。</summary>
+    /// <summary>全部 15 条肉鸽突变词条定义。</summary>
     public static IReadOnlyList<MutatorMetadata> All { get; } =
     [
         new(TurboFrenzy, "极速狂潮", "全员物品冷却 -35%（下限 500ms），沙暴提前 5 秒启动", "pace", +0.25, IsPositive: false,
@@ -589,10 +590,13 @@ public static class MutatorCatalog
             Parameters: new Dictionary<string, double> { ["disableFates"] = 1, ["startingPrestige"] = 10 }),
         new(CrossHeroChaos, "跨界异变", "每家常规商店额外混入 1~2 件跨英雄高阶物品", null, +0.20, IsPositive: true,
             TargetHook: "ShopEngine",
-            Parameters: new Dictionary<string, double> { ["minExtraCrossHeroItems"] = 1, ["maxExtraCrossHeroItems"] = 2 })
+            Parameters: new Dictionary<string, double> { ["minExtraCrossHeroItems"] = 1, ["maxExtraCrossHeroItems"] = 2 }),
+        new(VersionChaos, "版本乱战", "每日全盘拥有历史版本的卡牌随机切换历史版本，开局赠送「版本定格锚」保护最右侧物品免疫切换，20%概率触发黄金怀旧日", null, +0.25, IsPositive: true,
+            TargetHook: "RunEngine/ShopEngine",
+            Parameters: new Dictionary<string, double> { ["goldenNostalgiaChance"] = 0.20, ["grantFreezeAnchor"] = 1 })
     ];
 
-    /// <summary>按词条 ID 索引（大小写不敏感，仅含内置 14 条）。</summary>
+    /// <summary>按词条 ID 索引（大小写不敏感，仅含内置 15 条）。</summary>
     public static IReadOnlyDictionary<string, MutatorMetadata> ById { get; } =
         All.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
 

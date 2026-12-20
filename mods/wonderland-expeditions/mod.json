@@ -1,0 +1,24 @@
+{
+  "$schema": "../../docs/schemas/bazaar-mod.schema.json#/$defs/ModManifest",
+  "schemaVersion": 1,
+  "id": "wonderland-expeditions",
+  "name": "奇境探险扩展包",
+  "displayNameZh": "奇境探险扩展包",
+  "version": "1.0.0",
+  "author": "大盗扎官方预置",
+  "description": "Wonderland Expeditions: 4 complete 5-hour themed expeditions rotating on non-conflict days (Days 7, 8, 11, 13; repeats every 6 days in Endless) plus 8 Legendary relics with circular boards, lag-burst amplifiers, half-charged multicasts, time-anchor revision locks, soul grafting, and 4D stash projection.",
+  "descriptionZh": "官方内置奇境探险扩展包：包含 4 座完整 5 小时主题奇境（《第 11 次修复：黄雾与错位回档异界》、《时空回溯档案馆》、《禁忌缝合工坊》、《四维背包：次元仓库危机》），于 Day 7 / 8 / 11 / 13 轮换登场（无尽模式每 6 天轮换复刷，完美避开官方远征与镜中世界），并收录 8 件专属传说遗物，涵盖环形棋盘、蓄压齐爆、冷却过半连发、历史版本定格、双卡灵魂缝合与四维背包联动玩法。",
+  "scope": "singleplayer-only",
+  "affectsGhostPool": false,
+  "enabledByDefault": true,
+  "loadOrder": 85,
+  "dependencies": [],
+  "contentRoots": {
+    "cards": "cards/custom_cards.json",
+    "events": "events/custom_events.json",
+    "mechanics": "mechanics/custom_mechanics.json",
+    "localization": "localization/zh-CN.json",
+    "assets": "assets/*",
+    "artManifest": "assets/art_manifest.json"
+  }
+}

@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarLauncher.Core;
+using BazaarLauncher.Modules.DesktopR16;
 using BazaarModSdk;
 using BepInEx.Configuration;
 using HarmonyLib;
@@ -88,6 +89,12 @@ internal sealed class AdvisorCardStatDto
     public int CastCount;
     public float Damage;
     public float Defense;
+    public double Damage15 = double.NaN;
+    public double Damage30 = double.NaN;
+    public double Damage45 = double.NaN;
+    public double Defense15 = double.NaN;
+    public double Defense30 = double.NaN;
+    public double Defense45 = double.NaN;
     public string TooltipSummary = string.Empty;
 }
 
@@ -1057,6 +1064,18 @@ internal static class AdvisorHudCore
         int windowSec,
         bool allowTemplateFallback = false)
     {
+        string result = BuildTooltipTriggerSummaryCore(board, instanceId, templateId, windowSec, allowTemplateFallback);
+        Desktop.ApplyTooltipTriggerSummaryOverride(board, instanceId, ref result);
+        return result;
+    }
+
+    private static string BuildTooltipTriggerSummaryCore(
+        AdvisorBoardDto board,
+        string instanceId,
+        string templateId,
+        int windowSec,
+        bool allowTemplateFallback = false)
+    {
         if (board == null || board.Cards == null || board.Cards.Count == 0) return string.Empty;
 
         AdvisorCardStatDto matched = null;
@@ -1448,6 +1467,12 @@ internal static class AdvisorHudCore
                     CastCount = ReadInt(cObj, "castCount", "CastCount"),
                     Damage = ReadFloat(cObj, "damage", "Damage"),
                     Defense = ReadFloat(cObj, "defense", "Defense"),
+                    Damage15 = ReadFloat(cObj, "damage15", "Damage15", float.NaN),
+                    Damage30 = ReadFloat(cObj, "damage30", "Damage30", float.NaN),
+                    Damage45 = ReadFloat(cObj, "damage45", "Damage45", float.NaN),
+                    Defense15 = ReadFloat(cObj, "defense15", "Defense15", float.NaN),
+                    Defense30 = ReadFloat(cObj, "defense30", "Defense30", float.NaN),
+                    Defense45 = ReadFloat(cObj, "defense45", "Defense45", float.NaN),
                     TooltipSummary = ReadStr(cObj, "tooltipSummary", "TooltipSummary"),
                 });
             }
@@ -2441,6 +2466,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         var inst = Instance;
         if (inst == null || !inst._moduleActive || __instance == null) return;
         InvokeGuardedStatic(inst, "TooltipShow", __instance, s_onTooltipRefresh);
+        Desktop.Handle(1, __instance);
     }
 
     private static void OnTooltipRenderPostfix(object __instance)
@@ -2448,6 +2474,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         var inst = Instance;
         if (inst == null || !inst._moduleActive || __instance == null || _inTooltipResetDepth > 0) return;
         InvokeGuardedStatic(inst, "TooltipRender", __instance, s_onTooltipRefresh);
+        Desktop.Handle(1, __instance);
     }
 
     private static void OnTooltipResetPrefix()
@@ -2468,6 +2495,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private static void OnTooltipFadeOutPostfix(object __instance)
     {
+        Desktop.Handle(2, __instance);
         var inst = Instance;
         if (inst == null || __instance == null) return;
         InvokeGuardedStatic(inst, "TooltipFadeOut", __instance, s_onTooltipHide);
@@ -3047,6 +3075,18 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void HandleCardHoverEnter(object ctrlObj, bool isSkillProxy)
     {
+        try
+        {
+            HandleCardHoverEnterCore(ctrlObj, isSkillProxy);
+        }
+        finally
+        {
+            Desktop.OnHostCardHoverEnter(ctrlObj, isSkillProxy);
+        }
+    }
+
+    private void HandleCardHoverEnterCore(object ctrlObj, bool isSkillProxy)
+    {
         if (!_wasInRun || !IsHudMasterEnabled()) return;
         if (ctrlObj is not Component ctrlComp || !ctrlComp || !ctrlComp.gameObject || !ctrlComp.gameObject.activeInHierarchy) return;
         if (_cardPreviewBaseType != null && _cardPreviewBaseType.IsInstanceOfType(ctrlComp)) return;
@@ -3152,6 +3192,18 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void HandleCardHoverExit(object ctrlObj, bool isSkillProxy)
     {
+        try
+        {
+            HandleCardHoverExitCore(ctrlObj, isSkillProxy);
+        }
+        finally
+        {
+            Desktop.OnHostCardHoverExit(ctrlObj);
+        }
+    }
+
+    private void HandleCardHoverExitCore(object ctrlObj, bool isSkillProxy)
+    {
         if (ctrlObj is not Component ctrlComp || !ctrlComp) return;
         if (!isSkillProxy && _encounterCtrlType != null && _encounterCtrlType.IsInstanceOfType(ctrlComp))
         {
@@ -3240,6 +3292,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void RefreshTooltipTriggerFooter(object tooltipCtrlObj)
     {
+        if (Desktop.IsActive) return;
         if (_inTooltipResetDepth > 0 || _inTooltipFooterRefreshDepth > 0) return;
         if (tooltipCtrlObj is not Component ctrlComp || !ctrlComp || !ctrlComp.gameObject || !ctrlComp.gameObject.activeInHierarchy)
         {
@@ -4528,6 +4581,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         _collapsedEarGo.SetActive(false);
         _curvePanelGo.SetActive(false);
         RefreshChartControlsAndAxisLabels();
+        Desktop.Handle(8, this);
     }
 
     private static void SetCornerRect(RectTransform rt, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 pos, Vector2 size)
@@ -5075,6 +5129,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void TrackEnchantmentPreviewForCard(object cardObj)
     {
+        if (Desktop.IsActive) return;
         if (cardObj == null || !_wasInRun || !_moduleActive) return;
         try
         {
@@ -5157,6 +5212,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void ApplyActiveEnchantmentPreviewToUi()
     {
+        if (Desktop.IsActive) return;
         if (_enchantmentDrawerGo == null) return;
         var dto = _activeEnchantmentPreview;
         bool shouldShow = _showEnchantmentDrawer && dto != null && dto.Ok && dto.Enchantments != null && dto.Enchantments.Count > 0;
@@ -5416,6 +5472,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         {
             _encounterPreviewGo.SetActive(false);
         }
+        Desktop.OnHostDismissEncounterPreview();
     }
 
     private void ClearEncounterPreviewState()
@@ -5493,6 +5550,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void ApplyEncounterPreviewToUi()
     {
+        Desktop.Handle(3, this);
         if (_encounterPreviewGo == null || _encounterPreviewScroll?.Content == null) return;
 
         var dto = _activeEncounterPreview;
@@ -5600,10 +5658,12 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         }
 
         ApplyEncounterPreviewLayout(dto);
+        Desktop.Handle(4, this);
     }
 
     private void ApplyEncounterPreviewLayout(AdvisorEncounterPreviewDto dto)
     {
+        if (!Desktop.OnHostApplyEncounterPreviewLayout(this)) return;
         if (_encounterPreviewRt == null) return;
 
         float canvasW = _canvasRt != null && _canvasRt.rect.width > 200f ? _canvasRt.rect.width : 1920f;
@@ -5649,6 +5709,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         bool inPostCombat,
         bool tooltipLocked)
     {
+        if (!Desktop.OnHostTickEncounterPreview(this, storageOpen, inCombat, inPostCombat)) return;
         if (_encounterPreviewGo == null) return;
         if (string.IsNullOrEmpty(_selectedEncounterTemplateId))
         {

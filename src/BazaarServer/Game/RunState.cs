@@ -1,4 +1,6 @@
 using System.Collections.Frozen;
+using System.Text.Json;
+using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
 using BazaarCore.Runtime;
@@ -246,6 +248,12 @@ public sealed class RunState
 
     /// <summary>Wave 4A #1：Hour 5→6 推进因触发升级而暂缓切至 HoursInADay，待全部连升结束后再推进至 Hour 6 PvP。</summary>
     public bool PendingAdvanceHourAfterLevelUp { get; set; }
+
+    /// <summary>G-02（#5979-#5980）：标记当前战斗由零耗时根遭遇（如 Thieves Guild -> Hostile Takeover -> Mr. Moo）派生，战后退出回当前小时 Choice 而不消耗小时数。</summary>
+    public bool ZeroHourReturnAfterCombat { get; set; }
+
+    /// <summary>G-06b（#5565）：标记本局厨师 Jules Lv8 双高温炉/双冷藏箱已发放，防止兼容旧 DB 重复触发。</summary>
+    public bool JulesLv8DualSocketGranted { get; set; }
 
     /// <summary>Wave 4A #1：记录已派发过 OnHourStarted 的 (Day, Hour)，防止极端边界回退重试时重复派发同小时起始效果。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -550,6 +558,8 @@ public sealed class RunState
     public void ApplyLayeredPlayerStateTo(PlayerState ps)
     {
         ArgumentNullException.ThrowIfNull(ps);
+        // G-05（MF99367B85F70）：任何 PlayerState 构建前确保 Custom_8 >= Defeats，杜绝英雄交锋记录读到 0
+        EnsurePvpDefeatCounterSynced();
 
         var allKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var k in BasePlayerAttributes.Keys) allKeys.Add(k);
@@ -979,16 +989,166 @@ public sealed class RunState
     /// <summary>当前探险内已进入过的房间 ID 集合（用于去重与多舱室推进）。</summary>
     public HashSet<string> ExpeditionVisitedRoomIds { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>V4 奇境动态步骤实例级中文文案覆写（如三标签盲抽选项、三选一换位预览、摇号机动态费用、灵魂缝合成品预览）。</summary>
+    public sealed class DynamicStepBindingOverride
+    {
+        public string? TitleZh { get; set; }
+        public string? TitleEn { get; set; }
+        public string? DescZh { get; set; }
+        public List<string>? ActiveTooltipsZh { get; set; }
+        public List<string>? PassiveTooltipsZh { get; set; }
+    }
+
+    /// <summary>V4 奇境一 H2 预生成的合法手牌换位方案（确保跨尺寸 100% 不叠格）。</summary>
+    public sealed class PlannedHandSwapOption
+    {
+        public int OptionIndex { get; set; }
+        public string SummaryZh { get; set; } = string.Empty;
+        public List<string> InvolvedInstanceIds { get; set; } = new();
+        public List<int> TargetSlots { get; set; } = new();
+    }
+
+    /// <summary>V4 奇境一：手牌焊死至该天 PvP 结束（非空且等于当前 Day 时拒绝一切 Hand 移位/卖卡）。</summary>
+    public uint? HandLockedUntilPvpDay { get; set; }
+
+    /// <summary>V4 奇境一：手牌焊死提示横幅中文文案。</summary>
+    public string? HandLockedBannerZh { get; set; }
+
+    /// <summary>V4 领域舞台表现层特效列表（UpperYellowFog / BlindBoxCards / BoardLockedChains / OpeningLagOverlay / RetroSepiaFilter）。</summary>
+    public List<string> ActiveStageEffects { get; } = new();
+
+    /// <summary>V4 领域舞台顶部横幅中文提示。</summary>
+    public string? ActiveStageBannerZh { get; set; }
+
+    /// <summary>V4 奇境一盲盒黑市：当前货架中处于盲盒遮罩态的实例 ID 集合（购入或离店自动移除）。</summary>
+    public HashSet<string> BlindBoxInstanceIds { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>V4 奇境一 H1：玩家盲选的流派标签过滤词（驱动盲盒黑市货池）。</summary>
+    public string? ActiveTagFilter { get; set; }
+
+    /// <summary>V4 多探险防重池：本局已进入/完成过的奇境替换集 ID 列表（用于 OncePerRun 过滤）。</summary>
+    public List<string> CompletedExpeditionSetIds { get; } = new();
+
+    /// <summary>V4 版本乱战 / 时空回溯档案馆：通过「永恒时空钉」永久锁定当前历史版本的模板 ID 集合。</summary>
+    public HashSet<string> PinnedHistoricalTemplates { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>V4 时空回溯档案馆 H3：当前摇号次数（驱动 2 → 4 → 8 → 16 → 32... 指数翻倍费用）。</summary>
+    public int VersionRerollCount { get; set; }
+
+    /// <summary>V4 禁忌缝合工坊 H3：选定的灵魂缝合配方（CompactCarrier | DualCore | MutantCatalyst）。</summary>
+    public string? ActiveGraftRecipeId { get; set; }
+
+    /// <summary>V4 禁忌缝合工坊 H4：击败失控缝合体后获得的稳定器，免疫缝合冷却负面惩罚。</summary>
+    public bool GraftStabilizerOwned { get; set; }
+
+    /// <summary>V4 奇境一 H4：试用的故障模块（ouroboros | lag_burst | ghost_echo），仅作用于当日终局战，战后自动清零。</summary>
+    public string? TrialFaultModuleId { get; set; }
+
+    /// <summary>V4 开局卡顿齐爆毫秒数（供 /api/mods/active-bindings 下发 1s 卡顿同步气泡）。</summary>
+    public int OpeningLagBurstMs { get; set; }
+
+    /// <summary>V4 版本乱战：当日是否触发 20% 概率的「黄金怀旧日」。</summary>
+    public bool IsGoldenNostalgiaDay { get; set; }
+
+    /// <summary>V4 版本乱战：当日全库历史版本大洗牌中文播报摘要。</summary>
+    public string? DailyVersionChaosSummaryZh { get; set; }
+
+    /// <summary>V4 奇境一 H1 当前待选的 3 个流派标签（按步骤槽位 0/1/2 对应）。</summary>
+    public List<string> PendingTagBlindChoices { get; } = new();
+
+    /// <summary>V4 奇境一 H2 当前预生成的 3 套合法手牌换位方案（按步骤槽位 0/1/2 对应）。</summary>
+    public List<PlannedHandSwapOption> PendingHandSwapPlans { get; } = new();
+
+    /// <summary>V4 奇境商店当前剩余免费刷新次数（由 EncounterShopRules.FreeRerolls 驱动）。</summary>
+    public int PendingShopFreeRerollsRemaining { get; set; }
+
+    /// <summary>V4 当前动态遭遇步骤的实例级中文文案覆写（不落盘、清货架时自动清空，供 active-bindings 下发实时预览）。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Dictionary<string, DynamicStepBindingOverride> DynamicStepTextOverrides { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>V4 本场战斗中敌方缝合怪（如失控缝合体 #09）的灵魂缝合元数据映射（InstanceId → GraftedCardData），供 active-bindings 合成对手缝合卡双段中文 Tooltip。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Dictionary<string, GraftedCardData> ActiveCombatOpponentGraftedData { get; } = new(StringComparer.Ordinal);
+
     /// <summary>P1-04：当前生效的切板场景覆盖 ID（源自遭遇卡 BoardOverride，退出探险/切板遭遇时复位为 null，并同步写入 RunStateSnapshotDTO.Board）。</summary>
     public string? CurrentBoardId { get; set; }
 
+    /// <summary>安全添加一项合法领域舞台特效（自动去重）。</summary>
+    public bool AddStageEffect(string? effectName)
+    {
+        if (string.IsNullOrWhiteSpace(effectName)) return false;
+        string clean = effectName.Trim();
+        if (ActiveStageEffects.Contains(clean, StringComparer.OrdinalIgnoreCase))
+            return false;
+        ActiveStageEffects.Add(clean);
+        return true;
+    }
+
+    /// <summary>安全移除一项领域舞台特效。</summary>
+    public bool RemoveStageEffect(string? effectName)
+    {
+        if (string.IsNullOrWhiteSpace(effectName)) return false;
+        int removed = ActiveStageEffects.RemoveAll(e => string.Equals(e, effectName.Trim(), StringComparison.OrdinalIgnoreCase));
+        return removed > 0;
+    }
+
+    /// <summary>判断手牌区当前是否处于奇境焊死态。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsHandLockedNow => HandLockedUntilPvpDay.HasValue && HandLockedUntilPvpDay.Value == Day;
+
+    /// <summary>
+    /// 统一清理奇境舞台与瞬态交互状态（离开替换集 / PvP 结束 / 跨天 / 开局 / 终局时调用）。
+    /// 当 <paramref name="clearHandLock"/> 为 true 时一并解除手牌焊死与锁链特效。
+    /// </summary>
+    public void ClearRealmStageState(bool clearHandLock)
+    {
+        bool hadAny = ActiveStageEffects.Count > 0
+            || !string.IsNullOrWhiteSpace(ActiveStageBannerZh)
+            || BlindBoxInstanceIds.Count > 0
+            || !string.IsNullOrWhiteSpace(ActiveTagFilter)
+            || !string.IsNullOrWhiteSpace(TrialFaultModuleId)
+            || OpeningLagBurstMs != 0
+            || PendingTagBlindChoices.Count > 0
+            || PendingHandSwapPlans.Count > 0
+            || PendingShopFreeRerollsRemaining > 0
+            || DynamicStepTextOverrides.Count > 0
+            || (clearHandLock && (HandLockedUntilPvpDay.HasValue || !string.IsNullOrWhiteSpace(HandLockedBannerZh)));
+
+        BlindBoxInstanceIds.Clear();
+        ActiveTagFilter = null;
+        TrialFaultModuleId = null;
+        OpeningLagBurstMs = 0;
+        PendingTagBlindChoices.Clear();
+        PendingHandSwapPlans.Clear();
+        PendingShopFreeRerollsRemaining = 0;
+        DynamicStepTextOverrides.Clear();
+
+        if (clearHandLock || !IsHandLockedNow)
+        {
+            HandLockedUntilPvpDay = null;
+            HandLockedBannerZh = null;
+            ActiveStageEffects.Clear();
+            ActiveStageBannerZh = null;
+        }
+        else
+        {
+            ActiveStageEffects.Clear();
+            ActiveStageEffects.Add("BoardLockedChains");
+            ActiveStageBannerZh = null;
+        }
+
+        if (hadAny)
+            VisualBindingsRevision++;
+    }
+
     /// <summary>清空当前替换遭遇集与探险上下文状态（不含 CurrentBoardId，由调用方按需伴随 StateTransitioned 发复位事件）。</summary>
-    public void ClearActiveReplacementSet()
+    public void ClearActiveReplacementSet(bool clearHandLock = false)
     {
         ActiveReplacementSetId = null;
         ActiveExpeditionId = null;
         ActiveExpeditionVariant = null;
         ExpeditionVisitedRoomIds.Clear();
+        ClearRealmStageState(clearHandLock);
     }
 
     /// <summary>
@@ -998,7 +1158,7 @@ public sealed class RunState
     {
         VisitedDayEncounterIds.Clear();
         ClearOfferedDayEncounters();
-        ClearActiveReplacementSet();
+        ClearActiveReplacementSet(clearHandLock: true);
     }
 
     /// <summary>本局运行期动态遭遇排除集（初始化自 GameMode.ExclusionSet，并支持 Burn it Down 等事件动态增删）。</summary>
@@ -1109,6 +1269,9 @@ public sealed class RunState
         /// <summary>持久层额外附魔槽镜像（与 CoreCard.PermanentExtraEnchantments 同源，供 CoreCard == null 重建无损还原且自然兼容旧存档）。</summary>
         public List<string>? CachedExtraEnchantments { get; set; }
 
+        /// <summary>V4 禁忌卡牌灵魂缝合持久化镜像（与 CoreCard.GraftedData 同源，供 EnsureCoreCard 与快照序列化 100% 无损重建）。</summary>
+        public GraftedCardData? GraftedData { get; set; }
+
         /// <summary>最近一次同步到客户端/侧带的额外附魔键（用于精准检测多附魔增删并递增 VisualBindingsRevision）。</summary>
         [System.Text.Json.Serialization.JsonIgnore]
         internal string? LastSyncedExtraEnchantmentsKey { get; set; }
@@ -1137,6 +1300,8 @@ public sealed class RunState
             CachedExtraEnchantments = core.PermanentExtraEnchantments.Count > 0
                 ? new List<string>(core.PermanentExtraEnchantments)
                 : null;
+            if (core.GraftedData != null)
+                GraftedData = core.GraftedData.Clone();
 
             System.Diagnostics.Debug.Assert(
                 HasAlignedCoreCardId,
@@ -1144,11 +1309,182 @@ public sealed class RunState
         }
     }
 
+    /// <summary>
+    /// V4 唯一灵魂缝合重建入口（供 RunSnapshotSerializer.RebuildCoreCard 与 RunEngine.EnsureCoreCard 共同复用）：
+    /// 根据持久化 <see cref="GraftedCardData"/> 无损重建 <see cref="CardInstance.GraftedData"/>、
+    /// <see cref="CardInstance.GraftedAbilities"/> 与 <see cref="CardInstance.GraftedAuras"/>，并刷新有效能力与基础属性。
+    /// </summary>
+    public static void RestoreGraftedStateOnCoreCard(
+        CardInstance core,
+        GraftedCardData? graftedData,
+        GameDataRepository? repo)
+    {
+        ArgumentNullException.ThrowIfNull(core);
+        if (graftedData == null)
+            return;
+
+        core.GraftedData = graftedData.Clone();
+        core.GraftedAbilities.Clear();
+        core.GraftedAuras.Clear();
+
+        // 1. 合法标签补齐（严守 CardTagContract 禁写 Tiny）
+        if (graftedData.GraftedTags is { Count: > 0 })
+        {
+            var existingTags = new HashSet<string>(core.GetOfficialVisibleTags(), StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < graftedData.GraftedTags.Count; i++)
+            {
+                string rawTag = graftedData.GraftedTags[i];
+                if (!CardTagContract.TryAcceptVisibleTag(rawTag)) continue;
+                string cleanTag = rawTag.Trim();
+                if (!existingTags.Contains(cleanTag))
+                {
+                    core.AddTag(cleanTag, DurationTarget.Permanent);
+                    existingTags.Add(cleanTag);
+                }
+            }
+        }
+
+        // 2. 基于供体模板按原 ID 与防死循环熔断上限无损重建 GraftedAbilities / GraftedAuras
+        var donorTpl = !string.IsNullOrWhiteSpace(graftedData.DonorTemplateId)
+            ? repo?.GetCard(graftedData.DonorTemplateId.Trim())
+            : null;
+        if (donorTpl != null)
+        {
+            var donorProbe = new CardInstance(donorTpl, SpawnQueryEngine.ClampToSupportedTier(donorTpl, core.Tier));
+            var wantedAbilities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (graftedData.GraftedActiveAbilityIds != null)
+            {
+                foreach (string id in graftedData.GraftedActiveAbilityIds)
+                    if (!string.IsNullOrWhiteSpace(id)) wantedAbilities.Add(id);
+            }
+            if (graftedData.GraftedPassiveAbilityIds != null)
+            {
+                foreach (string id in graftedData.GraftedPassiveAbilityIds)
+                    if (!string.IsNullOrWhiteSpace(id)) wantedAbilities.Add(id);
+            }
+            bool filterAbilities = wantedAbilities.Count > 0;
+
+            var jsonOpts = GameDatabaseLoader.JsonOptions;
+            var addedAbilityIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddClonedGraftedAbility(AbilityDefinition srcAb, string graftedId)
+            {
+                if (!addedAbilityIds.Add(graftedId)) return;
+                string rawJson = JsonSerializer.Serialize(srcAb, jsonOpts);
+                var clonedAb = JsonSerializer.Deserialize<AbilityDefinition>(rawJson, jsonOpts);
+                if (clonedAb == null) return;
+                clonedAb.Id = graftedId;
+                if (string.Equals(clonedAb.Trigger?.Type, "TTriggerOnCardFired", StringComparison.OrdinalIgnoreCase))
+                    clonedAb.Trigger = new RuleNode { Type = "TTriggerOnCardFired" };
+                bool hasLoopRiskAction = rawJson.Contains("TActionCardCharge", StringComparison.OrdinalIgnoreCase)
+                    || rawJson.Contains("TActionCardForceUse", StringComparison.OrdinalIgnoreCase)
+                    || rawJson.Contains("TActionCardReload", StringComparison.OrdinalIgnoreCase);
+                int safeLimit = hasLoopRiskAction ? 6 : 25;
+                if (!clonedAb.Limit.HasValue || clonedAb.Limit.Value <= 0 || clonedAb.Limit.Value > safeLimit)
+                    clonedAb.Limit = safeLimit;
+                core.GraftedAbilities.Add(clonedAb);
+            }
+
+            var sourceAbilities = donorProbe.ActiveAbilities.Count > 0
+                ? donorProbe.ActiveAbilities
+                : donorTpl.Abilities.Values.ToList();
+            for (int ai = 0; ai < sourceAbilities.Count; ai++)
+            {
+                var srcAb = sourceAbilities[ai];
+                string graftedId = $"graft_{donorTpl.Id}_{srcAb.Id}_{ai}";
+                if (filterAbilities && !wantedAbilities.Contains(graftedId))
+                    continue;
+                AddClonedGraftedAbility(srcAb, graftedId);
+            }
+            if (filterAbilities && addedAbilityIds.Count < wantedAbilities.Count && donorTpl.Abilities.Count > 0)
+            {
+                string prefix = $"graft_{donorTpl.Id}_";
+                foreach (string wantId in wantedAbilities)
+                {
+                    if (addedAbilityIds.Contains(wantId)) continue;
+                    if (!wantId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    string tail = wantId[prefix.Length..];
+                    int lastUnderscore = tail.LastIndexOf('_');
+                    string origAbId = lastUnderscore > 0 ? tail[..lastUnderscore] : tail;
+                    if (donorTpl.Abilities.TryGetValue(origAbId, out var matchedAb))
+                        AddClonedGraftedAbility(matchedAb, wantId);
+                }
+            }
+
+            var wantedAuras = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (graftedData.GraftedAuraIds != null)
+            {
+                foreach (string id in graftedData.GraftedAuraIds)
+                    if (!string.IsNullOrWhiteSpace(id)) wantedAuras.Add(id);
+            }
+            bool filterAuras = wantedAuras.Count > 0;
+            var addedAuraIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddClonedGraftedAura(AuraDefinition srcAu, string graftedAuraId)
+            {
+                if (!addedAuraIds.Add(graftedAuraId)) return;
+                string rawJson = JsonSerializer.Serialize(srcAu, jsonOpts);
+                var clonedAu = JsonSerializer.Deserialize<AuraDefinition>(rawJson, jsonOpts);
+                if (clonedAu == null) return;
+                clonedAu.Id = graftedAuraId;
+                core.GraftedAuras.Add(clonedAu);
+            }
+
+            var sourceAuras = donorProbe.ActiveAuras.Count > 0
+                ? donorProbe.ActiveAuras
+                : donorTpl.Auras.Values.ToList();
+            for (int aui = 0; aui < sourceAuras.Count; aui++)
+            {
+                var srcAu = sourceAuras[aui];
+                string graftedAuraId = $"graft_aura_{donorTpl.Id}_{srcAu.Id}_{aui}";
+                if (filterAuras && !wantedAuras.Contains(graftedAuraId))
+                    continue;
+                AddClonedGraftedAura(srcAu, graftedAuraId);
+            }
+            if (filterAuras && addedAuraIds.Count < wantedAuras.Count && donorTpl.Auras.Count > 0)
+            {
+                string auraPrefix = $"graft_aura_{donorTpl.Id}_";
+                foreach (string wantAuraId in wantedAuras)
+                {
+                    if (addedAuraIds.Contains(wantAuraId)) continue;
+                    if (!wantAuraId.StartsWith(auraPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    string tail = wantAuraId[auraPrefix.Length..];
+                    int lastUnderscore = tail.LastIndexOf('_');
+                    string origAuId = lastUnderscore > 0 ? tail[..lastUnderscore] : tail;
+                    if (donorTpl.Auras.TryGetValue(origAuId, out var matchedAu))
+                        AddClonedGraftedAura(matchedAu, wantAuraId);
+                }
+            }
+        }
+
+        core.RebuildEffectiveAbilities();
+        core.RefillAmmoToMax();
+        core.MarkAttributeDirty();
+    }
+
     /// <summary>累加指定玩家整型属性（用于追踪 Custom_3..Custom_11 等官方全局计数，同步维护 BasePlayerAttributes）。</summary>
     public void IncrementPlayerAttribute(EPlayerAttributeType attr, int delta)
     {
         if (delta == 0) return;
         AdjustBasePlayerAttribute(attr, delta);
+    }
+
+    /// <summary>
+    /// G-05（MF99367B85F70）：确保官方玩家 PvP 败场计数 Custom_8 绝不落后于 RunState.Defeats，
+    /// 防止历史旧存档/快照恢复或异常路径导致 Dabora「英雄交锋记录（Heroic Encounters）」显示 [0] 且不回声望。
+    /// </summary>
+    public void EnsurePvpDefeatCounterSynced()
+    {
+        int defeats = (int)Defeats;
+        if (defeats <= 0) return;
+
+        int curCustom8 = PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_8, 0);
+        if (curCustom8 < defeats)
+        {
+            SetBasePlayerAttribute(EPlayerAttributeType.Custom_8, defeats);
+            int curCustom7 = PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_7, 0);
+            int minTotalLosses = defeats + Math.Max(0, curCustom7);
+            if (PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_6, 0) < minTotalLosses)
+                SetBasePlayerAttribute(EPlayerAttributeType.Custom_6, minTotalLosses);
+        }
     }
 
     /// <summary>增减玩家金币，并在实际正向增加时自动累加官方 Custom_3 (Gold Gained)，同步维护 BasePlayerAttributes。</summary>
@@ -1385,6 +1721,7 @@ public sealed class RunState
 
     public GameStateSnapshotDTO BuildSnapshot(bool updateWireTracking = true)
     {
+        EnsurePvpDefeatCounterSynced();
         string? wireEncounterId = ResolveWireCurrentEncounterId();
         var (wireRerollCost, wireRerollsRemaining) = ResolveWireRerollFields();
         var snap = new GameStateSnapshotDTO
@@ -1477,6 +1814,7 @@ public sealed class RunState
         bool incremental = false,
         bool updateWireTracking = true)
     {
+        EnsurePvpDefeatCounterSynced();
         var (wireRerollCost, wireRerollsRemaining) = ResolveWireRerollFields();
         var sim = new GameSim
         {
@@ -3108,10 +3446,15 @@ public sealed class RunState
                    + core.HourAdd.GetValueOrDefault("BuyPrice", 0)
                    + core.DayAdd.GetValueOrDefault("BuyPrice", 0)
                    + core.AuraAdd.GetValueOrDefault("BuyPrice", 0);
-        double mult = core.PermanentMult.GetValueOrDefault("BuyPrice", 1.0)
-                    * core.HourMult.GetValueOrDefault("BuyPrice", 1.0)
-                    * core.DayMult.GetValueOrDefault("BuyPrice", 1.0)
-                    * core.AuraMult.GetValueOrDefault("BuyPrice", 1.0);
+        double additiveMult = core.PermanentAdditiveMult.GetValueOrDefault("BuyPrice", 0.0)
+                            + core.HourAdditiveMult.GetValueOrDefault("BuyPrice", 0.0)
+                            + core.DayAdditiveMult.GetValueOrDefault("BuyPrice", 0.0)
+                            + core.AuraAdditiveMult.GetValueOrDefault("BuyPrice", 0.0);
+        double pureMult = core.PermanentMult.GetValueOrDefault("BuyPrice", 1.0)
+                        * core.HourMult.GetValueOrDefault("BuyPrice", 1.0)
+                        * core.DayMult.GetValueOrDefault("BuyPrice", 1.0)
+                        * core.AuraMult.GetValueOrDefault("BuyPrice", 1.0);
+        double mult = Math.Max(0.0, 1.0 + additiveMult) * pureMult;
 
         if (mult <= 1e-9)
             return 0;

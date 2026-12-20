@@ -149,6 +149,50 @@ public sealed class CombatModifiers
     /// <summary>P1 战前背包物品快照（供仓库红利/万物同源等 H3 海克斯只读采样）。</summary>
     public IReadOnlyList<CardInstance>? P1StashCards { get; init; }
 
+    // ── V4 奇境探险与禁忌机制战斗修正 ──
+
+    /// <summary>P1 启用环形棋盘相邻（场上最左激活物品与最右激活物品互相视为相邻）。</summary>
+    public bool P1CircularBoard { get; init; }
+
+    /// <summary>P2 启用环形棋盘相邻（场上最左激活物品与最右激活物品互相视为相邻）。</summary>
+    public bool P2CircularBoard { get; init; }
+
+    /// <summary>P1 环形棋盘相邻触发时给首尾物品各充能毫秒数（莫比乌斯环默认为 400ms，0 表示仅首尾相邻不额外充能）。</summary>
+    public int P1CircularAdjacentChargeMs { get; init; }
+
+    /// <summary>P2 环形棋盘相邻触发时给首尾物品各充能毫秒数。</summary>
+    public int P2CircularAdjacentChargeMs { get; init; }
+
+    /// <summary>P1 开局延迟发包齐爆窗口毫秒数（0..3000，如 1000 表示 t <= 1000ms 内生效）。</summary>
+    public int P1OpeningLagBurstMs { get; init; }
+
+    /// <summary>P1 开局/周期延迟齐爆增幅百分比（0..200，如 45 表示伤害/护盾/灼烧/剧毒 +45%）。</summary>
+    public double P1OpeningLagBoostPct { get; init; }
+
+    /// <summary>P1 周期性再蓄压爆发间隔毫秒数（0 表示仅开局生效；如 8000 表示每 8000ms 再开启一次时长为 P1OpeningLagBurstMs 的爆发窗口）。</summary>
+    public int P1PeriodicLagBurstIntervalMs { get; init; }
+
+    /// <summary>P2 开局延迟发包齐爆窗口毫秒数（0..3000）。</summary>
+    public int P2OpeningLagBurstMs { get; init; }
+
+    /// <summary>P2 开局/周期延迟齐爆增幅百分比（0..200）。</summary>
+    public double P2OpeningLagBoostPct { get; init; }
+
+    /// <summary>P2 周期性再蓄压爆发间隔毫秒数。</summary>
+    public int P2PeriodicLagBurstIntervalMs { get; init; }
+
+    /// <summary>P1 冷却过半自动多重触发周期毫秒（0 表示关闭；如 3000 表示每 3s 随机挑 1 件冷却进度 >= 50% 的可用物品立即额外 ×2 释放）。</summary>
+    public int P1HalfChargedMulticastIntervalMs { get; init; }
+
+    /// <summary>P2 冷却过半自动多重触发周期毫秒。</summary>
+    public int P2HalfChargedMulticastIntervalMs { get; init; }
+
+    /// <summary>Boss 战中每隔 N 毫秒随机交换 P1 场上 2 件激活物品槽位（0 表示关闭；如 2000，仅改战中克隆态绝不改局外存档）。</summary>
+    public int BossSwapPlayerIntervalMs { get; init; }
+
+    /// <summary>Boss 战中换位时给 P2 随机 1 件冷却中物品充能的毫秒数（如 1000）。</summary>
+    public int BossSwapChargeMs { get; init; }
+
         public int GetEffectiveMinCooldownFloorMs(bool isP2)
     {
         int globalFloor = NormalizeFloorMs(MinCooldownFloorMs);
@@ -216,7 +260,91 @@ public sealed class CombatModifiers
         || SandstormStartOffsetMs != 0
         || !SandstormEnabled
         || (PeriodicFreezeIntervalMs > 0 && PeriodicFreezeDurationMs > 0)
-        || PeriodicEffects.Count > 0;
+        || PeriodicEffects.Count > 0
+        || P1CircularBoard
+        || P2CircularBoard
+        || P1CircularAdjacentChargeMs > 0
+        || P2CircularAdjacentChargeMs > 0
+        || (P1OpeningLagBurstMs > 0 && P1OpeningLagBoostPct > 0)
+        || (P2OpeningLagBurstMs > 0 && P2OpeningLagBoostPct > 0)
+        || P1HalfChargedMulticastIntervalMs > 0
+        || P2HalfChargedMulticastIntervalMs > 0
+        || BossSwapPlayerIntervalMs > 0;
+
+    /// <summary>将事件定义的 <see cref="EncounterCombatRules"/> 叠加到当前战斗修正（不破坏既有海克斯/突变词条修正）。</summary>
+    public CombatModifiers WithEncounterCombatRules(EncounterCombatRules? combatRules)
+    {
+        if (combatRules == null) return this;
+        int lagBurst = combatRules.OpeningLagBurstMs > 0
+            ? Math.Clamp(combatRules.OpeningLagBurstMs, 0, 3000)
+            : P1OpeningLagBurstMs;
+        double lagBoost = combatRules.OpeningLagPlayerBoostPct > 0
+            ? Math.Clamp(combatRules.OpeningLagPlayerBoostPct, 0.0, 200.0)
+            : P1OpeningLagBoostPct;
+        int swapInterval = combatRules.BossSwapPlayerIntervalMs > 0
+            ? Math.Clamp(combatRules.BossSwapPlayerIntervalMs, 0, 15000)
+            : BossSwapPlayerIntervalMs;
+        int swapCharge = combatRules.BossSwapChargeMs > 0
+            ? Math.Clamp(combatRules.BossSwapChargeMs, 0, 5000)
+            : BossSwapChargeMs;
+        int halfChargedInterval = combatRules.HalfChargedMulticastIntervalMs > 0
+            ? Math.Clamp(combatRules.HalfChargedMulticastIntervalMs, 0, 15000)
+            : P1HalfChargedMulticastIntervalMs;
+
+        return new CombatModifiers
+        {
+            CooldownReductionPct = CooldownReductionPct,
+            CooldownReductionP1Pct = CooldownReductionP1Pct,
+            MinCooldownFloorMs = MinCooldownFloorMs,
+            MinCooldownFloorP1Ms = MinCooldownFloorP1Ms,
+            MinCooldownFloorP2Ms = MinCooldownFloorP2Ms,
+            DamageAndDotMultiplier = DamageAndDotMultiplier,
+            DamageAndDotMultiplierP1 = DamageAndDotMultiplierP1,
+            DamageAndDotMultiplierP2 = DamageAndDotMultiplierP2,
+            HealthMultiplierP1 = HealthMultiplierP1,
+            HealthMultiplierP2 = HealthMultiplierP2,
+            EnemyHealthCap = EnemyHealthCap,
+            OffenseMultiplierP2 = OffenseMultiplierP2,
+            CooldownReductionP2Pct = CooldownReductionP2Pct,
+            BonusMulticastAll = BonusMulticastAll,
+            BonusMulticastP1 = BonusMulticastP1,
+            BonusMulticastP2 = BonusMulticastP2,
+            MaxBonusMulticastCap = MaxBonusMulticastCap,
+            BonusCritChance = BonusCritChance,
+            BonusCritChanceP1 = BonusCritChanceP1,
+            BonusCritChanceP2 = BonusCritChanceP2,
+            CritPercentMultiplierOverride = CritPercentMultiplierOverride,
+            CritPercentMultiplierOverrideP1 = CritPercentMultiplierOverrideP1,
+            CritPercentMultiplierOverrideP2 = CritPercentMultiplierOverrideP2,
+            ShieldAndRegenMultiplier = ShieldAndRegenMultiplier,
+            ShieldAndRegenMultiplierP1 = ShieldAndRegenMultiplierP1,
+            ShieldAndRegenMultiplierP2 = ShieldAndRegenMultiplierP2,
+            SandstormStartOffsetMs = SandstormStartOffsetMs,
+            SandstormEnabled = SandstormEnabled,
+            PeriodicFreezeIntervalMs = PeriodicFreezeIntervalMs,
+            PeriodicFreezeDurationMs = PeriodicFreezeDurationMs,
+            TimelineSampleIntervalMs = TimelineSampleIntervalMs,
+            MaxDurationMsOverride = MaxDurationMsOverride,
+            PeriodicEffects = PeriodicEffects,
+            P1HextechIds = P1HextechIds,
+            P2HextechIds = P2HextechIds,
+            P1StashCards = P1StashCards,
+            P1CircularBoard = P1CircularBoard || combatRules.CircularBoardTrial,
+            P2CircularBoard = P2CircularBoard,
+            P1CircularAdjacentChargeMs = P1CircularAdjacentChargeMs,
+            P2CircularAdjacentChargeMs = P2CircularAdjacentChargeMs,
+            P1OpeningLagBurstMs = lagBurst,
+            P1OpeningLagBoostPct = lagBoost,
+            P1PeriodicLagBurstIntervalMs = P1PeriodicLagBurstIntervalMs,
+            P2OpeningLagBurstMs = P2OpeningLagBurstMs,
+            P2OpeningLagBoostPct = P2OpeningLagBoostPct,
+            P2PeriodicLagBurstIntervalMs = P2PeriodicLagBurstIntervalMs,
+            P1HalfChargedMulticastIntervalMs = halfChargedInterval,
+            P2HalfChargedMulticastIntervalMs = P2HalfChargedMulticastIntervalMs,
+            BossSwapPlayerIntervalMs = swapInterval,
+            BossSwapChargeMs = swapCharge
+        };
+    }
 
     /// <summary>
     /// 依据自定义规则集（含预设档位与突变词条）、当前天数、是否 Boss 车轮战及是否 PvE 构造完整战斗修正对象。

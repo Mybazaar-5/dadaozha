@@ -1,0 +1,235 @@
+{
+  "mechanics": [
+    {
+      "id": "wonderland-expeditions:mech_ouroboros_ring",
+      "nameZh": "衔尾成环",
+      "descZh": "开战时将己方棋盘首尾相连成环，最左侧与最右侧物品互相视为相邻；每次首尾相邻触发时，为首尾两件物品各充能 400 毫秒。",
+      "categoryZh": "奇境遗物机制",
+      "version": "1.0.0",
+      "author": "大盗扎官方预置",
+      "parameters": [
+        {
+          "key": "chargeMs",
+          "labelZh": "首尾联动充能时长(ms)",
+          "descZh": "最左与最右物品跨首尾触发相邻联动时，为首尾各充能的毫秒数。",
+          "type": "int",
+          "defaultValue": 400,
+          "min": 100,
+          "max": 2000
+        }
+      ],
+      "tooltipTemplateZh": "你的棋盘永久首尾成环（最左与最右互相视为相邻）；每次首尾相邻触发时，为首尾两件物品各充能 {chargeMs} 毫秒。",
+      "hooks": [
+        {
+          "id": "enable_ouroboros_ring",
+          "hook": "OnFightStart",
+          "scope": "SelfCard",
+          "steps": [
+            {
+              "op": "EnableCircularBoard",
+              "amount": {
+                "param": "chargeMs"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wonderland-expeditions:mech_lag_burst_box",
+      "nameZh": "延迟蓄压齐爆",
+      "descZh": "开战前 1.0 秒进入蓄压同步并一口气齐爆释放，期间我方伤害、护盾、灼烧与剧毒提升 45%；之后每 8 秒再次蓄压 1.0 秒并获得同等增幅。",
+      "categoryZh": "奇境遗物机制",
+      "version": "1.0.0",
+      "author": "大盗扎官方预置",
+      "parameters": [
+        {
+          "key": "burstMs",
+          "labelZh": "蓄压齐爆窗口(ms)",
+          "descZh": "开局与每次周期爆发的蓄压时长（毫秒）。",
+          "type": "int",
+          "defaultValue": 1000,
+          "min": 200,
+          "max": 3000
+        },
+        {
+          "key": "boostPct",
+          "labelZh": "齐爆全属性增幅(%)",
+          "descZh": "蓄压窗口内伤害、护盾、灼烧与剧毒的提升百分比。",
+          "type": "int",
+          "defaultValue": 45,
+          "min": 5,
+          "max": 150
+        },
+        {
+          "key": "periodicMs",
+          "labelZh": "周期复发间隔(ms)",
+          "descZh": "每隔多少毫秒再次进入 1 秒蓄压齐爆窗口。",
+          "type": "int",
+          "defaultValue": 8000,
+          "min": 2000,
+          "max": 20000
+        }
+      ],
+      "tooltipTemplateZh": "开战前 {burstMs} 毫秒蓄压齐爆，我方伤害/护盾/灼烧/剧毒提升 {boostPct}%；之后每 {periodicMs} 毫秒再次蓄压爆发。",
+      "hooks": [
+        {
+          "id": "enable_lag_burst",
+          "hook": "OnFightStart",
+          "scope": "SelfCard",
+          "steps": [
+            {
+              "op": "EnableLagBurst",
+              "delayMs": {
+                "param": "burstMs"
+              },
+              "amount": {
+                "param": "boostPct"
+              },
+              "intervalMs": {
+                "param": "periodicMs"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wonderland-expeditions:mech_ghost_echo",
+      "nameZh": "重影过半连发",
+      "descZh": "本卡触发时，随机选中己方 1 件冷却进度已过半（≥ 50%）的物品，立即使其额外执行一次 ×2 多重触发（单场至多触发 16 次）。",
+      "categoryZh": "奇境遗物机制",
+      "version": "1.0.0",
+      "author": "大盗扎官方预置",
+      "parameters": [],
+      "tooltipTemplateZh": "触发时随机选中己方 1 件冷却进度过半的物品，立即额外释放一次 ×2 多重触发（单场上限 16 次）。",
+      "hooks": [
+        {
+          "id": "reset_ghost_echo_counter",
+          "hook": "OnFightStart",
+          "scope": "SelfCard",
+          "steps": [
+            {
+              "op": "ModifyCounter",
+              "target": "Self",
+              "key": "echo_count",
+              "operation": "Set",
+              "value": {
+                "const": 0
+              },
+              "syncAttribute": "Custom_0"
+            }
+          ]
+        },
+        {
+          "id": "fire_ghost_echo",
+          "hook": "OnCardFired",
+          "scope": "SelfCard",
+          "maxTriggersPerCombat": 16,
+          "internalCooldownMs": 1000,
+          "steps": [
+            {
+              "op": "TriggerHalfChargedMulticast"
+            },
+            {
+              "op": "ModifyCounter",
+              "target": "Self",
+              "key": "echo_count",
+              "operation": "Add",
+              "value": {
+                "const": 1
+              },
+              "syncAttribute": "Custom_0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wonderland-expeditions:mech_stash_nexus",
+      "nameZh": "四维背包投影",
+      "descZh": "开战时将背包全部物品的合法类型标签并集，以及背包内最高伤害、护盾、灼烧、剧毒数值的 50% 投影共享给本卡及左右相邻物品。",
+      "categoryZh": "奇境遗物机制",
+      "version": "1.0.0",
+      "author": "大盗扎官方预置",
+      "parameters": [
+        {
+          "key": "projectionRatio",
+          "labelZh": "属性投影比例",
+          "descZh": "将背包最高伤害/护盾/灼烧/剧毒按此小数比例投影共享给自身与左右相邻物品（0.5 表示 50%）。",
+          "type": "float",
+          "defaultValue": 0.5,
+          "min": 0.1,
+          "max": 1.0
+        }
+      ],
+      "tooltipTemplateZh": "开战时将背包全部物品的标签并集与最高攻/盾/火/毒数值投影共享给本卡与左右相邻物品。",
+      "hooks": [
+        {
+          "id": "project_stash_on_start",
+          "hook": "OnFightStart",
+          "scope": "SelfCard",
+          "steps": [
+            {
+              "op": "ProjectStashToHand",
+              "value": {
+                "param": "projectionRatio"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wonderland-expeditions:mech_stash_ammo_box",
+      "nameZh": "超时空隔空代打",
+      "descZh": "本卡触发时，从背包中随机挑选 1 件拥有主动效果的物品，隔空投影释放 1 次其主动效果（单场至多触发 12 次）。",
+      "categoryZh": "奇境遗物机制",
+      "version": "1.0.0",
+      "author": "大盗扎官方预置",
+      "parameters": [],
+      "tooltipTemplateZh": "触发时从背包随机挑选 1 件主动物品，隔空投影释放 1 次其主动效果（单场上限 12 次）。",
+      "hooks": [
+        {
+          "id": "reset_stash_ammo_counter",
+          "hook": "OnFightStart",
+          "scope": "SelfCard",
+          "steps": [
+            {
+              "op": "ModifyCounter",
+              "target": "Self",
+              "key": "proxy_fires",
+              "operation": "Set",
+              "value": {
+                "const": 0
+              },
+              "syncAttribute": "Custom_0"
+            }
+          ]
+        },
+        {
+          "id": "fire_stash_ammo_box",
+          "hook": "OnCardFired",
+          "scope": "SelfCard",
+          "maxTriggersPerCombat": 12,
+          "internalCooldownMs": 1500,
+          "steps": [
+            {
+              "op": "ProxyFireStashCard"
+            },
+            {
+              "op": "ModifyCounter",
+              "target": "Self",
+              "key": "proxy_fires",
+              "operation": "Add",
+              "value": {
+                "const": 1
+              },
+              "syncAttribute": "Custom_0"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

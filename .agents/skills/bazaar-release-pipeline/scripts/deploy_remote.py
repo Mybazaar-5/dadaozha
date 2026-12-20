@@ -39,6 +39,7 @@ LEGACY_JSONS = [
 BUILTIN_SAMPLE_MODS = [
     "clockwork-forge",
     "mirror-world",
+    "wonderland-expeditions",
 ]
 
 

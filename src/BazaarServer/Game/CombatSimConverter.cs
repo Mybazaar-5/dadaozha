@@ -485,7 +485,8 @@ public static class CombatSimConverter
         int? spawnP1MaxHp = null,
         int? spawnP2MaxHp = null,
         int? pveGoldPool = null,
-        int? pveXpPool = null)
+        int? pveXpPool = null,
+        int openingLagBurstMs = 0)
     {
         bool effectiveIsDraw = isDrawOverride ?? result.IsDraw;
         bool playerWon = string.Equals(result.WinnerPlayerId, "player", StringComparison.OrdinalIgnoreCase);
@@ -507,9 +508,13 @@ public static class CombatSimConverter
         var tempTransformsByProductId = BuildTemporaryTransformLookup(result);
 
         var timeline = result.Timeline;
+        int lagBurstMs = Math.Clamp(openingLagBurstMs, 0, 5000);
+        int burstFrameIndex = lagBurstMs > 0 ? Math.Max(1, lagBurstMs / FrameStepMs) : -1;
         int totalMs = Math.Max(FrameStepMs * 10, result.DurationMs + FrameStepMs);
         int maxFrames = Math.Max(2400, (CombatSimulator.MaxDurationMs / FrameStepMs) + 16);
-        int frameCount = Math.Clamp((totalMs / FrameStepMs) + 1, 12, maxFrames);
+        int minFrames = burstFrameIndex > 0 ? Math.Max(12, burstFrameIndex + 1) : 12;
+        int rawFrameCount = (totalMs / FrameStepMs) + 1;
+        int frameCount = Math.Clamp(rawFrameCount, minFrames, maxFrames);
 
         // 配置 PvE 血条奖励阈值（CoinRewardListener / ExperienceRewardListener 按 Ceil(pct * MaxHp) 精确匹配）
         // 阈值节点始终按野怪满额奖池 N 做 (N + 1) 等分生成；战中发射数量严格受实际跨过节点的已得奖励数约束。
@@ -552,9 +557,22 @@ public static class CombatSimConverter
 
         for (int f = 0; f < frameCount; f++)
         {
+            // V4 1.0 秒卡顿齐爆帧压缩通道：
+            // 0 .. openingLagBurstMs - FrameStepMs 期间完全冻结视觉（维持开局初始快照，0 事件 / 0 血量伤害推进）；
+            // 在 t = openingLagBurstMs（如第 20 帧）一口气顺序放出原 0 .. openingLagBurstMs 全部事件与时间轴差分；
+            // t > openingLagBurstMs 之后按原始 50ms 步长正常推进，完整保留因果顺序与终态一致。
+            if (burstFrameIndex > 0 && f < burstFrameIndex)
+            {
+                sim.Frames.Add(new CombatSimFrame());
+                continue;
+            }
+
             int frameStartMs = f * FrameStepMs;
-            int frameEndMs = frameStartMs + FrameStepMs;
-            bool isFirstFrame = f == 0;
+            int frameEndMs = burstFrameIndex > 0 && f == burstFrameIndex
+                ? lagBurstMs
+                : (frameStartMs + FrameStepMs);
+            bool isFirstFrame = burstFrameIndex > 0 ? f == burstFrameIndex : f == 0;
+            bool isBurstFrame = burstFrameIndex > 0 && f == burstFrameIndex;
             bool isLastFrame = f == frameCount - 1;
 
             // 找到不晚于 frameEndMs 的最新时间轴快照
@@ -656,8 +674,12 @@ public static class CombatSimConverter
             {
                 FinalizeFrameTransformBatches(frame, frameTransformBatches);
             }
-            // BUG-2ZDN：超密 50ms 帧纯视觉动作事件合流（仅当单帧 > 24 条时触发，100% 保留全部状态差分与结构事件）
-            CoalesceDenseFrameVisualEvents(frame.Events);
+            // BUG-2ZDN：超密 50ms 帧纯视觉动作事件合流（仅当单帧 > 24 条时触发，100% 保留全部状态差分与结构事件；
+            // 1.0s 开局齐爆帧跳过纯视觉合流以完整保留 0..openingLagBurstMs 的全部齐爆因果事件序）
+            if (!isBurstFrame)
+            {
+                CoalesceDenseFrameVisualEvents(frame.Events);
+            }
 
             // 保护客户端 DataExtensions.Update：若本帧存在 HealthAdjustments 且净额与实际 HP 差分不一致，强制携带最终 Health 校准
             if (curSnap != null && prevSnap != null)

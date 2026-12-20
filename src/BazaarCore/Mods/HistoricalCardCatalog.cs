@@ -1,10 +1,13 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using BazaarCore.Data;
 using BazaarCore.Models;
+using BazaarCore.Runtime;
 
 namespace BazaarCore.Mods;
 
@@ -511,6 +514,7 @@ public sealed class HistoricalCardCatalog
                             resolved.VersionBadge = rev.VersionTag.StartsWith("v", StringComparison.OrdinalIgnoreCase)
                                 ? rev.VersionTag
                                 : $"v{rev.VersionTag}";
+                        HistoricalPatchSanitizer.Sanitize(resolved);
                     }
                     break;
                 }
@@ -837,5 +841,1040 @@ public sealed class HistoricalCardCatalog
     {
         byte[] raw = DecompressRawDeflateBytes(compressed);
         return Encoding.UTF8.GetString(raw);
+    }
+}
+
+/// <summary>
+/// 历史版本卡牌补丁运行时统一净化与修复器（幂等可重入）：
+/// 集中根治 historical_cards.pack 编译产物中的四类系统性缺陷：
+/// 1. (G-01) 附魔 Attributes 快照值与同附魔 TTargetCardSelf 光环双重叠加（如 Armored Core [v16.0] Shiny 4x / Golden 3x / Deadly 100%）；
+/// 2. (G-04) 「除己方最左侧物品外」冷却光环缺失位置排除条件，以及 Trail Markers [v12.0] 附魔模板错配；
+/// 3. (G-06a) 被动输出能力误绑静态 Custom_0（如 Microwave [v20.3] 护盾无视 Buff）及全库「等量于此物品 X% 属性」附魔缺失动态光环；
+/// 4. (G-08) 历史炸弹/导弹/炮类卡自摧毁与 Fallback 错配、缺失主动动作、重复开火及 CooldownMax 毫秒未换算秒。
+/// </summary>
+internal static class HistoricalPatchSanitizer
+{
+    private const string TrailMarkersTemplateId = "a4281e9f-7889-4ac1-a140-9152ab54bc6b";
+    private const string BusterTemplateId = "1192dfd6-3f2d-4077-9edf-ca37417aa8e3";
+    private const string TractorBeamTemplateId = "f929af85-1186-456a-89df-3474b32b443f";
+
+    private static readonly Regex DynamicEnchantRefRegex = new(
+        @"\b(?<out>Shield|Heal|Poison|Burn|Regen(?:eration)?|(?:deal\s+)?Damage)\s+equal\s+to\s+(?:(?<pct>\d+(?:\.\d+)?)\s*%\s+of\s+|(?<mult>\d+(?:\.\d+)?)\s*(?:times|x)\s+|(?<dbl>double)\s+)?this\s+item'?s\s+(?<src>Shield|Damage|Heal|Burn|Poison|Regen(?:eration)?|value)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex DestroyedCooldownMultRegex = new(
+        @"(?:times\s+the\s+Destroyed\s+item'?s\s+Cooldown|被摧毁物品的冷却时间的)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static void Sanitize(CardPatchDefinition? patch)
+    {
+        if (patch == null) return;
+
+        // 1. G-04：除己方最左侧外位置排除条件 & Trail Markers [v12.0] 附魔修复（先于附魔自光环清洗执行）
+        SanitizeLeftmostExclusionAuras(patch);
+        if (string.Equals(patch.TargetTemplateId?.Trim(), TrailMarkersTemplateId, StringComparison.OrdinalIgnoreCase))
+            SanitizeTrailMarkersEnchantments(patch);
+
+        // 2. G-06a：静态 Custom_0 输出误绑修复 & 全包动态引用附魔修复（如 Microwave [v20.3] 等 89 处）
+        SanitizeStaticCustomOutputReferences(patch);
+        SanitizeDynamicReferenceEnchantments(patch);
+
+        // 3. G-01：全包附魔自光环重复叠加清洗（彻底消除 Shiny 4x / Golden / Deadly / Toxic 等双重叠加）
+        SanitizeEnchantmentSelfAuraOverlaps(patch);
+
+        // 4. G-08：历史卡自摧毁 / Fallback 错配 / 漏主动动作 / 重复开火 / CooldownMax 毫秒换算修复
+        SanitizeBrokenHistoricalAbilities(patch);
+    }
+
+    private static RuleNode CreateFixedValue(double val)
+    {
+        var n = new RuleNode { Type = "TFixedValue" };
+        n.SetFixedNumericValue(val);
+        return n;
+    }
+
+    private static RuleNode? CloneRuleNode(RuleNode? node)
+    {
+        if (node == null) return null;
+        string json = JsonSerializer.Serialize(node, GameDatabaseLoader.JsonOptions);
+        return JsonSerializer.Deserialize<RuleNode>(json, GameDatabaseLoader.JsonOptions);
+    }
+
+    private static string ResolvePrimaryOutputAttrForAction(string? actionType) => actionType switch
+    {
+        "TActionPlayerShieldApply" => "ShieldApplyAmount",
+        "TActionPlayerDamage" => "DamageAmount",
+        "TActionPlayerHeal" => "HealAmount",
+        "TActionPlayerBurnApply" => "BurnApplyAmount",
+        "TActionPlayerPoisonApply" => "PoisonApplyAmount",
+        "TActionPlayerRegenApply" => "RegenApplyAmount",
+        _ => string.Empty
+    };
+
+    private static string MapTooltipNounToAttribute(string noun)
+    {
+        string clean = noun.Trim().ToLowerInvariant();
+        if (clean.Contains("damage")) return "DamageAmount";
+        if (clean.StartsWith("shield")) return "ShieldApplyAmount";
+        if (clean.StartsWith("heal")) return "HealAmount";
+        if (clean.StartsWith("poison")) return "PoisonApplyAmount";
+        if (clean.StartsWith("burn")) return "BurnApplyAmount";
+        if (clean.StartsWith("regen")) return "RegenApplyAmount";
+        if (clean == "value") return "SellPrice";
+        return string.Empty;
+    }
+
+    private static string MapOutputAttrToActionType(string outAttr) => outAttr switch
+    {
+        "DamageAmount" => "TActionPlayerDamage",
+        "ShieldApplyAmount" => "TActionPlayerShieldApply",
+        "HealAmount" => "TActionPlayerHeal",
+        "PoisonApplyAmount" => "TActionPlayerPoisonApply",
+        "BurnApplyAmount" => "TActionPlayerBurnApply",
+        "RegenApplyAmount" => "TActionPlayerRegenApply",
+        _ => string.Empty
+    };
+
+    private static string ResolveTargetModeForPlayerAction(string actionType) => actionType switch
+    {
+        "TActionPlayerShieldApply" or "TActionPlayerHeal" or "TActionPlayerRegenApply" => "Self",
+        _ => "Opponent"
+    };
+
+    private static void SanitizeEnchantmentSelfAuraOverlaps(CardPatchDefinition patch)
+    {
+        if (patch.EnchantmentOverrides == null || patch.EnchantmentOverrides.Count == 0)
+            return;
+
+        foreach (var ench in patch.EnchantmentOverrides.Values)
+        {
+            if (ench == null || ench.Attributes == null || ench.Attributes.Count == 0 || ench.Auras == null || ench.Auras.Count == 0)
+                continue;
+
+            var selfAuraOps = new Dictionary<string, (bool HasDynamicAdd, bool HasMultiplyOrFixedAdd)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var au in ench.Auras.Values)
+            {
+                var act = au?.Action;
+                if (act == null || !string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal))
+                    continue;
+                if (!string.Equals(act.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal))
+                    continue;
+                string attr = act.ResolveCardAttributeName(string.Empty);
+                if (string.IsNullOrWhiteSpace(attr))
+                    continue;
+
+                string op = string.IsNullOrWhiteSpace(act.Operation) ? "Add" : act.Operation!;
+                var valNode = act.GetValueNode(GameDatabaseLoader.JsonOptions);
+                bool isDynamicRef = valNode != null
+                    && !string.IsNullOrEmpty(valNode.Type)
+                    && valNode.Type.StartsWith("TReferenceValue", StringComparison.Ordinal);
+
+                var cur = selfAuraOps.GetValueOrDefault(attr);
+                if (string.Equals(op, "Add", StringComparison.OrdinalIgnoreCase) && isDynamicRef)
+                    cur.HasDynamicAdd = true;
+                else
+                    cur.HasMultiplyOrFixedAdd = true;
+                selfAuraOps[attr] = cur;
+            }
+
+            if (selfAuraOps.Count == 0)
+                continue;
+
+            List<string>? toRemove = null;
+            List<string>? toZero = null;
+            foreach (var (attrKey, attrVal) in ench.Attributes)
+            {
+                if (!selfAuraOps.TryGetValue(attrKey, out var info))
+                    continue;
+                if (Math.Abs(attrVal) <= 1e-9)
+                    continue;
+
+                if (CardInstance.IsOutputMagnitudeAttribute(attrKey) && info.HasDynamicAdd && !info.HasMultiplyOrFixedAdd)
+                {
+                    // 保留输出属性键（供 HasNonAuraAttribute 识别新增输出域），但清零快照底值避免与动态自光环双计
+                    toZero ??= new List<string>(2);
+                    toZero.Add(attrKey);
+                }
+                else
+                {
+                    // Multicast / SellPrice / CritChance / Custom_* / Multiply 自光环快照底值一律移除，仅由自光环生效
+                    toRemove ??= new List<string>(2);
+                    toRemove.Add(attrKey);
+                }
+            }
+
+            if (toZero != null)
+            {
+                for (int i = 0; i < toZero.Count; i++)
+                    ench.Attributes[toZero[i]] = 0.0;
+            }
+            if (toRemove != null)
+            {
+                for (int i = 0; i < toRemove.Count; i++)
+                    ench.Attributes.Remove(toRemove[i]);
+            }
+        }
+    }
+
+    private static void SanitizeLeftmostExclusionAuras(CardPatchDefinition patch)
+    {
+        if (patch.AurasOverride == null || patch.AurasOverride.Count == 0)
+            return;
+
+        string allPassiveText = string.Concat(
+            patch.PassiveTooltipsEn != null ? string.Join(" ", patch.PassiveTooltipsEn) : string.Empty,
+            " ",
+            patch.PassiveTooltipsZh != null ? string.Join(" ", patch.PassiveTooltipsZh) : string.Empty);
+
+        foreach (var au in patch.AurasOverride.Values)
+        {
+            var act = au?.Action;
+            if (act == null || !string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal))
+                continue;
+            var tgt = act.Target;
+            if (tgt == null || !string.Equals(tgt.Type, "TTargetCardSection", StringComparison.Ordinal))
+                continue;
+            if (tgt.GetSingleCondition(GameDatabaseLoader.JsonOptions) != null
+                || tgt.GetConditionList(GameDatabaseLoader.JsonOptions).Count > 0)
+                continue;
+
+            string text = string.Concat(au!.InternalDescription ?? string.Empty, " ", allPassiveText);
+            bool excludesLeftmost = text.Contains("except your leftmost item", StringComparison.OrdinalIgnoreCase)
+                || text.Contains("除外己方最左侧的物品", StringComparison.Ordinal)
+                || text.Contains("除己方最左侧的物品外", StringComparison.Ordinal)
+                || text.Contains("除最左侧的物品外", StringComparison.Ordinal);
+            if (!excludesLeftmost)
+                continue;
+
+            tgt.SetCompiledSingleCondition(new RuleNode
+            {
+                Type = "TCardConditionalPosition",
+                TargetSection = "SelfHand",
+                TargetMode = "LeftMostCard",
+                IsNot = true
+            });
+        }
+    }
+
+    private static void SanitizeTrailMarkersEnchantments(CardPatchDefinition patch)
+    {
+        if (patch.EnchantmentOverrides == null || patch.EnchantmentOverrides.Count == 0)
+            return;
+
+        static RuleNode MakeLeftmostSelfHandTarget(RuleNode? cond = null)
+        {
+            var node = new RuleNode
+            {
+                Type = "TTargetCardXMost",
+                TargetSection = "SelfHand",
+                TargetMode = "LeftMostCard",
+                ExcludeSelf = true
+            };
+            if (cond != null)
+                node.SetCompiledSingleCondition(cond);
+            return node;
+        }
+
+        string GetTipText(string enchKey)
+        {
+            var sb = new StringBuilder();
+            if (patch.EnchantTooltipsEn != null && patch.EnchantTooltipsEn.TryGetValue(enchKey, out var enList) && enList != null)
+                sb.Append(string.Join(" ", enList));
+            if (patch.EnchantTooltipsZh != null && patch.EnchantTooltipsZh.TryGetValue(enchKey, out var zhList) && zhList != null)
+                sb.Append(' ').Append(string.Join(" ", zhList));
+            return sb.ToString();
+        }
+
+        // 1. Radiant：己方最左侧物品冻结和减速持续时间减半（原错抄 Neighbor 目标）
+        if (patch.EnchantmentOverrides.TryGetValue("Radiant", out var radiant) && radiant?.Auras != null)
+        {
+            string tip = GetTipText("Radiant");
+            if (tip.Contains("leftmost", StringComparison.OrdinalIgnoreCase) || tip.Contains("最左侧", StringComparison.Ordinal))
+            {
+                foreach (var au in radiant.Auras.Values)
+                {
+                    if (au?.Action != null && string.Equals(au.Action.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal))
+                        au.Action.Target = MakeLeftmostSelfHandTarget();
+                }
+            }
+        }
+
+        // 2. Deadly：己方最左侧物品 +30% 暴击率（原错抄 SelfHand +20%）
+        if (patch.EnchantmentOverrides.TryGetValue("Deadly", out var deadly) && deadly?.Auras != null)
+        {
+            string tip = GetTipText("Deadly");
+            if ((tip.Contains("leftmost", StringComparison.OrdinalIgnoreCase) || tip.Contains("最左侧", StringComparison.Ordinal))
+                && tip.Contains("30%", StringComparison.Ordinal))
+            {
+                foreach (var au in deadly.Auras.Values)
+                {
+                    var act = au?.Action;
+                    if (act == null || !string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal))
+                        continue;
+                    if (string.Equals(act.ResolveCardAttributeName(string.Empty), "CritChance", StringComparison.OrdinalIgnoreCase))
+                    {
+                        act.Target = MakeLeftmostSelfHandTarget(new RuleNode { Type = "TCardConditionalCanCrit" });
+                        act.SetCompiledValueNode(CreateFixedValue(30.0));
+                    }
+                }
+            }
+        }
+
+        // 3. Shiny：冷却时间额外延长 1 秒（1000ms），清空错误快照 Custom_0=500 并将自光环改为 +1000ms（同步 Custom_1 +1）
+        if (patch.EnchantmentOverrides.TryGetValue("Shiny", out var shiny) && shiny != null)
+        {
+            string tip = GetTipText("Shiny");
+            if (tip.Contains("additional 1 second", StringComparison.OrdinalIgnoreCase) || tip.Contains("额外延长1秒", StringComparison.Ordinal))
+            {
+                shiny.Attributes?.Clear();
+                shiny.Auras ??= new Dictionary<string, AuraDefinition>();
+                bool updatedCustom0 = false;
+                foreach (var au in shiny.Auras.Values)
+                {
+                    var act = au?.Action;
+                    if (act != null
+                        && string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal)
+                        && string.Equals(act.ResolveCardAttributeName(string.Empty), "Custom_0", StringComparison.OrdinalIgnoreCase))
+                    {
+                        act.Operation = "Add";
+                        act.Target = new RuleNode { Type = "TTargetCardSelf" };
+                        act.SetCompiledValueNode(CreateFixedValue(1000.0));
+                        updatedCustom0 = true;
+                    }
+                }
+                if (!updatedCustom0)
+                {
+                    var act = new RuleNode
+                    {
+                        Type = "TAuraActionCardModifyAttribute",
+                        AttributeType = "Custom_0",
+                        Operation = "Add",
+                        Target = new RuleNode { Type = "TTargetCardSelf" }
+                    };
+                    act.SetCompiledValueNode(CreateFixedValue(1000.0));
+                    shiny.Auras["e1"] = new AuraDefinition
+                    {
+                        Id = "e1",
+                        ActiveIn = "HandOnly",
+                        WorksIn = "Anywhere",
+                        Action = act
+                    };
+                }
+                if (!shiny.Auras.Values.Any(a => string.Equals(a?.Action?.ResolveCardAttributeName(string.Empty), "Custom_1", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var secAct = new RuleNode
+                    {
+                        Type = "TAuraActionCardModifyAttribute",
+                        AttributeType = "Custom_1",
+                        Operation = "Add",
+                        Target = new RuleNode { Type = "TTargetCardSelf" }
+                    };
+                    secAct.SetCompiledValueNode(CreateFixedValue(1.0));
+                    shiny.Auras["e_custom1"] = new AuraDefinition
+                    {
+                        Id = "e_custom1",
+                        ActiveIn = "HandOnly",
+                        WorksIn = "Anywhere",
+                        Action = secAct
+                    };
+                }
+                shiny.HasAuras = true;
+            }
+        }
+
+        // 4. 使用己方最左侧物品时触发类附魔（Turbo / Heavy / Icy / Shielded / Restorative / Toxic / Fiery / Obsidian / Mossy）
+        (string EnchKey, string AttrKey, double ExactVal)[] leftmostUseEnchants =
+        [
+            ("Turbo", "HasteAmount", 1000.0),
+            ("Heavy", "SlowAmount", 1000.0),
+            ("Icy", "FreezeAmount", 500.0),
+            ("Shielded", "ShieldApplyAmount", 10.0),
+            ("Restorative", "HealAmount", 10.0),
+            ("Toxic", "PoisonApplyAmount", 1.0),
+            ("Fiery", "BurnApplyAmount", 1.0),
+            ("Obsidian", "DamageAmount", 10.0),
+            ("Mossy", "RegenApplyAmount", 1.0)
+        ];
+
+        foreach (var (eKey, attrKey, exactVal) in leftmostUseEnchants)
+        {
+            if (!patch.EnchantmentOverrides.TryGetValue(eKey, out var ench) || ench == null)
+                continue;
+            string tip = GetTipText(eKey);
+            bool isLeftmostUse = tip.Contains("When you use your leftmost item", StringComparison.OrdinalIgnoreCase)
+                || tip.Contains("当你使用己方最左侧的物品时", StringComparison.Ordinal);
+            if (!isLeftmostUse)
+                continue;
+
+            ench.Attributes ??= new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            ench.Attributes[attrKey] = exactVal;
+            if (ench.Abilities != null)
+            {
+                foreach (var ab in ench.Abilities.Values)
+                {
+                    if (ab == null) continue;
+                    ab.Trigger = new RuleNode
+                    {
+                        Type = "TTriggerOnItemUsed",
+                        Subject = MakeLeftmostSelfHandTarget()
+                    };
+                }
+            }
+        }
+    }
+
+    private static void SanitizeStaticCustomOutputReferences(CardPatchDefinition patch)
+    {
+        if (patch.AbilitiesOverride == null || patch.AbilitiesOverride.Count == 0
+            || patch.TierAttributeOverrides == null || patch.TierAttributeOverrides.Count == 0)
+            return;
+
+        foreach (var ab in patch.AbilitiesOverride.Values)
+        {
+            var act = ab?.Action;
+            if (act == null) continue;
+            string primaryAttr = ResolvePrimaryOutputAttrForAction(act.Type);
+            if (string.IsNullOrEmpty(primaryAttr)) continue;
+
+            var refVal = act.ReferenceValue;
+            if (refVal == null
+                || !string.Equals(refVal.Type, "TReferenceValueCardAttribute", StringComparison.Ordinal)
+                || refVal.Modifier != null
+                || !string.Equals(refVal.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal))
+                continue;
+
+            string refAttr = refVal.ResolveCardAttributeName(string.Empty);
+            if (!refAttr.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // 若所有品阶中该 Custom_* 与主输出属性（如 Microwave [v20.3] 的 ShieldApplyAmount）完全同值，
+            // 说明历史编译器错误地把动作固定绑死了静态 Custom_0，清空 ReferenceValue 让动作实时读取主输出属性（含 Buff/光环/附魔）
+            bool anyTierChecked = false;
+            bool allMatch = true;
+            foreach (var tierAttrs in patch.TierAttributeOverrides.Values)
+            {
+                if (tierAttrs == null) continue;
+                if (!tierAttrs.TryGetValue(primaryAttr, out double pVal) || !tierAttrs.TryGetValue(refAttr, out double rVal))
+                {
+                    allMatch = false;
+                    break;
+                }
+                anyTierChecked = true;
+                if (Math.Abs(pVal - rVal) > 1e-6)
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+
+            if (anyTierChecked && allMatch)
+                act.ReferenceValue = null;
+        }
+    }
+
+    private static void SanitizeDynamicReferenceEnchantments(CardPatchDefinition patch)
+    {
+        if (patch.EnchantmentOverrides == null || patch.EnchantmentOverrides.Count == 0
+            || patch.EnchantTooltipsEn == null || patch.EnchantTooltipsEn.Count == 0)
+            return;
+
+        // 预先寻找卡本体非 OnCardFired 的核心被动触发器（例如 Microwave [v20.3] 的 TTriggerOnItemUsed(Heated)），
+        // 供附魔描述明确为 "When you ..." / "When this ..." 却误抄了 TTriggerOnCardFired 的附魔能力对齐触发器。
+        RuleNode? primaryPassiveTrigger = null;
+        if (patch.AbilitiesOverride != null)
+        {
+            foreach (var ab in patch.AbilitiesOverride.Values)
+            {
+                var trig = ab?.Trigger;
+                if (trig == null || string.Equals(trig.Type, "TTriggerOnCardFired", StringComparison.Ordinal))
+                    continue;
+                if (ab!.Action != null && !string.IsNullOrEmpty(ResolvePrimaryOutputAttrForAction(ab.Action.Type)))
+                {
+                    primaryPassiveTrigger = trig;
+                    break;
+                }
+                primaryPassiveTrigger ??= trig;
+            }
+        }
+
+        foreach (var (enchKey, ench) in patch.EnchantmentOverrides)
+        {
+            if (ench == null) continue;
+            if (!patch.EnchantTooltipsEn.TryGetValue(enchKey, out var tipLines) || tipLines == null || tipLines.Count == 0)
+                continue;
+
+            string tipEn = string.Join(" ", tipLines);
+            var m = DynamicEnchantRefRegex.Match(tipEn);
+            if (!m.Success)
+                continue;
+
+            string outAttr = MapTooltipNounToAttribute(m.Groups["out"].Value);
+            string srcAttr = MapTooltipNounToAttribute(m.Groups["src"].Value);
+            if (string.IsNullOrEmpty(outAttr) || string.IsNullOrEmpty(srcAttr)
+                || string.Equals(outAttr, srcAttr, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            // 若该附魔已具备引用动态值的自光环修改 outAttr，则视为已正确，跳过
+            bool alreadyHasDynamicAura = false;
+            if (ench.Auras != null)
+            {
+                foreach (var au in ench.Auras.Values)
+                {
+                    var act = au?.Action;
+                    if (act == null || !string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal))
+                        continue;
+                    if (!string.Equals(act.ResolveCardAttributeName(string.Empty), outAttr, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var vn = act.GetValueNode(GameDatabaseLoader.JsonOptions);
+                    if (vn != null && vn.Type != null && vn.Type.StartsWith("TReferenceValue", StringComparison.Ordinal))
+                    {
+                        alreadyHasDynamicAura = true;
+                        break;
+                    }
+                }
+            }
+            if (alreadyHasDynamicAura)
+                continue;
+
+            double factor = 1.0;
+            if (m.Groups["pct"].Success && double.TryParse(m.Groups["pct"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double pct))
+                factor = pct / 100.0;
+            else if (m.Groups["mult"].Success && double.TryParse(m.Groups["mult"].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double mult))
+                factor = mult;
+            else if (m.Groups["dbl"].Success)
+                factor = 2.0;
+
+            // 1. 清除错抄的静态输出值并置 0 保留输出域键
+            ench.Attributes ??= new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            ench.Attributes[outAttr] = 0.0;
+
+            // 2. 挂载动态自光环：outAttr += srcAttr * factor (ShouldRound = true)
+            var refNode = new RuleNode
+            {
+                Type = "TReferenceValueCardAttribute",
+                AttributeType = srcAttr,
+                Target = new RuleNode { Type = "TTargetCardSelf" },
+                DefaultValue = 0.0
+            };
+            if (Math.Abs(factor - 1.0) > 1e-9)
+            {
+                refNode.Modifier = new ValueModifierNode
+                {
+                    ModifyMode = "Multiply",
+                    Value = CreateFixedValue(factor),
+                    ShouldRound = true
+                };
+            }
+
+            var auraAction = new RuleNode
+            {
+                Type = "TAuraActionCardModifyAttribute",
+                AttributeType = outAttr,
+                Operation = "Add",
+                Target = new RuleNode { Type = "TTargetCardSelf" }
+            };
+            auraAction.SetCompiledValueNode(refNode);
+
+            ench.Auras ??= new Dictionary<string, AuraDefinition>();
+            string auraId = ench.Auras.ContainsKey("e1") ? "e_dyn_ref" : "e1";
+            ench.Auras[auraId] = new AuraDefinition
+            {
+                Id = auraId,
+                ActiveIn = "HandOnly",
+                WorksIn = "Anywhere",
+                Action = auraAction,
+                InternalDescription = tipEn
+            };
+            ench.HasAuras = true;
+
+            // 3. 校验并修复附魔动作与触发器（例如无冷却被动卡 Microwave [v20.3] 附魔不应绑定 TTriggerOnCardFired）
+            string expectedActionType = MapOutputAttrToActionType(outAttr);
+            bool tooltipIsPassiveTrigger = tipEn.TrimStart().StartsWith("When ", StringComparison.OrdinalIgnoreCase)
+                || tipEn.TrimStart().StartsWith("The first time ", StringComparison.OrdinalIgnoreCase);
+
+            ench.Abilities ??= new Dictionary<string, AbilityDefinition>();
+            if (ench.Abilities.Count == 0 && !string.IsNullOrEmpty(expectedActionType))
+            {
+                var trig = (tooltipIsPassiveTrigger && primaryPassiveTrigger != null)
+                    ? CloneRuleNode(primaryPassiveTrigger)
+                    : new RuleNode { Type = "TTriggerOnCardFired" };
+                ench.Abilities["e2"] = new AbilityDefinition
+                {
+                    Id = "e2",
+                    Trigger = trig,
+                    ActiveIn = "HandOnly",
+                    WorksIn = "Anywhere",
+                    Priority = "Medium",
+                    Action = new RuleNode
+                    {
+                        Type = expectedActionType,
+                        Target = new RuleNode
+                        {
+                            Type = "TTargetPlayerRelative",
+                            TargetMode = ResolveTargetModeForPlayerAction(expectedActionType)
+                        }
+                    }
+                };
+                ench.HasAbilities = true;
+            }
+            else
+            {
+                foreach (var ab in ench.Abilities.Values)
+                {
+                    if (ab == null) continue;
+                    if (ab.Action != null && string.Equals(ab.Action.Type, expectedActionType, StringComparison.Ordinal))
+                        ab.Action.ReferenceValue = null;
+
+                    if (tooltipIsPassiveTrigger
+                        && primaryPassiveTrigger != null
+                        && string.Equals(ab.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal))
+                    {
+                        ab.Trigger = CloneRuleNode(primaryPassiveTrigger);
+                    }
+                }
+            }
+        }
+    }
+
+    private static bool ActionContainsType(RuleNode? act, string typeName, int depth = 0)
+    {
+        if (act == null || depth > 8) return false;
+        if (string.Equals(act.Type, typeName, StringComparison.Ordinal)) return true;
+        if (act.Actions != null)
+        {
+            for (int i = 0; i < act.Actions.Count; i++)
+            {
+                if (ActionContainsType(act.Actions[i], typeName, depth + 1))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ActionHasSelfDestroyOrDisable(RuleNode? act, int depth = 0)
+    {
+        if (act == null || depth > 8) return false;
+        if ((string.Equals(act.Type, "TActionCardDestroy", StringComparison.Ordinal)
+             || string.Equals(act.Type, "TActionCardDisable", StringComparison.Ordinal))
+            && (act.Target == null || string.Equals(act.Target.Type, "TTargetCardSelf", StringComparison.Ordinal)))
+            return true;
+        if (act.Actions != null)
+        {
+            for (int i = 0; i < act.Actions.Count; i++)
+            {
+                if (ActionHasSelfDestroyOrDisable(act.Actions[i], depth + 1))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasAnyAttributeInPatch(CardPatchDefinition patch, string attrName)
+    {
+        if (patch.TierAttributeOverrides != null)
+        {
+            foreach (var t in patch.TierAttributeOverrides.Values)
+            {
+                if (t != null && t.ContainsKey(attrName))
+                    return true;
+            }
+        }
+        if (patch.AurasOverride != null)
+        {
+            foreach (var au in patch.AurasOverride.Values)
+            {
+                var act = au?.Action;
+                if (act != null
+                    && string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal)
+                    && string.Equals(act.ResolveCardAttributeName(string.Empty), attrName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static void SanitizeBrokenHistoricalAbilities(CardPatchDefinition patch)
+    {
+        if (patch.AbilitiesOverride == null || patch.AbilitiesOverride.Count == 0)
+            return;
+
+        string activeZh = patch.ActiveTooltipsZh != null ? string.Join(" | ", patch.ActiveTooltipsZh) : string.Empty;
+        string activeEn = patch.ActiveTooltipsEn != null ? string.Join(" | ", patch.ActiveTooltipsEn) : string.Empty;
+        string passiveZh = patch.PassiveTooltipsZh != null ? string.Join(" | ", patch.PassiveTooltipsZh) : string.Empty;
+        string passiveEn = patch.PassiveTooltipsEn != null ? string.Join(" | ", patch.PassiveTooltipsEn) : string.Empty;
+        string tid = patch.TargetTemplateId?.Trim() ?? string.Empty;
+
+        // 4.1 炸弹类 [v20.3]（Fire Bomb / Ice Bomb / Firecrackers / Flashbang）：
+        // 主动文本为“摧毁此物品”，已有 OnBeforeCardDestroyed，OnCardFired 却是 Fallback_* 错配动作 -> 替换为战内自摧毁 TActionCardDisable(Self)
+        bool activeIsSelfDestroyOnly = (activeZh.Contains("摧毁此物品", StringComparison.Ordinal) || activeEn.Contains("Destroy this", StringComparison.OrdinalIgnoreCase))
+            && !activeZh.Contains("摧毁右侧", StringComparison.Ordinal);
+        bool hasOnBeforeDestroyed = patch.AbilitiesOverride.Values.Any(ab =>
+            string.Equals(ab?.Trigger?.Type, "TTriggerOnBeforeCardDestroyed", StringComparison.Ordinal));
+        bool hasFiredSelfDestroy = patch.AbilitiesOverride.Values.Any(ab =>
+            string.Equals(ab?.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal) && ActionHasSelfDestroyOrDisable(ab?.Action));
+
+        if (activeIsSelfDestroyOnly && hasOnBeforeDestroyed && !hasFiredSelfDestroy)
+        {
+            foreach (var ab in patch.AbilitiesOverride.Values)
+            {
+                if (ab != null
+                    && string.Equals(ab.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal)
+                    && ab.InternalDescription != null
+                    && ab.InternalDescription.StartsWith("Fallback_", StringComparison.Ordinal))
+                {
+                    ab.Action = new RuleNode
+                    {
+                        Type = "TActionCardDisable",
+                        Target = new RuleNode { Type = "TTargetCardSelf" }
+                    };
+                    ab.InternalDescription = "Destroy this for the fight";
+                    hasFiredSelfDestroy = true;
+                    break;
+                }
+            }
+        }
+
+        // 4.2 Tractor Beam [11.0]/[14.0]：主动文本“摧毁右侧相邻物品”，原把 Fallback_DamageAmount 放在 OnCardFired 却漏了摧毁右侧物品
+        if (string.Equals(tid, TractorBeamTemplateId, StringComparison.OrdinalIgnoreCase)
+            && activeZh.Contains("摧毁右侧相邻物品", StringComparison.Ordinal))
+        {
+            bool hasRightDisable = patch.AbilitiesOverride.Values.Any(ab =>
+                string.Equals(ab?.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal)
+                && (ActionContainsType(ab?.Action, "TActionCardDisable") || ActionContainsType(ab?.Action, "TActionCardDestroy")));
+            if (!hasRightDisable)
+            {
+                foreach (var ab in patch.AbilitiesOverride.Values)
+                {
+                    if (ab != null
+                        && string.Equals(ab.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal)
+                        && ab.InternalDescription != null
+                        && ab.InternalDescription.StartsWith("Fallback_", StringComparison.Ordinal))
+                    {
+                        ab.Action = new RuleNode
+                        {
+                            Type = "TActionCardDisable",
+                            Target = new RuleNode
+                            {
+                                Type = "TTargetCardPositional",
+                                TargetSection = "SelfHand",
+                                TargetMode = "Right",
+                                IncludeOrigin = false
+                            }
+                        };
+                        ab.InternalDescription = "Destroy item to the right";
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 4.3 Buster（鲨鱼导弹）[5.0.0]/[14.0]/[15.0]/[20.2]：补全停止飞行时的自摧毁与敌方物品摧毁
+        if (string.Equals(tid, BusterTemplateId, StringComparison.OrdinalIgnoreCase))
+        {
+            AbilityDefinition? stopFlyAb = patch.AbilitiesOverride.Values.FirstOrDefault(ab =>
+                string.Equals(ab?.Trigger?.Type, "TTriggerOnCardStoppedFlying", StringComparison.Ordinal));
+            if (stopFlyAb?.Action != null)
+            {
+                string allBusterText = string.Concat(passiveZh, " ", passiveEn, " ", stopFlyAb.InternalDescription ?? string.Empty);
+                bool mentionsEnemyDestroy = allBusterText.Contains("敌方物品", StringComparison.Ordinal)
+                    || allBusterText.Contains("enemy item", StringComparison.OrdinalIgnoreCase);
+                bool isFirstTimeOnlyEnemyDestroy = allBusterText.Contains("首次触发时", StringComparison.Ordinal)
+                    || allBusterText.Contains("first time", StringComparison.OrdinalIgnoreCase);
+
+                if (string.Equals(stopFlyAb.Action.Type, "TActionPlayerDamage", StringComparison.Ordinal) && mentionsEnemyDestroy)
+                {
+                    var dmgAct = stopFlyAb.Action;
+                    var destroyEnemy = new RuleNode
+                    {
+                        Type = "TActionCardDisable",
+                        Target = new RuleNode
+                        {
+                            Type = "TTargetCardRandom",
+                            TargetSection = "OpponentHand",
+                            ExcludeSelf = false
+                        },
+                        TargetCount = CreateFixedValue(1.0)
+                    };
+                    var destroySelf = new RuleNode
+                    {
+                        Type = "TActionCardDisable",
+                        Target = new RuleNode { Type = "TTargetCardSelf" }
+                    };
+                    stopFlyAb.Action = new RuleNode
+                    {
+                        Type = "TActionAnd",
+                        Actions = new List<RuleNode> { dmgAct, destroyEnemy, destroySelf }
+                    };
+                }
+                else if (string.Equals(stopFlyAb.Action.Type, "TActionAnd", StringComparison.Ordinal) && stopFlyAb.Action.Actions != null)
+                {
+                    // [20.2] 确保 Damage 先于 Self Destroy/Disable 执行，且首次触发时追加敌方物品摧毁（Limit = 1）
+                    var acts = stopFlyAb.Action.Actions;
+                    int dmgIdx = acts.FindIndex(a => string.Equals(a?.Type, "TActionPlayerDamage", StringComparison.Ordinal));
+                    int selfDestIdx = acts.FindIndex(a => ActionHasSelfDestroyOrDisable(a));
+                    if (selfDestIdx >= 0)
+                        acts[selfDestIdx] = new RuleNode { Type = "TActionCardDisable", Target = new RuleNode { Type = "TTargetCardSelf" } };
+                    if (dmgIdx > selfDestIdx && selfDestIdx >= 0)
+                    {
+                        var tmp = acts[selfDestIdx];
+                        acts[selfDestIdx] = acts[dmgIdx];
+                        acts[dmgIdx] = tmp;
+                    }
+
+                    bool hasEnemyDestroyAb = patch.AbilitiesOverride.Values.Any(ab =>
+                        string.Equals(ab?.Trigger?.Type, "TTriggerOnCardStoppedFlying", StringComparison.Ordinal)
+                        && ab?.Action?.Target?.TargetSection == "OpponentHand");
+                    if (isFirstTimeOnlyEnemyDestroy && mentionsEnemyDestroy && !hasEnemyDestroyAb)
+                    {
+                        patch.AbilitiesOverride["hist_buster_enemy_destroy"] = new AbilityDefinition
+                        {
+                            Id = "hist_buster_enemy_destroy",
+                            Trigger = new RuleNode { Type = "TTriggerOnCardStoppedFlying" },
+                            ActiveIn = "HandOnly",
+                            WorksIn = "Anywhere",
+                            Priority = "High",
+                            Limit = 1,
+                            Action = new RuleNode
+                            {
+                                Type = "TActionCardDisable",
+                                Target = new RuleNode
+                                {
+                                    Type = "TTargetCardRandom",
+                                    TargetSection = "OpponentHand",
+                                    ExcludeSelf = false
+                                },
+                                TargetCount = CreateFixedValue(1.0)
+                            },
+                            InternalName = "HistFix_BusterFirstDestroyEnemy",
+                            InternalDescription = "The first time this stops Flying, Destroy an enemy item"
+                        };
+                    }
+                }
+            }
+        }
+
+        // 4.4 缺失主主动动作修复（Fire Bomb [5.0/11.0/12.0]、Ice Bomb [5.0/11.0/12.0]、Flashbang [11.0]、
+        // Rocket Launcher [20.3]、Dragon Whelp [1.0.0]、Ramming Balloon [5.0/7.0/9.0] 等）
+        bool HasFiredAction(string actionType) => patch.AbilitiesOverride.Values.Any(ab =>
+            string.Equals(ab?.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal)
+            && ActionContainsType(ab?.Action, actionType));
+
+        var missingFiredActions = new List<AbilityDefinition>();
+
+        if ((activeZh.Contains("造成{attr.BurnApplyAmount}灼烧", StringComparison.Ordinal) || activeZh.Contains("造成灼烧", StringComparison.Ordinal))
+            && HasAnyAttributeInPatch(patch, "BurnApplyAmount")
+            && !HasFiredAction("TActionPlayerBurnApply"))
+        {
+            missingFiredActions.Add(new AbilityDefinition
+            {
+                Id = "hist_fix_burn",
+                Trigger = new RuleNode { Type = "TTriggerOnCardFired" },
+                ActiveIn = "HandOnly",
+                WorksIn = "Anywhere",
+                Priority = "High",
+                Action = new RuleNode
+                {
+                    Type = "TActionPlayerBurnApply",
+                    Target = new RuleNode { Type = "TTargetPlayerRelative", TargetMode = "Opponent" }
+                },
+                InternalName = "HistFix_BurnApply"
+            });
+        }
+
+        if (activeZh.Contains("冻结", StringComparison.Ordinal)
+            && HasAnyAttributeInPatch(patch, "FreezeAmount")
+            && !HasFiredAction("TActionCardFreeze"))
+        {
+            RuleNode freezeCount = HasAnyAttributeInPatch(patch, "Custom_0")
+                ? new RuleNode
+                {
+                    Type = "TReferenceValueCardAttribute",
+                    AttributeType = "Custom_0",
+                    Target = new RuleNode { Type = "TTargetCardSelf" },
+                    DefaultValue = 1.0
+                }
+                : CreateFixedValue(1.0);
+            missingFiredActions.Add(new AbilityDefinition
+            {
+                Id = "hist_fix_freeze",
+                Trigger = new RuleNode { Type = "TTriggerOnCardFired" },
+                ActiveIn = "HandOnly",
+                WorksIn = "Anywhere",
+                Priority = "High",
+                Action = new RuleNode
+                {
+                    Type = "TActionCardFreeze",
+                    Target = new RuleNode { Type = "TTargetCardRandom", TargetSection = "OpponentHand", ExcludeSelf = false },
+                    TargetCount = freezeCount
+                },
+                InternalName = "HistFix_Freeze"
+            });
+        }
+
+        if (activeZh.Contains("减速所有敌方物品", StringComparison.Ordinal)
+            && HasAnyAttributeInPatch(patch, "SlowAmount")
+            && !HasFiredAction("TActionCardSlow"))
+        {
+            missingFiredActions.Add(new AbilityDefinition
+            {
+                Id = "hist_fix_slow_all",
+                Trigger = new RuleNode { Type = "TTriggerOnCardFired" },
+                ActiveIn = "HandOnly",
+                WorksIn = "Anywhere",
+                Priority = "High",
+                Action = new RuleNode
+                {
+                    Type = "TActionCardSlow",
+                    Target = new RuleNode { Type = "TTargetCardSection", TargetSection = "OpponentHand", ExcludeSelf = false }
+                },
+                InternalName = "HistFix_SlowAll"
+            });
+        }
+
+        if ((activeZh.Contains("造成{attr.DamageAmount}伤害", StringComparison.Ordinal) || activeZh.Contains("造成伤害", StringComparison.Ordinal))
+            && HasAnyAttributeInPatch(patch, "DamageAmount")
+            && !HasFiredAction("TActionPlayerDamage")
+            && !activeZh.Contains("摧毁右侧相邻物品", StringComparison.Ordinal))
+        {
+            missingFiredActions.Add(new AbilityDefinition
+            {
+                Id = "hist_fix_damage",
+                Trigger = new RuleNode { Type = "TTriggerOnCardFired" },
+                ActiveIn = "HandOnly",
+                WorksIn = "Anywhere",
+                Priority = "High",
+                Action = new RuleNode
+                {
+                    Type = "TActionPlayerDamage",
+                    Target = new RuleNode { Type = "TTargetPlayerRelative", TargetMode = "Opponent" }
+                },
+                InternalName = "HistFix_Damage"
+            });
+        }
+
+        if (missingFiredActions.Count > 0)
+        {
+            // 若原本 OnCardFired 存在战内自摧毁（如 Fire Bomb [11.0]/[12.0]、Ice Bomb [11.0]/[12.0]、Flashbang [11.0]），
+            // 将缺失的主输出动作合并到自摧毁之前执行（并将 TActionCardDestroy(Self) 规范为战内 TActionCardDisable(Self)），
+            // 避免先置 IsDestroyed=true 导致同卡兄弟能力被跳过或永久销毁。
+            AbilityDefinition? selfDestroyFiredAb = patch.AbilitiesOverride.Values.FirstOrDefault(ab =>
+                string.Equals(ab?.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal)
+                && ActionHasSelfDestroyOrDisable(ab?.Action));
+
+            if (selfDestroyFiredAb != null && (activeZh.Contains("本场战斗内", StringComparison.Ordinal) || activeEn.Contains("for the fight", StringComparison.OrdinalIgnoreCase)))
+            {
+                var combined = new List<RuleNode>(missingFiredActions.Count + 1);
+                for (int i = 0; i < missingFiredActions.Count; i++)
+                    combined.Add(missingFiredActions[i].Action!);
+                combined.Add(new RuleNode
+                {
+                    Type = "TActionCardDisable",
+                    Target = new RuleNode { Type = "TTargetCardSelf" }
+                });
+                selfDestroyFiredAb.Action = new RuleNode
+                {
+                    Type = "TActionAnd",
+                    Actions = combined
+                };
+            }
+            else
+            {
+                for (int i = 0; i < missingFiredActions.Count; i++)
+                    patch.AbilitiesOverride[missingFiredActions[i].Id] = missingFiredActions[i];
+            }
+        }
+
+        // 4.5 重复 OnCardFired 主输出动作去重（如 Cannon [1.0.0] 同时存在 Cannon 2 + HistAbility_2 导致双倍灼烧）
+        var baseFiredOutputTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var ab in patch.AbilitiesOverride.Values)
+        {
+            if (ab == null || !string.Equals(ab.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal))
+                continue;
+            if (ab.Prerequisites is { Count: > 0 }) continue;
+            if (!string.IsNullOrEmpty(ab.InternalName) && ab.InternalName.StartsWith("HistAbility_", StringComparison.Ordinal))
+                continue;
+            string outAttr = ResolvePrimaryOutputAttrForAction(ab.Action?.Type);
+            if (!string.IsNullOrEmpty(outAttr))
+                baseFiredOutputTypes.Add(ab.Action!.Type!);
+        }
+        if (baseFiredOutputTypes.Count > 0)
+        {
+            List<string>? dupKeys = null;
+            foreach (var (k, ab) in patch.AbilitiesOverride)
+            {
+                if (ab == null || !string.Equals(ab.Trigger?.Type, "TTriggerOnCardFired", StringComparison.Ordinal))
+                    continue;
+                if (ab.Prerequisites is { Count: > 0 }) continue;
+                if (string.IsNullOrEmpty(ab.InternalName) || !ab.InternalName.StartsWith("HistAbility_", StringComparison.Ordinal))
+                    continue;
+                if (ab.Action?.Type != null && baseFiredOutputTypes.Contains(ab.Action.Type))
+                {
+                    dupKeys ??= new List<string>(2);
+                    dupKeys.Add(k);
+                }
+            }
+            if (dupKeys != null)
+            {
+                for (int i = 0; i < dupKeys.Count; i++)
+                    patch.AbilitiesOverride.Remove(dupKeys[i]);
+            }
+        }
+
+        // 4.6 摧毁监听目标与 CooldownMax 毫秒换算秒修复（如 Oblivion Cannon [10.0] / [10.0 Jan 9] / [12.0]）：
+        // 1) 描述说“一件物品被摧毁时 / When an item is Destroyed”却误写成 SelfHand -> 修正为 AllHands；
+        // 2) 引用被摧毁物品的 CooldownMax（毫秒）并按秒数倍率相乘（如 * 100 或 * Custom_0）却未除以 1000 -> 补齐 /1000 缩放。
+        foreach (var ab in patch.AbilitiesOverride.Values)
+        {
+            if (ab == null || !string.Equals(ab.Trigger?.Type, "TTriggerOnBeforeCardDestroyed", StringComparison.Ordinal))
+                continue;
+
+            string abText = string.Concat(ab.InternalDescription ?? string.Empty, " ", passiveEn, " ", passiveZh);
+            if (ab.Trigger!.Subject != null
+                && string.Equals(ab.Trigger.Subject.Type, "TTargetCardSection", StringComparison.Ordinal)
+                && string.Equals(ab.Trigger.Subject.TargetSection, "SelfHand", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isAnyItem = (abText.Contains("When an item is Destroyed", StringComparison.OrdinalIgnoreCase)
+                        || abText.Contains("一件物品被摧毁时", StringComparison.Ordinal))
+                    && !abText.Contains("When one of your items", StringComparison.OrdinalIgnoreCase)
+                    && !abText.Contains("己方物品被摧毁", StringComparison.Ordinal);
+                if (isAnyItem)
+                    ab.Trigger.Subject.TargetSection = "AllHands";
+            }
+
+            var act = ab.Action;
+            if (act == null || !string.Equals(act.Type, "TActionCardModifyAttribute", StringComparison.Ordinal))
+                continue;
+
+            var valNode = act.GetValueNode(GameDatabaseLoader.JsonOptions);
+            if (valNode == null
+                || !string.Equals(valNode.Type, "TReferenceValueCardAttribute", StringComparison.Ordinal)
+                || !string.Equals(valNode.ResolveCardAttributeName(string.Empty), "CooldownMax", StringComparison.OrdinalIgnoreCase)
+                || valNode.Modifier == null
+                || !string.Equals(valNode.Modifier.ModifyMode, "Multiply", StringComparison.OrdinalIgnoreCase)
+                || valNode.Modifier.Value == null)
+                continue;
+
+            if (!DestroyedCooldownMultRegex.IsMatch(abText))
+                continue;
+
+            var multNode = valNode.Modifier.Value;
+            if (string.Equals(multNode.Type, "TFixedValue", StringComparison.Ordinal))
+            {
+                double? fixedMult = multNode.GetFixedNumericValue();
+                if (fixedMult.HasValue && fixedMult.Value >= 1.0)
+                    multNode.SetFixedNumericValue(fixedMult.Value / 1000.0);
+            }
+            else if (string.Equals(multNode.Type, "TReferenceValueCardAttribute", StringComparison.Ordinal)
+                     && multNode.Modifier == null)
+            {
+                // 例如 Oblivion Cannon [10.0 Jan 9]：Custom_0=50/75 表示每 1 秒 50/75 伤害，内层乘 0.001（不取整）换算毫秒
+                multNode.Modifier = new ValueModifierNode
+                {
+                    ModifyMode = "Multiply",
+                    Value = CreateFixedValue(0.001),
+                    ShouldRound = false
+                };
+            }
+        }
     }
 }

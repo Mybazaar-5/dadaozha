@@ -45,6 +45,27 @@
     Item: '物品', Skill: '技能', EventEncounter: '奇遇',
     EncounterStep: '奇遇选项', CombatEncounter: '野怪', PedestalEncounter: '基座',
   };
+  const STAGE_EFFECT_OPTIONS = [
+    { id: 'UpperYellowFog', nameZh: '🌫️ 金黄迷雾遮上半区', descZh: '开战时遮蔽上半区营造盲打氛围，不拦点击' },
+    { id: 'BlindBoxCards', nameZh: '🎁 盲盒背面商店', descZh: '货架盖上神秘卡背，仅可见尺寸、品阶与售价，买下揭晓' },
+    { id: 'BoardLockedChains', nameZh: '⛓️ 手牌锁链焊死', descZh: '手牌区显示锁链提示，完成今日对决后解锁' },
+    { id: 'OpeningLagOverlay', nameZh: '⏳ 1秒卡顿气泡', descZh: '开战前短暂弹出同步卡顿提示气泡，倒计时结束自动消失' },
+    { id: 'RetroSepiaFilter', nameZh: '🎞️ 旧胶片滤镜', descZh: '四周轻柔暖棕复古暗角框，不遮挡卡面清晰度' },
+  ];
+  const FALLBACK_SHOP_TAGS = [
+    { id: 'Weapon', nameZh: '武器' },
+    { id: 'Tool', nameZh: '工具' },
+    { id: 'Friend', nameZh: '伙伴' },
+    { id: 'Aquatic', nameZh: '水系' },
+    { id: 'Tech', nameZh: '科技' },
+    { id: 'Relic', nameZh: '遗物' },
+    { id: 'Food', nameZh: '食物' },
+    { id: 'Potion', nameZh: '药水' },
+    { id: 'Property', nameZh: '地产' },
+    { id: 'Vehicle', nameZh: '载具' },
+    { id: 'Apparel', nameZh: '服饰' },
+    { id: 'Loot', nameZh: '战利品' },
+  ];
 
   function syncStandardPricesFromCatalog(serverPrices) {
     if (!serverPrices || typeof serverPrices !== 'object') return;
@@ -483,7 +504,10 @@
   function switchTab(tabName) {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tabName));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tabName}`));
-    if (tabName === 'events') renderEventDag();
+    if (tabName === 'events') {
+      renderEventDag();
+      window.WonderlandDirector?.render?.();
+    }
     if (tabName === 'visual-skins') window.VisualSkinStudio?.loadVisualSkins?.();
     window.WorkshopV14?.onTabSwitched?.(tabName);
   }
@@ -758,6 +782,7 @@
     state.workspace.modes = state.workspace.modes || [];
     state.workspace.mechanics = state.workspace.mechanics || [];
     state.workspace.mutators = state.workspace.mutators || [];
+    state.workspace.replacementSets = state.workspace.replacementSets || [];
     recordAndStripLegacyShellOnLoad(state.workspace);
     state.assets = res.data.assets || [];
     state.selectedCardIdx = state.workspace.cards.length > 0 ? 0 : -1;
@@ -774,6 +799,7 @@
     renderEventEditor();
     renderEventDag();
     window.WorkshopV14?.onWorkspaceLoaded?.();
+    window.WonderlandDirector?.onWorkspaceLoaded?.();
   }
 
   function syncManifestForm() {
@@ -1054,6 +1080,16 @@
     const spawnMode = card.spawningEligibility || 'Always';
     if ($('ceSpawnEligibility')) $('ceSpawnEligibility').value = spawnMode;
     if ($('ceGuidOnlyBanner')) $('ceGuidOnlyBanner').classList.toggle('hidden', spawnMode !== 'GuidOnly');
+    if ($('ceCustomSellEffect')) {
+      const isItem = (card.type || 'Item') === 'Item';
+      $('ceCustomSellEffect').disabled = !isItem;
+      $('ceCustomSellEffect').value = isItem ? (card.customSellEffect || '') : '';
+      if ($('ceCustomSellEffectField')) {
+        $('ceCustomSellEffectField').title = isItem
+          ? '选择物品卖出时的特殊全场效果'
+          : '仅物品卡支持特殊卖出效果（技能卡不可用）';
+      }
+    }
     $('ceHeroes').value = (card.heroes || ['Common']).join(', ');
     $('ceTags').value = (card.tags || []).join(', ');
     $('ceHiddenTags').value = (card.hiddenTags || []).join(', ');
@@ -1653,8 +1689,18 @@
       $('evCombatMonsterWrap').classList.toggle('hidden', (ev.eventType || 'EventEncounter') !== 'CombatEncounter');
     }
 
+    // V4 奇境事件扩展字段：切入探险流程 / 特殊动作 / 舞台特效 / 动态 Boss / 战斗规则 / 商店规则
+    populateEventNewSetSelect(ev);
+    if ($('evSpecialAction')) $('evSpecialAction').value = ev.specialAction || '';
+    renderEventStageEffects(ev);
+    if ($('evBossType')) $('evBossType').value = ev.bossType || '';
+    if ($('evBossHpMultiplier')) $('evBossHpMultiplier').value = safeNumAttr(ev.bossHpMultiplier);
+    populateEventCombatRulesForm(ev);
+    populateEventShopRulesForm(ev);
+
     const stepsBox = $('eventStepsContainer');
     const allEventIds = (state.workspace.events || []).map((e) => e.eventId);
+    const allReplacementSets = state.workspace.replacementSets || [];
     const modCards = state.workspace.cards || [];
 
     const summarizeStepAction = (st) => {
@@ -1684,6 +1730,7 @@
 
     stepsBox.innerHTML = (ev.steps || []).map((st, idx) => {
       const nextTarget = st.nextEncounterOnSelection?.[0]?.id || '';
+      const stepNewSet = st.newSetIdOnExit || '';
       const buyPrice = st.attributes?.BuyPrice ?? 0;
       const optionsHtml = ['<option value="">（选完直接结束本次奇遇）</option>']
         .concat(allEventIds.map((eid) => {
@@ -1691,6 +1738,11 @@
           return `<option value="${escapeHtml(eid)}" ${eid === nextTarget ? 'selected' : ''}>选完进入下一个奇遇 → ${escapeHtml(targetEv?.titleZh || eid)}</option>`;
         }))
         .join('');
+      const setOptionsList = ['<option value="">（不切入探险流程）</option>']
+        .concat(allReplacementSets.map((rs) => `<option value="${escapeHtml(rs.setId)}" ${rs.setId === stepNewSet ? 'selected' : ''}>切入探险 → ${escapeHtml(rs.setId)}</option>`));
+      if (stepNewSet && !allReplacementSets.some((rs) => rs.setId === stepNewSet)) {
+        setOptionsList.push(`<option value="${escapeHtml(stepNewSet)}" selected>切入探险 → ${escapeHtml(stepNewSet)}</option>`);
+      }
       return `
         <div class="step-card" data-sidx="${idx}">
           <div class="panel-header compact">
@@ -1705,7 +1757,8 @@
             <label class="field"><span>选项标题 *</span><input type="text" class="st-title" value="${escapeHtml(st.titleZh || '')}" /></label>
             <label class="field"><span>需要花费金币（0 表示免费）</span><input type="number" class="st-price" min="0" value="${escapeHtml(safeNumAttr(buyPrice))}" /></label>
             <label class="field span-2"><span>选项说明 *</span><input type="text" class="st-desc" value="${escapeHtml(st.descZh || '')}" /></label>
-            <label class="field span-2"><span>选完后的流程</span><select class="st-next">${optionsHtml}</select></label>
+            <label class="field"><span>选完后的流程</span><select class="st-next">${optionsHtml}</select></label>
+            <label class="field"><span>选完切入探险流程（可选）</span><select class="st-new-set">${setOptionsList.join('')}</select></label>
           </div>
           <div class="step-reward-bar">
             <span class="muted">联动发卡：</span>
@@ -1732,6 +1785,12 @@
         st.nextEncounterOnSelection = val ? [{ id: val, weight: 1.0 }] : [];
         markDirty(true);
         renderEventDag();
+      });
+      cardEl.querySelector('.st-new-set')?.addEventListener('change', (e) => {
+        const val = e.target.value.trim();
+        if (val) st.newSetIdOnExit = val;
+        else delete st.newSetIdOnExit;
+        markDirty(true);
       });
     });
 
@@ -1812,6 +1871,378 @@
     });
 
     window.WorkshopV14?.onEventEditorRendered?.();
+  }
+
+  // ── V4 事件扩展字段辅助函数（探险切入 / 舞台特效 / 战斗规则 / 商店规则） ────
+  function populateEventNewSetSelect(ev) {
+    const sel = $('evNewSetIdOnExit');
+    if (!sel) return;
+    const sets = state.workspace?.replacementSets || [];
+    const curVal = ev?.newSetIdOnExit || '';
+    const opts = ['<option value="">（不切换探险流程）</option>']
+      .concat(sets.map((s) => `<option value="${escapeHtml(s.setId)}" ${s.setId === curVal ? 'selected' : ''}>切入探险 → ${escapeHtml(s.setId)}</option>`));
+    if (curVal && !sets.some((s) => s.setId === curVal)) {
+      opts.push(`<option value="${escapeHtml(curVal)}" selected>切入探险 → ${escapeHtml(curVal)}</option>`);
+    }
+    sel.innerHTML = opts.join('');
+    sel.value = curVal;
+  }
+
+  function renderEventStageEffects(ev) {
+    const box = $('evStageEffectsPills');
+    if (!box) return;
+    const active = new Set(Array.isArray(ev?.stageEffects) ? ev.stageEffects : []);
+    box.innerHTML = STAGE_EFFECT_OPTIONS.map((opt) => `
+      <button type="button" class="pill-btn ${active.has(opt.id) ? 'active' : ''}" data-ev-se="${escapeHtml(opt.id)}" title="${escapeHtml(opt.descZh)}">${escapeHtml(opt.nameZh)}</button>
+    `).join('');
+    box.querySelectorAll('[data-ev-se]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const curEv = state.workspace?.events?.[state.selectedEventIdx];
+        if (!curEv) return;
+        const val = btn.dataset.evSe;
+        const next = new Set(Array.isArray(curEv.stageEffects) ? curEv.stageEffects : []);
+        if (next.has(val)) next.delete(val);
+        else next.add(val);
+        const arr = Array.from(next);
+        if (arr.length) curEv.stageEffects = arr;
+        else delete curEv.stageEffects;
+        markDirty(true);
+        renderEventStageEffects(curEv);
+      });
+    });
+  }
+
+  function populateEventCombatRulesForm(ev) {
+    const cr = ev?.combatRules || {};
+    const setNum = (id, val) => { if ($(id)) $(id).value = (val !== undefined && val !== null && val !== 0) ? safeNumAttr(val) : ''; };
+    const setChk = (id, val) => { if ($(id)) $(id).checked = !!val; };
+    setNum('evCrOpeningLagBurstMs', cr.openingLagBurstMs);
+    setNum('evCrOpeningLagPlayerBoostPct', cr.openingLagPlayerBoostPct);
+    setNum('evCrBossSwapPlayerIntervalMs', cr.bossSwapPlayerIntervalMs);
+    setNum('evCrBossSwapChargeMs', cr.bossSwapChargeMs);
+    if ($('evCrPoolGhostDayOffset')) {
+      $('evCrPoolGhostDayOffset').value = (cr.poolGhostDayOffset !== undefined && cr.poolGhostDayOffset !== null && cr.poolGhostDayOffset !== 0)
+        ? safeNumAttr(cr.poolGhostDayOffset) : '';
+    }
+    setNum('evCrHalfChargedIntervalMs', cr.halfChargedMulticastIntervalMs);
+    setChk('evCrPoolGhostHistorical', cr.poolGhostRandomizeHistorical);
+    setChk('evCrPoolGhostShrinkAll', cr.poolGhostShrinkAllToSmall);
+    setChk('evCrPoolGhostAutoGraft', cr.poolGhostAutoGraftTopTwo);
+    setChk('evCrCircularBoardTrial', cr.circularBoardTrial);
+    $('evCombatRulesSection')?.classList.toggle('has-active-rules', Object.keys(cr).length > 0);
+  }
+
+  function syncEventCombatRulesFromForm(ev) {
+    if (!ev) return;
+    const out = {};
+    const readInt = (id, min, max) => {
+      const raw = $(id)?.value?.trim();
+      if (!raw) return null;
+      const n = parseInt(raw, 10);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : null;
+    };
+    const readFloat = (id, min, max) => {
+      const raw = $(id)?.value?.trim();
+      if (!raw) return null;
+      const n = parseFloat(raw);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : null;
+    };
+    const lagMs = readInt('evCrOpeningLagBurstMs', 0, 3000);
+    if (lagMs) out.openingLagBurstMs = lagMs;
+    const lagBoost = readFloat('evCrOpeningLagPlayerBoostPct', 0, 200);
+    if (lagBoost) out.openingLagPlayerBoostPct = lagBoost;
+    const swapMs = readInt('evCrBossSwapPlayerIntervalMs', 0, 15000);
+    if (swapMs) out.bossSwapPlayerIntervalMs = swapMs;
+    const swapCharge = readInt('evCrBossSwapChargeMs', 0, 5000);
+    if (swapCharge) out.bossSwapChargeMs = swapCharge;
+    const dayOff = readInt('evCrPoolGhostDayOffset', -2, 3);
+    if (dayOff !== null && dayOff !== 0) out.poolGhostDayOffset = dayOff;
+    const halfMs = readInt('evCrHalfChargedIntervalMs', 0, 15000);
+    if (halfMs) out.halfChargedMulticastIntervalMs = halfMs;
+    if ($('evCrPoolGhostHistorical')?.checked) out.poolGhostRandomizeHistorical = true;
+    if ($('evCrPoolGhostShrinkAll')?.checked) out.poolGhostShrinkAllToSmall = true;
+    if ($('evCrPoolGhostAutoGraft')?.checked) out.poolGhostAutoGraftTopTwo = true;
+    if ($('evCrCircularBoardTrial')?.checked) out.circularBoardTrial = true;
+
+    if (Object.keys(out).length > 0) ev.combatRules = out;
+    else delete ev.combatRules;
+    $('evCombatRulesSection')?.classList.toggle('has-active-rules', Object.keys(out).length > 0);
+  }
+
+  function renderEventShopTagPills(ev) {
+    const box = $('evSrFilterTagPills');
+    if (!box) return;
+    const tagList = (state.catalog?.tags && state.catalog.tags.length) ? state.catalog.tags.slice(0, 20) : FALLBACK_SHOP_TAGS;
+    const selected = new Set(Array.isArray(ev?.shopRules?.filterTagChoicePool) ? ev.shopRules.filterTagChoicePool : []);
+    box.innerHTML = tagList.map((t) => `
+      <button type="button" class="pill-btn ${selected.has(t.id) ? 'active' : ''}" data-ev-srtag="${escapeHtml(t.id)}">${escapeHtml(t.nameZh || t.id)}</button>
+    `).join('');
+    box.querySelectorAll('[data-ev-srtag]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const curEv = state.workspace?.events?.[state.selectedEventIdx];
+        if (!curEv) return;
+        const id = btn.dataset.evSrtag;
+        const curList = ($('evSrFilterTagPool')?.value || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+        const set = new Set(curList);
+        if (set.has(id)) set.delete(id);
+        else set.add(id);
+        if ($('evSrFilterTagPool')) $('evSrFilterTagPool').value = Array.from(set).join(', ');
+        syncEventShopRulesFromForm(curEv);
+        markDirty(true);
+        renderEventShopTagPills(curEv);
+      });
+    });
+  }
+
+  function populateEventShopRulesForm(ev) {
+    const sr = ev?.shopRules || {};
+    if ($('evSrFilterTagPool')) {
+      $('evSrFilterTagPool').value = Array.isArray(sr.filterTagChoicePool) ? sr.filterTagChoicePool.join(', ') : '';
+    }
+    if ($('evSrFreeRerolls')) $('evSrFreeRerolls').value = sr.freeRerolls ? safeNumAttr(sr.freeRerolls) : '';
+    if ($('evSrDiscountPct')) $('evSrDiscountPct').value = sr.discountPct ? safeNumAttr(sr.discountPct) : '';
+    if ($('evSrCrossHeroRatio')) $('evSrCrossHeroRatio').value = sr.crossHeroRatio ? safeNumAttr(sr.crossHeroRatio) : '';
+    if ($('evSrBlindBoxCards')) $('evSrBlindBoxCards').checked = !!sr.blindBoxCards;
+    if ($('evSrPurchaseDirectToStash')) $('evSrPurchaseDirectToStash').checked = !!sr.purchaseDirectToStash;
+    if ($('evSrPreRollHistorical')) $('evSrPreRollHistorical').checked = !!sr.preRollHistoricalRevisions;
+    renderEventShopTagPills(ev);
+    $('evShopRulesSection')?.classList.toggle('has-active-rules', Object.keys(sr).length > 0);
+  }
+
+  function syncEventShopRulesFromForm(ev) {
+    if (!ev) return;
+    const out = {};
+    const tags = ($('evSrFilterTagPool')?.value || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    if (tags.length) out.filterTagChoicePool = Array.from(new Set(tags));
+    const rerolls = parseInt($('evSrFreeRerolls')?.value || '', 10);
+    if (Number.isFinite(rerolls) && rerolls > 0) out.freeRerolls = Math.min(20, rerolls);
+    const disc = parseInt($('evSrDiscountPct')?.value || '', 10);
+    if (Number.isFinite(disc) && disc > 0) out.discountPct = Math.min(80, disc);
+    const ratio = parseFloat($('evSrCrossHeroRatio')?.value || '');
+    if (Number.isFinite(ratio) && ratio > 0) out.crossHeroRatio = Math.max(0, Math.min(1, ratio));
+    if ($('evSrBlindBoxCards')?.checked) out.blindBoxCards = true;
+    if ($('evSrPurchaseDirectToStash')?.checked) out.purchaseDirectToStash = true;
+    if ($('evSrPreRollHistorical')?.checked) out.preRollHistoricalRevisions = true;
+
+    if (Object.keys(out).length > 0) ev.shopRules = out;
+    else delete ev.shopRules;
+    $('evShopRulesSection')?.classList.toggle('has-active-rules', Object.keys(out).length > 0);
+  }
+
+  // ── V4 从历史图鉴一键克隆旧版卡弹窗 ────────────────────────────────────────
+  const historicalCache = { items: [], detailById: Object.create(null) };
+
+  function formatHistoricalDiffSummary(rev) {
+    if (typeof rev.diffSummaryZh === 'string' && rev.diffSummaryZh.trim()) return rev.diffSummaryZh.trim();
+    if (typeof rev.summaryZh === 'string' && rev.summaryZh.trim()) return rev.summaryZh.trim();
+    if (Array.isArray(rev.diffSummary) && rev.diffSummary.length > 0) {
+      return rev.diffSummary.slice(0, 4).map((d) => {
+        if (typeof d === 'string') return d;
+        const lbl = d.label || '';
+        if (d.before && d.after) return `${lbl}：${d.before} → ${d.after}`;
+        return `${lbl}${d.after || d.before || ''}`;
+      }).filter(Boolean).join(' · ');
+    }
+    if (Array.isArray(rev.diffHistoryLines) && rev.diffHistoryLines.length > 0) {
+      return rev.diffHistoryLines.slice(0, 2).map((l) => (typeof l === 'string' ? l : l.text || '')).filter(Boolean).join('；');
+    }
+    return rev.isCurrent ? '当前版本基线' : '包含历史数值或效果差异，可直接克隆后自由加强改造';
+  }
+
+  function renderHistoricalRevisionsHtml(card, revisions) {
+    const tid = card.templateId || card.id || '';
+    const titleZh = card.titleZh || card.titleEn || tid;
+    if (!Array.isArray(revisions) || revisions.length === 0) {
+      return '<div class="muted">暂无可克隆的历史版本记录。</div>';
+    }
+    return revisions.map((rev) => {
+      const sk = rev.stateKey || rev.versionTag || '';
+      const verLabel = rev.versionRange || rev.versionTag || sk || '历史版本';
+      const metaParts = [
+        rev.startingTier ? `${TIER_ZH_MAP[rev.startingTier] || rev.startingTier}起步` : '',
+        rev.size ? (SIZE_ZH_MAP[rev.size] || rev.size) : '',
+        rev.cooldownText || '',
+      ].filter(Boolean).join(' · ');
+      const diffText = formatHistoricalDiffSummary(rev);
+      const badgeHtml = rev.isCurrent
+        ? '<span class="badge badge-muted">当前版</span>'
+        : (rev.isRework ? '<span class="badge badge-yellow">重做版</span>' : '<span class="badge badge-blue">怀旧版</span>');
+      return `
+        <div class="hc-rev-row">
+          <div class="hc-rev-info">
+            <div class="hc-rev-head">
+              ${badgeHtml}
+              <strong>${escapeHtml(verLabel)}</strong>
+              ${metaParts ? `<span class="muted">${escapeHtml(metaParts)}</span>` : ''}
+            </div>
+            <div class="hc-rev-diff">${escapeHtml(diffText)}</div>
+          </div>
+          <button type="button" class="btn btn-gold btn-xs"
+            data-hc-clone="1"
+            data-hc-tid="${escapeHtml(tid)}"
+            data-hc-sk="${escapeHtml(sk)}"
+            data-hc-title="${escapeHtml(titleZh)}"
+            data-hc-ver="${escapeHtml(verLabel)}">🕰️ 一键克隆为独立怀旧卡</button>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderHistoricalSearchResults() {
+    const box = $('hcResultsList');
+    if (!box) return;
+    if (!historicalCache.items.length) {
+      box.innerHTML = '<div class="empty-hint">未找到匹配的历史版本卡牌，换个关键词试试（如：大气采样仪 / 狞猫 / 冰厨）。</div>';
+      return;
+    }
+    box.innerHTML = historicalCache.items.map((card) => {
+      const tid = card.templateId || card.id || '';
+      const detail = historicalCache.detailById[tid];
+      const revisions = Array.isArray(card.revisions) && card.revisions.length
+        ? card.revisions
+        : (Array.isArray(detail?.revisions) ? detail.revisions : null);
+      const heroLabel = card.primaryHero
+        ? lookupZhName(state.catalog?.heroes, card.primaryHero)
+        : ((card.heroes || []).map((h) => lookupZhName(state.catalog?.heroes, h)).join(' / ') || '通用');
+      const revCount = card.versionCount || (revisions ? revisions.length : 0);
+      return `
+        <div class="hc-card-box" data-hc-card="${escapeHtml(tid)}">
+          <div class="hc-card-head">
+            <div>
+              <span class="hc-card-title">${escapeHtml(card.titleZh || card.titleEn || tid)}</span>
+              ${card.titleEn ? `<span class="muted" style="margin-left:6px;">${escapeHtml(card.titleEn)}</span>` : ''}
+            </div>
+            <div class="btn-row">
+              <span class="badge badge-blue">${escapeHtml(heroLabel)}</span>
+              ${revCount ? `<span class="badge badge-muted">共 ${revCount} 个版本</span>` : ''}
+              ${!revisions ? `<button type="button" class="btn btn-outline btn-xs" data-hc-expand="${escapeHtml(tid)}">📂 查看全部历史版本</button>` : ''}
+            </div>
+          </div>
+          <div class="hc-revisions-list">
+            ${revisions
+              ? renderHistoricalRevisionsHtml(card, revisions)
+              : '<div class="muted">点击右上角「查看全部历史版本」展开版本差异并一键克隆。</div>'}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    box.querySelectorAll('[data-hc-expand]').forEach((btn) => {
+      btn.addEventListener('click', () => loadHistoricalCardDetail(btn.dataset.hcExpand, btn));
+    });
+    box.querySelectorAll('[data-hc-clone]').forEach((btn) => {
+      btn.addEventListener('click', () => cloneHistoricalCardRevision(
+        btn.dataset.hcTid,
+        btn.dataset.hcSk,
+        btn.dataset.hcTitle,
+        btn.dataset.hcVer,
+        btn
+      ));
+    });
+  }
+
+  async function searchHistoricalCards() {
+    const statusEl = $('hcStatusText');
+    const box = $('hcResultsList');
+    const q = ($('hcSearchInput')?.value || '').trim();
+    if (statusEl) statusEl.textContent = '正在检索历史版本图鉴...';
+    if (box) box.innerHTML = '<div class="empty-hint">检索中...</div>';
+    try {
+      const params = new URLSearchParams({ q, limit: '30' });
+      const res = await apiFetch(`/api/workshop/historical-cards?${params}`);
+      if (!res.ok) {
+        const msg = res.data?.messageZh || res.data?.error || `查询历史图鉴失败（HTTP ${res.status}）`;
+        if (statusEl) statusEl.textContent = msg;
+        if (box) box.innerHTML = `<div class="empty-hint">${escapeHtml(msg)}</div>`;
+        return;
+      }
+      const list = res.data?.items || res.data?.cards || res.data?.results || (Array.isArray(res.data) ? res.data : []);
+      historicalCache.items = Array.isArray(list) ? list : [];
+      const total = res.data?.total ?? historicalCache.items.length;
+      if (statusEl) {
+        statusEl.textContent = `命中 ${total} 张历史版本卡牌（当前展示 ${historicalCache.items.length} 张），选择任意旧版点击克隆即可进入编辑。`;
+      }
+      renderHistoricalSearchResults();
+    } catch (err) {
+      const msg = `查询历史图鉴异常：${err?.message || err}`;
+      if (statusEl) statusEl.textContent = msg;
+      if (box) box.innerHTML = `<div class="empty-hint">${escapeHtml(msg)}</div>`;
+    }
+  }
+
+  async function loadHistoricalCardDetail(templateId, btn) {
+    if (!templateId) return;
+    if (btn) { btn.disabled = true; btn.textContent = '加载中...'; }
+    try {
+      const res = await apiFetch(`/api/workshop/historical-cards/${encodeURIComponent(templateId)}`);
+      if (!res.ok) {
+        toast(res.data?.messageZh || res.data?.error || '读取历史版本详情失败', 'err');
+        if (btn) { btn.disabled = false; btn.textContent = '📂 查看全部历史版本'; }
+        return;
+      }
+      historicalCache.detailById[templateId] = res.data?.card || res.data;
+      renderHistoricalSearchResults();
+    } catch (err) {
+      toast(`读取历史版本异常：${err?.message || err}`, 'err');
+      if (btn) { btn.disabled = false; btn.textContent = '📂 查看全部历史版本'; }
+    }
+  }
+
+  async function cloneHistoricalCardRevision(templateId, stateKey, titleZh, verLabel, btn) {
+    if (!state.workspace) {
+      toast('请先在「1 我的扩展包」新建或选择一个扩展包！', 'err');
+      $('historicalCloneModal')?.classList.add('hidden');
+      switchTab('overview');
+      return;
+    }
+    const modId = state.workspace.manifest.id;
+    const prevText = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '克隆中...'; }
+    try {
+      const slugHint = `retro_${String(stateKey || 'old').replace(/[^a-z0-9_]/gi, '_').slice(0, 14)}`;
+      const suggestedId = generateUniqueCardId(modId, slugHint);
+      const res = await apiFetch('/api/workshop/historical-cards/clone', {
+        method: 'POST',
+        json: {
+          templateId,
+          stateKey,
+          modId,
+          customId: suggestedId,
+        },
+      });
+      if (!res.ok) {
+        toast(res.data?.messageZh || res.data?.error || `克隆历史卡失败（HTTP ${res.status}）`, 'err');
+        if (btn) { btn.disabled = false; btn.textContent = prevText; }
+        return;
+      }
+      const cloned = res.data?.card || res.data?.cloneDraftTemplate || res.data?.draft || (res.data?.customId ? res.data : null);
+      if (!cloned || typeof cloned !== 'object') {
+        toast('服务端未返回可用的怀旧卡草稿数据。', 'err');
+        if (btn) { btn.disabled = false; btn.textContent = prevText; }
+        return;
+      }
+      delete cloned.baseVisualTemplateId;
+      if (!cloned.customId || !String(cloned.customId).startsWith(`${modId}:`)
+        || state.workspace.cards.some((c) => c.customId === cloned.customId)) {
+        const baseSlug = (String(cloned.customId || slugHint).split(':').pop() || slugHint).replace(/[^a-z0-9_]/gi, '_');
+        cloned.customId = generateUniqueCardId(modId, baseSlug);
+      }
+      cloned.spawningEligibility = cloned.spawningEligibility || 'Always';
+      state.workspace.cards.push(cloned);
+      state.selectedCardIdx = state.workspace.cards.length - 1;
+      state.selectedPatchIdx = -1;
+
+      markDirty(true);
+      updateCounts();
+      renderMineLists();
+      switchSubTab('mine');
+      renderCardOrPatchEditor();
+      $('historicalCloneModal')?.classList.add('hidden');
+      toast(res.data?.messageZh || `已将「${titleZh}（${verLabel}）」克隆为独立怀旧新卡，可直接改数值或加效果！`, 'ok');
+    } catch (err) {
+      toast(`克隆历史卡异常：${err?.message || err}`, 'err');
+      if (btn) { btn.disabled = false; btn.textContent = prevText; }
+    }
   }
 
   function renderEventDag() {
@@ -2234,7 +2665,7 @@
           scope: 'multiplayer-safe', affectsGhostPool: false, enabledByDefault: false, loadOrder: 100,
           dependencies: [], contentRoots: {}
         },
-        cards: [], patches: [], events: [], monsters: [], modes: [], mechanics: [], mutators: [], localization: null
+        cards: [], patches: [], events: [], monsters: [], modes: [], mechanics: [], mutators: [], replacementSets: [], localization: null
       };
       state.assets = [];
       state.selectedCardIdx = -1;
@@ -2246,6 +2677,7 @@
       renderCardOrPatchEditor();
       renderEventList();
       renderEventEditor();
+      window.WonderlandDirector?.onWorkspaceLoaded?.();
       await saveDraft();
     });
 
@@ -2383,8 +2815,34 @@
     bindCe('ceTitleEn', (c, v) => { c.titleEn = v; });
     bindCe('ceType', (c, v) => {
       c.type = v;
+      if (v !== 'Item') delete c.customSellEffect;
       if ($('ceAutoPriceChk')?.checked) applyStandardPricesToCard(c);
       populateCustomCardForm(c);
+    });
+    $('ceCustomSellEffect')?.addEventListener('change', () => {
+      const card = state.workspace?.cards[state.selectedCardIdx];
+      if (!card) return;
+      const val = $('ceCustomSellEffect').value.trim();
+      if (val && (card.type || 'Item') === 'Item') card.customSellEffect = val;
+      else delete card.customSellEffect;
+      markDirty(true);
+      updateLivePreview(card);
+    });
+    // 从历史图鉴一键克隆旧版卡弹窗绑定
+    $('btnOpenHistoricalCloneModal')?.addEventListener('click', () => {
+      $('historicalCloneModal')?.classList.remove('hidden');
+      $('hcSearchInput')?.focus();
+      searchHistoricalCards();
+    });
+    $('btnCloseHistoricalClone')?.addEventListener('click', () => {
+      $('historicalCloneModal')?.classList.add('hidden');
+    });
+    $('historicalCloneModal')?.addEventListener('click', (e) => {
+      if (e.target === $('historicalCloneModal')) $('historicalCloneModal').classList.add('hidden');
+    });
+    $('btnHcSearch')?.addEventListener('click', searchHistoricalCards);
+    $('hcSearchInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') searchHistoricalCards();
     });
     bindCe('ceSize', (c, v) => {
       c.size = v;
@@ -2652,6 +3110,7 @@
       renderEventList();
       renderEventEditor();
       renderEventDag();
+      window.WonderlandDirector?.onEventsChanged?.();
     });
 
     const bindEv = (id, fn, evt = 'input') => $(id)?.addEventListener(evt, () => {
@@ -2661,6 +3120,7 @@
       markDirty(true);
       renderEventList();
       renderEventDag();
+      window.WonderlandDirector?.onEventsChanged?.();
     });
     bindEv('evId', (e, el) => {
       e.eventId = el.value.trim();
@@ -2686,6 +3146,55 @@
     bindEv('evOncePerRun', (e, el) => { e.oncePerRun = !!el.checked; }, 'change');
     bindEv('evChainOnly', (e, el) => { e.chainOnly = !!el.checked; }, 'change');
     bindEv('evDescZh', (e, el) => { e.descZh = el.value; });
+    bindEv('evNewSetIdOnExit', (e, el) => {
+      const v = el.value.trim();
+      if (v) e.newSetIdOnExit = v;
+      else delete e.newSetIdOnExit;
+    }, 'change');
+    bindEv('evSpecialAction', (e, el) => {
+      const v = el.value.trim();
+      if (v) e.specialAction = v;
+      else delete e.specialAction;
+    }, 'change');
+    bindEv('evBossType', (e, el) => {
+      const v = el.value.trim();
+      if (v) e.bossType = v;
+      else delete e.bossType;
+    }, 'change');
+    bindEv('evBossHpMultiplier', (e, el) => {
+      const raw = el.value.trim();
+      if (!raw) { delete e.bossHpMultiplier; return; }
+      const n = parseFloat(raw);
+      if (Number.isFinite(n) && n > 0) e.bossHpMultiplier = n;
+    }, 'change');
+
+    // 绑定奇境战斗特殊规则（combatRules）
+    [
+      'evCrOpeningLagBurstMs', 'evCrOpeningLagPlayerBoostPct', 'evCrBossSwapPlayerIntervalMs',
+      'evCrBossSwapChargeMs', 'evCrPoolGhostDayOffset', 'evCrHalfChargedIntervalMs',
+      'evCrPoolGhostHistorical', 'evCrPoolGhostShrinkAll', 'evCrPoolGhostAutoGraft', 'evCrCircularBoardTrial'
+    ].forEach((cid) => {
+      $(cid)?.addEventListener('change', () => {
+        const ev = state.workspace?.events[state.selectedEventIdx];
+        if (!ev) return;
+        syncEventCombatRulesFromForm(ev);
+        markDirty(true);
+      });
+    });
+
+    // 绑定奇境商店特殊规则（shopRules）
+    [
+      'evSrFilterTagPool', 'evSrFreeRerolls', 'evSrDiscountPct', 'evSrCrossHeroRatio',
+      'evSrBlindBoxCards', 'evSrPurchaseDirectToStash', 'evSrPreRollHistorical'
+    ].forEach((sid) => {
+      $(sid)?.addEventListener('change', () => {
+        const ev = state.workspace?.events[state.selectedEventIdx];
+        if (!ev) return;
+        syncEventShopRulesFromForm(ev);
+        markDirty(true);
+        if (sid === 'evSrFilterTagPool') renderEventShopTagPills(ev);
+      });
+    });
     bindEv('evDescEn', (e, el) => { e.descEn = el.value.trim() || null; });
     bindEv('evStartingTier', (e, el) => { e.startingTier = el.value || null; }, 'change');
     bindEv('evCustomArtFile', (e, el) => { e.customArtFile = el.value.trim() || null; });
@@ -2745,6 +3254,7 @@
       renderEventList();
       renderEventEditor();
       renderEventDag();
+      window.WonderlandDirector?.onEventsChanged?.();
     });
 
     // 一键标准化修复（同时覆盖 cards、patches 与 events.steps：补齐 abilityIds/auraIds、冷却秒转 ms、补 TTriggerOnCardSelected）
@@ -2875,6 +3385,7 @@
 
   window.WorkshopBridge = {
     state,
+    getWorkspace: () => state.workspace,
     $,
     apiFetch,
     apiUrl,
@@ -2883,11 +3394,18 @@
     safeNumAttr,
     markDirty,
     switchTab,
+    switchSubTab,
     updateCounts,
     syncCardTierAbilityRefs,
     renderCardOrPatchEditor,
     renderMineLists,
+    renderEventList,
     renderEventEditor,
+    renderEventDag,
+    populateEventNewSetSelect: () => {
+      const ev = state.workspace && state.selectedEventIdx >= 0 ? state.workspace.events[state.selectedEventIdx] : null;
+      if (ev) populateEventNewSetSelect(ev);
+    },
     populateCustomCardForm,
     populatePatchCardForm,
     updateLivePreview,
@@ -2899,6 +3417,7 @@
     applyEnchantmentPreviewToAttrs,
     renderCounterBadgesOnPreview,
     generateUniqueCardId,
+    STAGE_EFFECT_OPTIONS,
     MATRIX_ATTRS,
     TIERS,
     DURATION_ATTRS,

@@ -31,6 +31,460 @@ internal sealed partial class ModContentSyncClient
         public bool IsCompactLayout = false;
     }
 
+    /// <summary>盲盒商店单张货架卡最小脱敏提示（仅暴露尺寸、品阶与售价，绝不泄露卡名与正文）。</summary>
+    public sealed class BlindBoxCardHint
+    {
+        public string Size { get; set; } = "Medium";
+        public string Tier { get; set; } = "Bronze";
+        public int BuyPrice { get; set; }
+    }
+
+    /// <summary>
+    /// /api/mods/active-bindings 下发的「领域舞台表现层」不可变只读快照（100% 向后兼容旧服务端）。
+    /// </summary>
+    public sealed class RealmStageSnapshot
+    {
+        private static readonly string[] EmptyStringArray = Array.Empty<string>();
+        private static readonly Dictionary<string, BlindBoxCardHint> EmptyHintsMap = new(StringComparer.OrdinalIgnoreCase);
+
+        public static readonly RealmStageSnapshot Empty = new(
+            EmptyStringArray,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            EmptyHintsMap,
+            handLockedUntilPvp: false,
+            handLockedBannerZh: string.Empty,
+            openingLagBurstMs: 0,
+            stageBannerZh: string.Empty,
+            signature: string.Empty);
+
+        private readonly HashSet<string> _effectSet;
+        private readonly HashSet<string> _blindBoxSet;
+
+        public IReadOnlyList<string> ActiveStageEffects { get; }
+        public IReadOnlyCollection<string> BlindBoxInstanceIds => _blindBoxSet;
+        public IReadOnlyDictionary<string, BlindBoxCardHint> BlindBoxHints { get; }
+        public bool HandLockedUntilPvp { get; }
+        public string HandLockedBannerZh { get; }
+        public int OpeningLagBurstMs { get; }
+        public string StageBannerZh { get; }
+        public string Signature { get; }
+
+        public bool IsEmpty => ActiveStageEffects.Count == 0
+            && _blindBoxSet.Count == 0
+            && !HandLockedUntilPvp
+            && OpeningLagBurstMs <= 0
+            && string.IsNullOrEmpty(StageBannerZh);
+
+        public RealmStageSnapshot(
+            IReadOnlyList<string> activeStageEffects,
+            HashSet<string> blindBoxInstanceIds,
+            IReadOnlyDictionary<string, BlindBoxCardHint> blindBoxHints,
+            bool handLockedUntilPvp,
+            string handLockedBannerZh,
+            int openingLagBurstMs,
+            string stageBannerZh,
+            string signature)
+        {
+            ActiveStageEffects = activeStageEffects ?? EmptyStringArray;
+            _effectSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < ActiveStageEffects.Count; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(ActiveStageEffects[i]))
+                {
+                    _effectSet.Add(ActiveStageEffects[i].Trim());
+                }
+            }
+            _blindBoxSet = blindBoxInstanceIds ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            BlindBoxHints = blindBoxHints ?? EmptyHintsMap;
+            HandLockedUntilPvp = handLockedUntilPvp;
+            HandLockedBannerZh = handLockedBannerZh ?? string.Empty;
+            OpeningLagBurstMs = Math.Max(0, Math.Min(10000, openingLagBurstMs));
+            StageBannerZh = stageBannerZh ?? string.Empty;
+            Signature = signature ?? string.Empty;
+        }
+
+        public bool HasEffect(string effectId)
+            => !string.IsNullOrWhiteSpace(effectId) && _effectSet.Contains(effectId.Trim());
+
+        public bool IsBlindBoxInstance(string instanceId)
+            => !string.IsNullOrWhiteSpace(instanceId) && _blindBoxSet.Contains(instanceId.Trim());
+
+        public bool TryGetBlindBoxHint(string instanceId, out BlindBoxCardHint hint)
+        {
+            hint = null;
+            if (string.IsNullOrWhiteSpace(instanceId)) return false;
+            return BlindBoxHints.TryGetValue(instanceId.Trim(), out hint) && hint != null;
+        }
+    }
+
+    private static volatile RealmStageSnapshot _realmStageSnapshot = RealmStageSnapshot.Empty;
+
+    /// <summary>当前线程安全只读「领域舞台表现层」快照（无活跃对局或旧服务端时恒为 <see cref="RealmStageSnapshot.Empty"/>）。</summary>
+    public static RealmStageSnapshot CurrentRealmStage => _realmStageSnapshot;
+
+    /// <summary>领域舞台快照变更事件（始终在锁外触发，供 RealmStageOverlayModule 等零侵入表现层订阅）。</summary>
+    public static event Action<RealmStageSnapshot> RealmStageChanged;
+
+    internal RealmStageSnapshot ActiveStageSnapshot => _realmStageSnapshot;
+
+    internal static bool IsBlindBoxInstanceActive(string instanceId)
+        => _realmStageSnapshot.IsBlindBoxInstance(instanceId);
+
+    internal static RealmStageSnapshot ParseRealmStageSnapshot(JObject root)
+    {
+        if (root == null) return RealmStageSnapshot.Empty;
+
+        JToken effectsTok = root["activeStageEffects"] ?? root["ActiveStageEffects"];
+        JToken blindIdsTok = root["blindBoxInstanceIds"] ?? root["BlindBoxInstanceIds"];
+        JToken blindHintsTok = root["blindBoxHints"] ?? root["BlindBoxHints"];
+        JToken handLockTok = root["handLockedUntilPvp"] ?? root["HandLockedUntilPvp"];
+        JToken handBannerTok = root["handLockedBannerZh"] ?? root["HandLockedBannerZh"];
+        JToken lagMsTok = root["openingLagBurstMs"] ?? root["OpeningLagBurstMs"];
+        JToken stageBannerTok = root["stageBannerZh"] ?? root["StageBannerZh"];
+
+        // 100% 向后兼容旧服务端：完全不含任意领域舞台字段时直接返回 Empty，零分配
+        if (effectsTok == null
+            && blindIdsTok == null
+            && blindHintsTok == null
+            && handLockTok == null
+            && handBannerTok == null
+            && lagMsTok == null
+            && stageBannerTok == null)
+        {
+            return RealmStageSnapshot.Empty;
+        }
+
+        var effectsList = new List<string>();
+        var effectDedup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (effectsTok is JArray effArr)
+        {
+            for (int i = 0; i < effArr.Count; i++)
+            {
+                string eff = effArr[i]?.ToString()?.Trim();
+                if (!string.IsNullOrEmpty(eff) && effectDedup.Add(eff))
+                {
+                    effectsList.Add(eff);
+                }
+            }
+        }
+
+        var blindIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (blindIdsTok is JArray blindArr)
+        {
+            for (int i = 0; i < blindArr.Count; i++)
+            {
+                string iid = blindArr[i]?.ToString()?.Trim();
+                if (!string.IsNullOrEmpty(iid))
+                {
+                    blindIds.Add(iid);
+                }
+            }
+        }
+
+        var blindHints = new Dictionary<string, BlindBoxCardHint>(StringComparer.OrdinalIgnoreCase);
+        if (blindHintsTok is JObject hintsObj)
+        {
+            foreach (var prop in hintsObj.Properties())
+            {
+                string key = prop.Name?.Trim();
+                if (string.IsNullOrEmpty(key) || prop.Value is not JObject ho) continue;
+                string sizeRaw = ((string)(ho["size"] ?? ho["Size"]))?.Trim();
+                string normSize = NormalizeCardSizeToken(sizeRaw) ?? "Medium";
+                string tierRaw = ((string)(ho["tier"] ?? ho["Tier"]))?.Trim();
+                string normTier = NormalizeBlindBoxTierToken(tierRaw);
+                int buyPrice = Math.Max(0, (int?)(ho["buyPrice"] ?? ho["BuyPrice"] ?? ho["price"] ?? ho["Price"]) ?? 0);
+                blindHints[key] = new BlindBoxCardHint
+                {
+                    Size = normSize,
+                    Tier = normTier,
+                    BuyPrice = buyPrice,
+                };
+            }
+        }
+
+        bool handLocked = handLockTok != null && handLockTok.Type == JTokenType.Boolean
+            ? handLockTok.Value<bool>()
+            : ((bool?)handLockTok ?? false);
+        string handBanner = ((string)handBannerTok)?.Trim() ?? string.Empty;
+        int lagMs = 0;
+        if (lagMsTok != null && lagMsTok.Type != JTokenType.Null)
+        {
+            try { lagMs = Math.Max(0, Math.Min(10000, lagMsTok.Value<int>())); } catch { lagMs = 0; }
+        }
+        string stageBanner = ((string)stageBannerTok)?.Trim() ?? string.Empty;
+
+        if (effectsList.Count == 0
+            && blindIds.Count == 0
+            && !handLocked
+            && lagMs <= 0
+            && string.IsNullOrEmpty(stageBanner))
+        {
+            return RealmStageSnapshot.Empty;
+        }
+
+        string sig = BuildRealmStageSignature(effectsList, blindIds, blindHints, handLocked, handBanner, lagMs, stageBanner);
+        return new RealmStageSnapshot(
+            effectsList.ToArray(),
+            blindIds,
+            blindHints,
+            handLocked,
+            handBanner,
+            lagMs,
+            stageBanner,
+            sig);
+    }
+
+    private static string NormalizeBlindBoxTierToken(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "Bronze";
+        string s = raw.Trim();
+        if (s.Equals("Bronze", StringComparison.OrdinalIgnoreCase) || s == "0") return "Bronze";
+        if (s.Equals("Silver", StringComparison.OrdinalIgnoreCase) || s == "1") return "Silver";
+        if (s.Equals("Gold", StringComparison.OrdinalIgnoreCase) || s == "2") return "Gold";
+        if (s.Equals("Diamond", StringComparison.OrdinalIgnoreCase) || s == "3") return "Diamond";
+        if (s.Equals("Legendary", StringComparison.OrdinalIgnoreCase) || s == "4") return "Legendary";
+        return "Bronze";
+    }
+
+    private static string BuildRealmStageSignature(
+        List<string> effects,
+        HashSet<string> blindIds,
+        Dictionary<string, BlindBoxCardHint> hints,
+        bool handLocked,
+        string handBanner,
+        int lagMs,
+        string stageBanner)
+    {
+        var sb = new StringBuilder(192);
+        sb.Append("RS|");
+        if (effects != null && effects.Count > 0)
+        {
+            var sortedEff = effects.ToArray();
+            Array.Sort(sortedEff, StringComparer.OrdinalIgnoreCase);
+            AppendSigStringArray(sb, sortedEff);
+        }
+        else
+        {
+            sb.Append("E0;");
+        }
+
+        if (blindIds != null && blindIds.Count > 0)
+        {
+            var sortedIds = new string[blindIds.Count];
+            blindIds.CopyTo(sortedIds);
+            Array.Sort(sortedIds, StringComparer.OrdinalIgnoreCase);
+            sb.Append("B").Append(sortedIds.Length).Append('[');
+            for (int i = 0; i < sortedIds.Length; i++)
+            {
+                string id = sortedIds[i];
+                AppendSigStr(sb, id);
+                if (hints != null && hints.TryGetValue(id, out var h) && h != null)
+                {
+                    AppendSigStr(sb, h.Size);
+                    AppendSigStr(sb, h.Tier);
+                    sb.Append(h.BuyPrice).Append(';');
+                }
+            }
+            sb.Append("];");
+        }
+        else
+        {
+            sb.Append("B0;");
+        }
+
+        sb.Append(handLocked ? '1' : '0').Append(';');
+        AppendSigStr(sb, handBanner);
+        sb.Append(lagMs).Append(';');
+        AppendSigStr(sb, stageBanner);
+        return ComputeSha256Hex(Encoding.UTF8.GetBytes(sb.ToString()));
+    }
+
+    private static string FormatBlindBoxHintSummaryZh(BlindBoxCardHint hint)
+    {
+        if (hint == null) return "买下后翻正揭晓真实效果";
+        string sizeZh = hint.Size switch
+        {
+            "Small" => "小型（1格）",
+            "Large" => "大型（3格）",
+            _ => "中型（2格）",
+        };
+        string tierZh = hint.Tier switch
+        {
+            "Silver" => "白银",
+            "Gold" => "黄金",
+            "Diamond" => "钻石",
+            "Legendary" => "传奇",
+            _ => "青铜",
+        };
+        return hint.BuyPrice > 0
+            ? $"尺寸：{sizeZh} · 品阶：{tierZh} · 售价：{hint.BuyPrice} 金币"
+            : $"尺寸：{sizeZh} · 品阶：{tierZh}";
+    }
+
+    private static string FormatBlindBoxHintSummaryEn(BlindBoxCardHint hint)
+    {
+        if (hint == null) return "Revealed after purchase.";
+        string sizeEn = string.IsNullOrWhiteSpace(hint.Size) ? "Medium" : hint.Size;
+        string tierEn = string.IsNullOrWhiteSpace(hint.Tier) ? "Bronze" : hint.Tier;
+        return hint.BuyPrice > 0
+            ? $"Size: {sizeEn} · Tier: {tierEn} · Price: {hint.BuyPrice}g"
+            : $"Size: {sizeEn} · Tier: {tierEn}";
+    }
+
+    private static string BuildBlindBoxTooltipSignature(RealmStageSnapshot snap)
+    {
+        if (snap == null || snap.BlindBoxInstanceIds.Count == 0) return string.Empty;
+        var sortedIds = new string[snap.BlindBoxInstanceIds.Count];
+        int idx = 0;
+        foreach (string id in snap.BlindBoxInstanceIds)
+        {
+            sortedIds[idx++] = id;
+        }
+        Array.Sort(sortedIds, StringComparer.OrdinalIgnoreCase);
+        var sb = new StringBuilder(64 + sortedIds.Length * 48);
+        sb.Append("BB").Append(sortedIds.Length).Append('|');
+        for (int i = 0; i < sortedIds.Length; i++)
+        {
+            string id = sortedIds[i];
+            AppendSigStr(sb, id);
+            if (snap.TryGetBlindBoxHint(id, out var h))
+            {
+                AppendSigStr(sb, h.Size);
+                AppendSigStr(sb, h.Tier);
+                sb.Append(h.BuyPrice).Append(';');
+            }
+        }
+        return sb.ToString();
+    }
+
+    private bool ApplyBlindBoxTooltipOverridesLocked(RealmStageSnapshot snap)
+    {
+        string nextBlindSig = BuildBlindBoxTooltipSignature(snap);
+        if (string.Equals(_lastBlindBoxTooltipSignature, nextBlindSig, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        DisposeHandlesLocked(_syncedBlindBoxTooltipHandles);
+        _lastBlindBoxTooltipSignature = nextBlindSig;
+
+        if (string.IsNullOrEmpty(nextBlindSig))
+        {
+            return true;
+        }
+
+        var l10nReg = BazaarLauncherPlugin.Host?.LocalizationRegistry;
+        if (l10nReg != null)
+        {
+            foreach (string instId in snap.BlindBoxInstanceIds)
+            {
+                if (string.IsNullOrWhiteSpace(instId)) continue;
+                snap.TryGetBlindBoxHint(instId, out var hint);
+                var ov = new CardTextOverride
+                {
+                    ModId = "sys_realm_stage",
+                    InstanceId = instId,
+                    CustomCardId = "sys_realm_stage:blindbox:" + instId,
+                    Locale = "zh-CN",
+                    Title = "神秘盲盒",
+                    TitleEn = "Mystery Blind Box",
+                    Description = "神秘盲盒：仅可见尺寸与品阶，买下后翻正揭晓",
+                    DescriptionEn = "Mystery Blind Box: only size and tier are visible until purchased.",
+                    ActiveTooltips = new[] { "神秘盲盒：仅可见尺寸与品阶，买下后翻正揭晓" },
+                    ActiveTooltipsEn = new[] { "Mystery Blind Box: only size and tier are visible until purchased." },
+                    PassiveTooltips = new[] { FormatBlindBoxHintSummaryZh(hint) },
+                    PassiveTooltipsEn = new[] { FormatBlindBoxHintSummaryEn(hint) },
+                    ExtraDisplayTags = new[] { "神秘盲盒" },
+                    ReplaceTags = true,
+                    ClearQuests = true,
+                    IsCustomBorrowShell = true,
+                    Priority = 900,
+                };
+                _syncedBlindBoxTooltipHandles.Add(l10nReg.RegisterCardTextOverride(ov));
+            }
+        }
+        return true;
+    }
+
+    private static void RaiseRealmStageChangedSafe(RealmStageSnapshot snapshot)
+    {
+        var handlers = RealmStageChanged;
+        if (handlers == null) return;
+        foreach (Delegate d in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((Action<RealmStageSnapshot>)d)?.Invoke(snapshot);
+            }
+            catch (Exception ex)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning("[ModSync] RealmStageChanged 回调异常: " + ex.Message);
+            }
+        }
+    }
+
+    private void UpdateRealmStageSideband(JObject root, long expectedGeneration)
+    {
+        RealmStageSnapshot next = ParseRealmStageSnapshot(root);
+        bool stageChanged;
+        bool blindTooltipsChanged;
+        lock (_sync)
+        {
+            if (!IsSyncGenerationCurrent(expectedGeneration)) return;
+            var prev = _realmStageSnapshot;
+            stageChanged = !string.Equals(prev.Signature, next.Signature, StringComparison.Ordinal);
+            if (stageChanged)
+            {
+                _realmStageSnapshot = next;
+            }
+            blindTooltipsChanged = ApplyBlindBoxTooltipOverridesLocked(next);
+        }
+
+        if (blindTooltipsChanged)
+        {
+            try { BazaarLauncherPlugin.Host?.LocalizationRegistry?.NotifyLocaleReloaded("realm-stage-blindbox"); } catch { }
+            MainThreadDispatcher.Enqueue(() =>
+            {
+                try { BazaarLauncher.Modules.VanillaRuntimeHotpathPatches.InvalidateTooltipCaches(); } catch { }
+                try { BazaarLauncher.Modules.VanillaRuntimeHotpathPatches.RefreshMultiEnchantmentViewsOnMainThread(); } catch { }
+            });
+        }
+
+        if (stageChanged)
+        {
+            RaiseRealmStageChangedSafe(next);
+        }
+    }
+
+    /// <summary>清空当前领域舞台快照与盲盒 Tooltip 覆盖句柄（离局、回主大厅、切服、登出或空响应时调用）。</summary>
+    internal void ClearRealmStageSnapshot(string reason = "clear")
+    {
+        bool hadStage;
+        bool hadBlindHandles;
+        lock (_sync)
+        {
+            hadStage = !_realmStageSnapshot.IsEmpty || !string.IsNullOrEmpty(_realmStageSnapshot.Signature);
+            _realmStageSnapshot = RealmStageSnapshot.Empty;
+            hadBlindHandles = _syncedBlindBoxTooltipHandles.Count > 0 || !string.IsNullOrEmpty(_lastBlindBoxTooltipSignature);
+            DisposeHandlesLocked(_syncedBlindBoxTooltipHandles);
+            _lastBlindBoxTooltipSignature = string.Empty;
+        }
+
+        if (hadBlindHandles)
+        {
+            try { BazaarLauncherPlugin.Host?.LocalizationRegistry?.NotifyLocaleReloaded("realm-stage-clear:" + reason); } catch { }
+            MainThreadDispatcher.Enqueue(() =>
+            {
+                try { BazaarLauncher.Modules.VanillaRuntimeHotpathPatches.InvalidateTooltipCaches(); } catch { }
+            });
+        }
+
+        if (hadStage)
+        {
+            RaiseRealmStageChangedSafe(RealmStageSnapshot.Empty);
+        }
+    }
+
     private static volatile Dictionary<string, MultiEnchantmentEntry> _multiEnchantments
         = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
     private static volatile string _lastMultiEnchantSignature = string.Empty;
@@ -194,6 +648,8 @@ internal sealed partial class ModContentSyncClient
     private readonly List<IDisposable> _syncedRoomBundleVisualHandles = new();
     private readonly List<IDisposable> _syncedRoomBundleTextHandles = new();
     private readonly List<IDisposable> _syncedCardTextHandles = new();
+    private readonly List<IDisposable> _syncedBlindBoxTooltipHandles = new();
+    private string _lastBlindBoxTooltipSignature = string.Empty;
     private List<ServerModEntry> _serverMods = new();
     private readonly List<IDisposable> _syncedReplayBindingHandles = new();
     private readonly List<IDisposable> _syncedSystemReplayBindingHandles = new();
@@ -810,6 +1266,14 @@ internal sealed partial class ModContentSyncClient
             _multiEnchantments = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
             CurrentMaxEnchantmentSlots = 1;
             _lastMultiEnchantSignature = string.Empty;
+            bool hadStageBeforeScopeReset = !_realmStageSnapshot.IsEmpty || !string.IsNullOrEmpty(_realmStageSnapshot.Signature);
+            _realmStageSnapshot = RealmStageSnapshot.Empty;
+            DisposeHandlesLocked(_syncedBlindBoxTooltipHandles);
+            _lastBlindBoxTooltipSignature = string.Empty;
+            if (hadStageBeforeScopeReset)
+            {
+                MainThreadDispatcher.Enqueue(() => RaiseRealmStageChangedSafe(RealmStageSnapshot.Empty));
+            }
             Interlocked.Exchange(ref _activeBindingsConsecutiveFailures, 0);
             Interlocked.Exchange(ref _activeBindingsRetryScheduled, 0);
         }
@@ -1063,13 +1527,19 @@ internal sealed partial class ModContentSyncClient
     {
         bool hadAny;
         bool hadMultiEnchant;
+        bool hadRealmStage;
+        bool hadBlindBoxHandles;
         lock (_sync)
         {
             EnsureEtagScopeLocked();
             hadMultiEnchant = _multiEnchantments.Count > 0
                 || CurrentMaxEnchantmentSlots > 1
                 || !string.IsNullOrEmpty(_lastMultiEnchantSignature);
+            hadRealmStage = !_realmStageSnapshot.IsEmpty || !string.IsNullOrEmpty(_realmStageSnapshot.Signature);
+            hadBlindBoxHandles = _syncedBlindBoxTooltipHandles.Count > 0 || !string.IsNullOrEmpty(_lastBlindBoxTooltipSignature);
             hadAny = hadMultiEnchant
+                || hadRealmStage
+                || hadBlindBoxHandles
                 || _syncedActiveBindingHandles.Count > 0
                 || _syncedSystemActiveBindingHandles.Count > 0
                 || _syncedReplayBindingHandles.Count > 0
@@ -1080,6 +1550,9 @@ internal sealed partial class ModContentSyncClient
             DisposeHandlesLocked(_syncedSystemActiveBindingHandles);
             DisposeHandlesLocked(_syncedReplayBindingHandles);
             DisposeHandlesLocked(_syncedSystemReplayBindingHandles);
+            DisposeHandlesLocked(_syncedBlindBoxTooltipHandles);
+            _lastBlindBoxTooltipSignature = string.Empty;
+            _realmStageSnapshot = RealmStageSnapshot.Empty;
             _activeTrackedTemplateIds.Clear();
             _activeSystemTrackedTemplateIds.Clear();
             _multiEnchantments = new Dictionary<string, MultiEnchantmentEntry>(StringComparer.Ordinal);
@@ -1110,6 +1583,10 @@ internal sealed partial class ModContentSyncClient
                     BazaarLauncher.Modules.VanillaRuntimeHotpathPatches.RefreshMultiEnchantmentViewsOnMainThread();
                 });
             }
+        }
+        if (hadRealmStage)
+        {
+            RaiseRealmStageChangedSafe(RealmStageSnapshot.Empty);
         }
     }
 
@@ -1606,6 +2083,10 @@ internal sealed partial class ModContentSyncClient
 
             if (!resp.Ok || string.IsNullOrWhiteSpace(resp.Body))
             {
+                if (resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 204 || (resp.Ok && string.IsNullOrWhiteSpace(resp.Body)))
+                {
+                    ClearRealmStageSnapshot(resp.Ok ? "empty-response" : $"http-{resp.StatusCode}");
+                }
                 string failReason = !string.IsNullOrWhiteSpace(resp.Error)
                     ? resp.Error
                     : (resp.Ok ? "空响应体" : $"HTTP {resp.StatusCode}");
@@ -1651,6 +2132,9 @@ internal sealed partial class ModContentSyncClient
 
             // 多附魔侧信道同步（纯原版 0 Mod 局亦同样生效）
             string currentMultiEnchantSig = UpdateMultiEnchantmentSideband(root);
+
+            // 领域舞台表现层侧信道同步（100% 向后兼容旧服务端；0 新增 Harmony 挂点完成盲盒 Tooltip 遮蔽）
+            UpdateRealmStageSideband(root, capturedGen);
 
             // 同步解析 templateCatalog：建立两级查找字典并补充模板级绑定
             var templateCatalogByKey = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);

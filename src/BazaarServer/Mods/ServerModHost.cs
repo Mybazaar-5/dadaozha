@@ -820,6 +820,26 @@ public sealed class ServerModHost
                     entry,
                     result.TryGetValue(entry.InstanceId, out var existingBinding) ? existingBinding : null);
             }
+
+            // V4 禁忌卡牌灵魂缝合：仅对携带 GraftedData 的卡牌实例生成实例级紫金缝合标题与双段中文词条，零污染全局词典
+            var grafted = entry.CoreCard?.GraftedData ?? entry.GraftedData;
+            if (grafted != null)
+            {
+                result[entry.InstanceId] = BuildGraftedCardBinding(
+                    entry,
+                    grafted,
+                    effRegistry.ActiveRepository,
+                    result.TryGetValue(entry.InstanceId, out var existingGraftBase) ? existingGraftBase : null);
+            }
+
+            // V4 奇境动态预览步骤（三标签盲抽 / 三选一换位预览 / 摇号机动态费用 / 灵魂缝合成品预览）实例级文案覆写
+            if (run.DynamicStepTextOverrides.TryGetValue(entry.InstanceId, out var dynStep) && dynStep != null)
+            {
+                result[entry.InstanceId] = ApplyDynamicStepTextOverride(
+                    entry,
+                    dynStep,
+                    result.TryGetValue(entry.InstanceId, out var existingStepBase) ? existingStepBase : null);
+            }
         }
 
         if (run.ActiveCombatOpponentCustomCardIds.Count > 0)
@@ -831,7 +851,197 @@ public sealed class ServerModHost
             }
         }
 
+        // V4 敌方缝合怪 Boss（如失控缝合体 #09）：为对手缝合实例同样生成实例级双段中文词条覆写
+        if (run.ActiveCombatOpponentGraftedData.Count > 0)
+        {
+            foreach (var (oppInstId, oppGrafted) in run.ActiveCombatOpponentGraftedData)
+            {
+                if (string.IsNullOrWhiteSpace(oppInstId) || oppGrafted == null) continue;
+                result[oppInstId] = BuildOpponentGraftedCardBinding(
+                    oppInstId,
+                    oppGrafted,
+                    effRegistry.ActiveRepository,
+                    result.TryGetValue(oppInstId, out var existingOppBinding) ? existingOppBinding : null);
+            }
+        }
+
         return result;
+    }
+
+    private CustomCardVisualBinding BuildGraftedCardBinding(
+        RunState.CardEntry entry,
+        GraftedCardData grafted,
+        GameDataRepository effRepo,
+        CustomCardVisualBinding? existing)
+    {
+        var tpl = entry.CoreCard?.Template ?? effRepo.GetCard(RunState.ResolveCoreTemplateId(entry));
+        var b = existing != null
+            ? existing.BindToInstance(entry.InstanceId)
+            : new CustomCardVisualBinding
+            {
+                InstanceId = entry.InstanceId,
+                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : (tpl?.Id ?? entry.TemplateId.ToString()),
+                ModId = "wonderland-expeditions",
+                StandaloneTemplateId = entry.TemplateId.ToString(),
+                BaseVisualTemplateId = entry.TemplateId.ToString(),
+                CardType = tpl?.Type ?? entry.Type.ToString(),
+                Size = entry.Size.ToString(),
+                VisualTarget = CustomCardVisualBinding.ResolveDefaultVisualTarget(tpl?.Type ?? entry.Type.ToString()),
+                IsPatchOverride = true,
+                IsCustomBorrowShell = false,
+            };
+
+        string hostTitleEn = !string.IsNullOrWhiteSpace(b.TitleEn)
+            ? b.TitleEn!
+            : (tpl?.Localization?.Title?.Text ?? tpl?.InternalName ?? b.CustomTemplateId);
+        string hostTitleZh = !string.IsNullOrWhiteSpace(b.TitleZh)
+            ? b.TitleZh
+            : ResolveLocalizedTextOrFallback(tpl?.Localization?.Title?.Key, hostTitleEn);
+
+        var donorTpl = !string.IsNullOrWhiteSpace(grafted.DonorTemplateId)
+            ? effRepo.GetCard(grafted.DonorTemplateId)
+            : null;
+        string donorTitleEn = !string.IsNullOrWhiteSpace(grafted.DonorTitleEn)
+            ? grafted.DonorTitleEn!
+            : (donorTpl?.Localization?.Title?.Text ?? donorTpl?.InternalName ?? grafted.DonorTemplateId);
+        string donorTitleZh = !string.IsNullOrWhiteSpace(grafted.DonorTitleZh)
+            ? grafted.DonorTitleZh
+            : ResolveLocalizedTextOrFallback(donorTpl?.Localization?.Title?.Key, donorTitleEn);
+
+        b.TitleZh = $"【缝合】{hostTitleZh} × {donorTitleZh}";
+        b.TitleEn = $"[Grafted] {hostTitleEn} x {donorTitleEn}";
+
+        // 确保主卡原有双语文案完整保留
+        if (b.ActiveTooltipsZh.Count == 0 && b.PassiveTooltipsZh.Count == 0 && tpl?.Localization?.Tooltips is { Count: > 0 })
+        {
+            AppendLocalizedTemplateTooltips(tpl, b.ActiveTooltipsZh, b.PassiveTooltipsZh);
+        }
+
+        // 追加灵魂缝合副段中文摘要与供体词条
+        string summaryLine = string.IsNullOrWhiteSpace(grafted.GraftedSummaryZh)
+            ? $"【灵魂缝合·{donorTitleZh}】已融合供体属性、标签、附魔与主被动效果。"
+            : $"【灵魂缝合·{donorTitleZh}】{grafted.GraftedSummaryZh}";
+        b.PassiveTooltipsZh.Add(summaryLine);
+        if (donorTpl?.Localization?.Tooltips is { Count: > 0 })
+        {
+            var donorActive = new List<string>();
+            var donorPassive = new List<string>();
+            AppendLocalizedTemplateTooltips(donorTpl, donorActive, donorPassive);
+            for (int i = 0; i < donorActive.Count; i++)
+                b.ActiveTooltipsZh.Add($"〔缝合主动〕{donorActive[i]}");
+            for (int i = 0; i < donorPassive.Count; i++)
+                b.PassiveTooltipsZh.Add($"〔缝合被动〕{donorPassive[i]}");
+        }
+
+        b.DescZh = string.IsNullOrWhiteSpace(b.DescZh)
+            ? summaryLine
+            : $"{b.DescZh}\n{summaryLine}";
+        return b;
+    }
+
+    private CustomCardVisualBinding BuildOpponentGraftedCardBinding(
+        string oppInstId,
+        GraftedCardData grafted,
+        GameDataRepository effRepo,
+        CustomCardVisualBinding? existing)
+    {
+        var b = existing != null
+            ? existing.BindToInstance(oppInstId)
+            : new CustomCardVisualBinding
+            {
+                InstanceId = oppInstId,
+                CustomTemplateId = $"opp_graft:{oppInstId}",
+                ModId = "wonderland-expeditions",
+                CardType = "Item",
+                Size = "Medium",
+                VisualTarget = "Item",
+                IsPatchOverride = true,
+                IsCustomBorrowShell = false,
+            };
+
+        var donorTpl = !string.IsNullOrWhiteSpace(grafted.DonorTemplateId)
+            ? effRepo.GetCard(grafted.DonorTemplateId)
+            : null;
+        string donorTitleZh = !string.IsNullOrWhiteSpace(grafted.DonorTitleZh)
+            ? grafted.DonorTitleZh
+            : ResolveLocalizedTextOrFallback(donorTpl?.Localization?.Title?.Key, donorTpl?.InternalName ?? grafted.DonorTemplateId);
+        string hostTitleZh = !string.IsNullOrWhiteSpace(b.TitleZh) ? b.TitleZh : "失控缝合体";
+        if (!hostTitleZh.StartsWith("【缝合】", StringComparison.Ordinal))
+            b.TitleZh = $"【缝合】{hostTitleZh} × {donorTitleZh}";
+
+        string summaryLine = string.IsNullOrWhiteSpace(grafted.GraftedSummaryZh)
+            ? $"【灵魂缝合·{donorTitleZh}】已吸收供体灵魂与效果。"
+            : $"【灵魂缝合·{donorTitleZh}】{grafted.GraftedSummaryZh}";
+        b.PassiveTooltipsZh.Add(summaryLine);
+        if (donorTpl?.Localization?.Tooltips is { Count: > 0 })
+        {
+            var donorActive = new List<string>();
+            var donorPassive = new List<string>();
+            AppendLocalizedTemplateTooltips(donorTpl, donorActive, donorPassive);
+            for (int i = 0; i < donorActive.Count; i++)
+                b.ActiveTooltipsZh.Add($"〔缝合主动〕{donorActive[i]}");
+            for (int i = 0; i < donorPassive.Count; i++)
+                b.PassiveTooltipsZh.Add($"〔缝合被动〕{donorPassive[i]}");
+        }
+        b.DescZh = string.IsNullOrWhiteSpace(b.DescZh) ? summaryLine : $"{b.DescZh}\n{summaryLine}";
+        return b;
+    }
+
+    private void AppendLocalizedTemplateTooltips(
+        CardTemplate tpl,
+        List<string> activeZh,
+        List<string> passiveZh)
+    {
+        var tips = tpl.Localization?.Tooltips;
+        if (tips == null || tips.Count == 0) return;
+        for (int i = 0; i < tips.Count; i++)
+        {
+            var tip = tips[i];
+            string rawEn = tip?.Content?.Text ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(rawEn)) continue;
+            string rawZh = ResolveLocalizedTextOrFallback(tip?.Content?.Key, rawEn);
+            rawZh = CustomCardDefinition.NormalizeTooltipPlaceholdersForCard(
+                rawZh, tpl.Abilities, tpl.Auras, tpl.Attributes, tpl.Tiers, tpl.Quests, tpl.Enchantments);
+            if (string.Equals(tip?.TooltipType, "Active", StringComparison.OrdinalIgnoreCase))
+                activeZh.Add(rawZh);
+            else
+                passiveZh.Add(rawZh);
+        }
+    }
+
+    private CustomCardVisualBinding ApplyDynamicStepTextOverride(
+        RunState.CardEntry entry,
+        RunState.DynamicStepBindingOverride dyn,
+        CustomCardVisualBinding? existing)
+    {
+        var b = existing != null
+            ? existing.BindToInstance(entry.InstanceId)
+            : new CustomCardVisualBinding
+            {
+                InstanceId = entry.InstanceId,
+                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : entry.TemplateId.ToString(),
+                ModId = "wonderland-expeditions",
+                StandaloneTemplateId = entry.TemplateId.ToString(),
+                BaseVisualTemplateId = entry.TemplateId.ToString(),
+                CardType = entry.Type.ToString(),
+                Size = entry.Size.ToString(),
+                VisualTarget = CustomCardVisualBinding.ResolveDefaultVisualTarget(entry.Type.ToString()),
+                IsPatchOverride = true,
+                IsCustomBorrowShell = false,
+            };
+
+        if (!string.IsNullOrWhiteSpace(dyn.TitleZh)) b.TitleZh = dyn.TitleZh!;
+        if (!string.IsNullOrWhiteSpace(dyn.TitleEn)) b.TitleEn = dyn.TitleEn;
+        if (!string.IsNullOrWhiteSpace(dyn.DescZh))
+        {
+            b.DescZh = dyn.DescZh!;
+            b.PassiveTooltipsZh = new List<string> { dyn.DescZh! };
+        }
+        if (dyn.ActiveTooltipsZh is { Count: > 0 })
+            b.ActiveTooltipsZh = new List<string>(dyn.ActiveTooltipsZh);
+        if (dyn.PassiveTooltipsZh is { Count: > 0 })
+            b.PassiveTooltipsZh = new List<string>(dyn.PassiveTooltipsZh);
+        return b;
     }
 
     private CustomCardVisualBinding BuildDirectionReversedBinding(

@@ -1610,12 +1610,18 @@ public static class CombatAnalyticsEngine
         public int CastCount;
         public ushort[] CastBuckets = Array.Empty<ushort>();
         public double DirectDamage;
+        public double Damage15;
+        public double Damage30;
+        public double Damage45;
         public double ShieldAbsorbedDamage;
         public double HpDamage;
         public double ShieldGained;
         public double HealthMaxGain;
         public double EffectiveHeal;
         public double EffectiveLifesteal;
+        public double Defense15;
+        public double Defense30;
+        public double Defense45;
         public double BurnApplied;
         public double PoisonApplied;
         public double RegenApplied;
@@ -1754,12 +1760,18 @@ public static class CombatAnalyticsEngine
                 CastCount = c.CastCount,
                 CastBuckets = castCopy,
                 DirectDamage = c.DirectDamage,
+                Damage15 = c.Damage15,
+                Damage30 = c.Damage30,
+                Damage45 = c.Damage45,
                 ShieldAbsorbedDamage = c.ShieldAbsorbedDamage,
                 HpDamage = c.HpDamage,
                 ShieldGained = c.ShieldGained,
                 HealthMaxGain = c.HealthMaxGain,
                 EffectiveHeal = c.EffectiveHeal,
                 EffectiveLifesteal = c.EffectiveLifesteal,
+                Defense15 = c.Defense15,
+                Defense30 = c.Defense30,
+                Defense45 = c.Defense45,
                 BurnApplied = c.BurnApplied,
                 PoisonApplied = c.PoisonApplied,
                 RegenApplied = c.RegenApplied,
@@ -1902,12 +1914,18 @@ public static class CombatAnalyticsEngine
         public double CastCountSum;
         public readonly double[] CastBucketsSum = new double[CombatMetricsSink.BucketCount];
         public double DirectDamageSum;
+        public double Damage15Sum;
+        public double Damage30Sum;
+        public double Damage45Sum;
         public double ShieldAbsorbedSum;
         public double HpDamageSum;
         public double ShieldGainedSum;
         public double HealthMaxGainSum;
         public double EffectiveHealSum;
         public double EffectiveLifestealSum;
+        public double Defense15Sum;
+        public double Defense30Sum;
+        public double Defense45Sum;
         public double BurnAppliedSum;
         public double PoisonAppliedSum;
         public double RegenAppliedSum;
@@ -2082,12 +2100,18 @@ public static class CombatAnalyticsEngine
                     acc.CastBucketsSum[b] += c.CastBuckets[b];
 
                 acc.DirectDamageSum += c.DirectDamage;
+                acc.Damage15Sum += c.Damage15;
+                acc.Damage30Sum += c.Damage30;
+                acc.Damage45Sum += c.Damage45;
                 acc.ShieldAbsorbedSum += c.ShieldAbsorbedDamage;
                 acc.HpDamageSum += c.HpDamage;
                 acc.ShieldGainedSum += c.ShieldGained;
                 acc.HealthMaxGainSum += c.HealthMaxGain;
                 acc.EffectiveHealSum += c.EffectiveHeal;
                 acc.EffectiveLifestealSum += c.EffectiveLifesteal;
+                acc.Defense15Sum += c.Defense15;
+                acc.Defense30Sum += c.Defense30;
+                acc.Defense45Sum += c.Defense45;
                 acc.BurnAppliedSum += c.BurnApplied;
                 acc.PoisonAppliedSum += c.PoisonApplied;
                 acc.RegenAppliedSum += c.RegenApplied;
@@ -2177,12 +2201,18 @@ public static class CombatAnalyticsEngine
                 AvgCastCount = Math.Round(acc.CastCountSum / sampleCount, 2),
                 AvgCastBuckets = avgCastBuckets,
                 AvgDirectDamage = Math.Round(acc.DirectDamageSum / sampleCount, 2),
+                Damage15 = Math.Round(acc.Damage15Sum / sampleCount, 2),
+                Damage30 = Math.Round(acc.Damage30Sum / sampleCount, 2),
+                Damage45 = Math.Round(acc.Damage45Sum / sampleCount, 2),
                 AvgShieldAbsorbedDamage = Math.Round(acc.ShieldAbsorbedSum / sampleCount, 2),
                 AvgHpDamage = Math.Round(acc.HpDamageSum / sampleCount, 2),
                 AvgShieldGained = Math.Round(acc.ShieldGainedSum / sampleCount, 2),
                 AvgHealthMaxGain = Math.Round(acc.HealthMaxGainSum / sampleCount, 2),
                 AvgEffectiveHeal = Math.Round(acc.EffectiveHealSum / sampleCount, 2),
                 AvgEffectiveLifesteal = Math.Round(acc.EffectiveLifestealSum / sampleCount, 2),
+                Defense15 = Math.Round(acc.Defense15Sum / sampleCount, 2),
+                Defense30 = Math.Round(acc.Defense30Sum / sampleCount, 2),
+                Defense45 = Math.Round(acc.Defense45Sum / sampleCount, 2),
                 AvgBurnApplied = Math.Round(acc.BurnAppliedSum / sampleCount, 2),
                 AvgPoisonApplied = Math.Round(acc.PoisonAppliedSum / sampleCount, 2),
                 AvgRegenApplied = Math.Round(acc.RegenAppliedSum / sampleCount, 2),
@@ -2519,12 +2549,18 @@ public sealed class CardAnalyticsSummary
     public double[] AvgCastBuckets { get; init; } = Array.Empty<double>();
 
     public double AvgDirectDamage { get; init; }
+    public double Damage15 { get; init; }
+    public double Damage30 { get; init; }
+    public double Damage45 { get; init; }
     public double AvgShieldAbsorbedDamage { get; init; }
     public double AvgHpDamage { get; init; }
     public double AvgShieldGained { get; init; }
     public double AvgHealthMaxGain { get; init; }
     public double AvgEffectiveHeal { get; init; }
     public double AvgEffectiveLifesteal { get; init; }
+    public double Defense15 { get; init; }
+    public double Defense30 { get; init; }
+    public double Defense45 { get; init; }
     public double AvgBurnApplied { get; init; }
     public double AvgPoisonApplied { get; init; }
     public double AvgRegenApplied { get; init; }

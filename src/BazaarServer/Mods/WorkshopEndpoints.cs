@@ -34,7 +34,7 @@ public static class WorkshopEndpoints
             if (!string.IsNullOrEmpty(cleaned))
                 return cleaned;
         }
-        return asm.GetName().Version?.ToString(3) ?? "17.7";
+        return asm.GetName().Version?.ToString(3) ?? "17.8";
     }
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -64,6 +64,14 @@ public static class WorkshopEndpoints
         public string? Name { get; set; }
         public string? Author { get; set; }
         public string? Description { get; set; }
+    }
+
+    private sealed class CloneHistoricalCardBody
+    {
+        public string? TemplateId { get; set; }
+        public string? StateKey { get; set; }
+        public string? ModId { get; set; }
+        public string? CustomId { get; set; }
     }
 
     public static void Map(WebApplication app)
@@ -189,6 +197,48 @@ public static class WorkshopEndpoints
             if (blueprint == null)
                 return Results.Json(new { ok = false, error = $"未找到原版模板：{templateId}" }, JsonOpts, statusCode: 404);
             return Results.Json(blueprint, JsonOpts);
+        });
+
+        // ── 2b. V4 历史版本图鉴检索、单卡历史版本详情与零借壳一键克隆 ─────────
+        app.MapGet("/api/workshop/historical-cards", (HttpContext ctx) =>
+        {
+            var q = ctx.Request.Query;
+            string? query = q["q"].FirstOrDefault();
+            int limit = int.TryParse(q["limit"].FirstOrDefault(), out var l) ? l : 30;
+            var res = service.SearchHistoricalCards(query, limit);
+            return Results.Json(res, JsonOpts);
+        });
+
+        app.MapGet("/api/workshop/historical-cards/{templateId}", (string templateId) =>
+        {
+            var detail = service.GetHistoricalCardDetail(templateId);
+            if (detail == null)
+                return Results.Json(new { ok = false, error = $"未找到卡牌 {templateId} 的历史版本记录" }, JsonOpts, statusCode: 404);
+            return Results.Json(detail, JsonOpts);
+        });
+
+        app.MapPost("/api/workshop/historical-cards/clone", async (HttpContext ctx) =>
+        {
+            CloneHistoricalCardBody? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<CloneHistoricalCardBody>(ctx.Request.Body, JsonOpts, ctx.RequestAborted);
+            }
+            catch (Exception ex)
+            {
+                return Results.Json(new { ok = false, error = $"请求体 JSON 解析失败：{ex.Message}" }, JsonOpts, statusCode: 400);
+            }
+            if (body == null || string.IsNullOrWhiteSpace(body.TemplateId))
+                return Results.Json(new { ok = false, error = "缺少必填字段 templateId。" }, JsonOpts, statusCode: 400);
+
+            var (ok, statusCode, err, payload) = service.CloneHistoricalCardAsCustomDraft(
+                body.TemplateId,
+                body.StateKey,
+                body.ModId,
+                body.CustomId);
+            if (!ok || payload == null)
+                return Results.Json(new { ok = false, error = err ?? "克隆历史版本卡失败" }, JsonOpts, statusCode: statusCode);
+            return Results.Json(payload, JsonOpts);
         });
 
         // ── 3. 权威中文规则积木目录（带永久 ETag） ────────────────────────────

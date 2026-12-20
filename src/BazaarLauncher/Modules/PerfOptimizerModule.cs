@@ -620,13 +620,13 @@ internal sealed class PerfOptimizerModule : IBuiltInPatchModule, IPerformanceTel
             optional: true,
             label: "Perf.A2.GaussianBlurRenderPass.Execute");
 
-        // A-3: 修复 CameraQualityController.Start / OnSystemsInitialized 双倍订阅泄漏
-        patcher.TryPatch(
+        // A-3: 修复 CameraQualityController.Start / OnSystemsInitialized 双倍订阅泄漏（PTR 已移除旧 Start，保留 OnSystemsInitialized / OnDestroy）
+        BazaarSdkV2Bridge.PatchConditionalMethod(
+            patcher,
             "TheBazaar.QualityFramework.CameraQualityController",
             "Start",
             Type.EmptyTypes,
             prefix: AccessTools.Method(typeof(PerfOptimizerModule), nameof(CameraQualitySubscribeGuardPrefix)),
-            optional: true,
             label: "Perf.A3.CameraQualityController.Start");
         patcher.TryPatch(
             "TheBazaar.QualityFramework.CameraQualityController",

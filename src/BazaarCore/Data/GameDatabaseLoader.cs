@@ -62,6 +62,7 @@ public sealed class GameDatabaseLoader
         var challenges = new Dictionary<string, ChallengeTemplate>(96, StringComparer.OrdinalIgnoreCase);
         var collectibles = new Dictionary<string, CollectibleTemplate>(1700, StringComparer.OrdinalIgnoreCase);
         var seasons = new Dictionary<int, SeasonTemplate>(32);
+        var dayHours = new Dictionary<string, DayHourPoolEntry>(256, StringComparer.OrdinalIgnoreCase);
         var unknownTypes = new HashSet<string>(StringComparer.Ordinal);
         var observedTypes = new HashSet<string>(256, StringComparer.Ordinal);
 
@@ -229,7 +230,7 @@ public sealed class GameDatabaseLoader
                 }
             }
 
-            // 8. seasons（整表 21 个赛季；TSeason 为元进度静态表实体而非规则节点，不计入 UnknownRuleTypes）
+            // 8. seasons（整表 21+ 个赛季；TSeason 为元进度静态表实体而非规则节点，不计入 UnknownRuleTypes）
             if (existingTables.Contains("seasons"))
             {
                 using var cmd = conn.CreateCommand();
@@ -243,6 +244,31 @@ public sealed class GameDatabaseLoader
                         ?? throw new InvalidDataException($"反序列化赛季失败: {id}");
                     if (season.Id <= 0) season.Id = id;
                     seasons[season.Id] = season;
+                }
+            }
+
+            // 8b. day_hours（S21+ 官方每小时遭遇卡池表；S20 旧库无此表时自动跳过）
+            if (existingTables.Contains("day_hours"))
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT Id, SetId, Day, CardIds FROM day_hours";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var id = reader.GetString(0);
+                    var setId = reader.GetString(1);
+                    var day = reader.GetInt32(2);
+                    var rawCardIds = reader.GetString(3);
+                    List<string>? parsedIds = null;
+                    if (!string.IsNullOrWhiteSpace(rawCardIds))
+                    {
+                        parsedIds = JsonSerializer.Deserialize<List<string>>(rawCardIds, JsonOptions);
+                    }
+                    dayHours[id] = new DayHourPoolEntry(
+                        id,
+                        setId,
+                        day,
+                        (IReadOnlyList<string>?)parsedIds ?? Array.Empty<string>());
                 }
             }
         }
@@ -274,7 +300,8 @@ public sealed class GameDatabaseLoader
             challenges,
             collectibles,
             seasons,
-            tooltipSymbols);
+            tooltipSymbols,
+            dayHours);
     }
 
     private static void RecordTypeDiscriminator(string? typeName, HashSet<string> observed, HashSet<string> unknown)

@@ -366,7 +366,12 @@ public static class ModRuleCatalog
             new CatalogItem("ForceUseCard", "强制触发卡牌 (ForceUseCard)", "受帧预算保护强制触发目标卡牌一次", false, null, "战斗动作"),
             new CatalogItem("EmitCustomEvent", "广播自定义事件 (EmitCustomEvent)", "向同场战斗广播命名自定义事件供其他机制响应", true, null, "事件联动"),
             new CatalogItem("QueuePostCombatRemoveCard", "登记战后永久移除卡牌 (QueuePostCombatRemoveCard)", "战后由 RunEngine 统一从棋盘移除并下发官方协议事件", true, null, "局外结转"),
-            new CatalogItem("QueuePostCombatModifyAttr", "登记战后永久属性改动 (QueuePostCombatModifyAttr)", "战后由 RunEngine 安全回写永久属性加成（可选 grantIfMissing）", false, null, "局外结转")
+            new CatalogItem("QueuePostCombatModifyAttr", "登记战后永久属性改动 (QueuePostCombatModifyAttr)", "战后由 RunEngine 安全回写永久属性加成（可选 grantIfMissing）", false, null, "局外结转"),
+            new CatalogItem("ProjectStashToHand", "四维背包穿透共享 (ProjectStashToHand)", "开战时将背包全部物品的合法标签并集与最高伤害/护盾/灼烧/剧毒的 50% 投影叠加给自身及左右相邻物品", true, null, "奇境原语"),
+            new CatalogItem("ProxyFireStashCard", "背包隔空代打 (ProxyFireStashCard)", "按间隔（默认每 4s）或当即随机挑选 1 件背包物品隔空触发其主动能力 1 次（内置单场熔断上限）", true, null, "奇境原语"),
+            new CatalogItem("TriggerHalfChargedMulticast", "冷却过半多重触发 (TriggerHalfChargedMulticast)", "按间隔（默认每 3s）或当即挑选 1 件冷却进度 >= 50% 的可用物品额外释放 ×2 多重触发（内置单场熔断上限）", true, null, "奇境原语"),
+            new CatalogItem("EnableCircularBoard", "启用环形棋盘首尾相邻 (EnableCircularBoard)", "开启己方棋盘首尾相连，最左与最右物品互为相邻，可选附加首尾充能毫秒（如 400ms）", true, null, "奇境原语"),
+            new CatalogItem("EnableLagBurst", "启用延迟发包齐爆增幅 (EnableLagBurst)", "开启开局与可选周期的蓄压窗口，窗口内伤害/护盾/灼烧/剧毒获得百分比增幅", true, null, "奇境原语")
         },
         paramTypes = new[]
         {

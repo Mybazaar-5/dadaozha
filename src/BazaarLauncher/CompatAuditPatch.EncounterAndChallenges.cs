@@ -211,11 +211,12 @@ internal static partial class CompatAuditPatch
     {
         try
         {
+            // 旧版正式服 (v1.0.13269) PrizePassChallengesView，S21 PTR 已移除该界面；走跨版本条件反射与补丁
             var viewType = GameInspector.FindTypeSafe("TheBazaar.UI.PrizePassChallengesView");
             if (viewType == null) return;
 
-            _ppvCachedDailyField = viewType.GetField("_cachedDailyChallengeProgress", BindingFlags.NonPublic | BindingFlags.Instance);
-            _ppvCachedWeeklyField = viewType.GetField("_cachedWeeklyChallengeProgress", BindingFlags.NonPublic | BindingFlags.Instance);
+            _ppvCachedDailyField = Modules.BazaarSdkV2Bridge.FindConditionalField(viewType, "_cachedDailyChallengeProgress", BindingFlags.NonPublic | BindingFlags.Instance);
+            _ppvCachedWeeklyField = Modules.BazaarSdkV2Bridge.FindConditionalField(viewType, "_cachedWeeklyChallengeProgress", BindingFlags.NonPublic | BindingFlags.Instance);
 
             var bpcType = GameInspector.FindTypeSafe("TheBazaar.UI.BattlePassChallenge");
             _bpcIdProp = bpcType?.GetProperty("Id", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -231,11 +232,11 @@ internal static partial class CompatAuditPatch
                     var ps = m.GetParameters();
                     bool hasRespArg = ps.Length > 0
                         && ps[0].ParameterType == typeof(BazaarGameShared.TempoNet.Responses.PlayerChallengesResponse);
-                    patcher.TryPatchMethod(
+                    Modules.BazaarSdkV2Bridge.PatchConditionalMethodBase(
+                        patcher,
                         m,
                         prefix: hasRespArg ? sanitizePrefix : null,
                         finalizer: fin,
-                        optional: true,
                         label: $"Compat.Challenges.PrizePassChallengesView.{name}");
                 }
             }
@@ -252,26 +253,21 @@ internal static partial class CompatAuditPatch
                 });
             if (showOne != null)
             {
-                patcher.TryPatchMethod(
+                Modules.BazaarSdkV2Bridge.PatchConditionalMethodBase(
+                    patcher,
                     showOne,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(PrizePassShowChallengeProgressPrefix)),
                     finalizer: fin,
-                    optional: true,
                     label: "Compat.Challenges.PrizePassChallengesView.ShowChallengeProgress");
             }
 
-            var getProg = AccessTools.Method(
+            Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
                 viewType,
                 "GetProgressFromId",
-                new[] { typeof(BazaarGameShared.TempoNet.Responses.ChallengeProgress[]), typeof(Guid) });
-            if (getProg != null)
-            {
-                patcher.TryPatchMethod(
-                    getProg,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(PrizePassGetProgressFromIdPrefix)),
-                    optional: true,
-                    label: "Compat.Challenges.PrizePassChallengesView.GetProgressFromId");
-            }
+                new[] { typeof(BazaarGameShared.TempoNet.Responses.ChallengeProgress[]), typeof(Guid) },
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(PrizePassGetProgressFromIdPrefix)),
+                label: "Compat.Challenges.PrizePassChallengesView.GetProgressFromId");
         }
         catch (Exception ex)
         {
@@ -378,24 +374,25 @@ internal static partial class CompatAuditPatch
     {
         try
         {
+            // 旧版正式服 (v1.0.13269) EndOfRunChallengesController，S21 PTR 已移除该控制器；走跨版本条件反射与补丁
             var eorType = GameInspector.FindTypeSafe("TheBazaar.EndOfRunChallengesController");
             if (eorType == null) return;
 
             const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-            _eorChallengesViewField = eorType.GetField("PrizePassChallengesView", anyInst);
-            _eorTierDialField = eorType.GetField("PrizePassTierDial", anyInst);
-            _eorPrizePassFxField = eorType.GetField("prizePassFX", anyInst);
-            _eorSoundHandlerField = eorType.GetField("soundEndOfRunHandler", anyInst);
-            _eorCachedTierDataField = eorType.GetField("_cachedTierData", anyInst);
+            _eorChallengesViewField = Modules.BazaarSdkV2Bridge.FindConditionalField(eorType, "PrizePassChallengesView", anyInst);
+            _eorTierDialField = Modules.BazaarSdkV2Bridge.FindConditionalField(eorType, "PrizePassTierDial", anyInst);
+            _eorPrizePassFxField = Modules.BazaarSdkV2Bridge.FindConditionalField(eorType, "prizePassFX", anyInst);
+            _eorSoundHandlerField = Modules.BazaarSdkV2Bridge.FindConditionalField(eorType, "soundEndOfRunHandler", anyInst);
+            _eorCachedTierDataField = Modules.BazaarSdkV2Bridge.FindConditionalField(eorType, "_cachedTierData", anyInst);
 
             var cacheType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
             if (cacheType != null)
             {
                 const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-                _clientCacheSeasonTrackField = cacheType.GetField("SeasonTrack", anyStatic);
-                _clientCachePrevSeasonTrackField = cacheType.GetField("PreviousSeasonTrack", anyStatic);
-                _clientCacheSeasonProgField = cacheType.GetField("SeasonTrackProgression", anyStatic);
-                _clientCachePrevSeasonProgField = cacheType.GetField("PreviousSeasonTrackProgression", anyStatic);
+                _clientCacheSeasonTrackField = Modules.BazaarSdkV2Bridge.FindConditionalField(cacheType, "SeasonTrack", anyStatic);
+                _clientCachePrevSeasonTrackField = Modules.BazaarSdkV2Bridge.FindConditionalField(cacheType, "PreviousSeasonTrack", anyStatic);
+                _clientCacheSeasonProgField = Modules.BazaarSdkV2Bridge.FindConditionalField(cacheType, "SeasonTrackProgression", anyStatic);
+                _clientCachePrevSeasonProgField = Modules.BazaarSdkV2Bridge.FindConditionalField(cacheType, "PreviousSeasonTrackProgression", anyStatic);
             }
 
             var doTweenType = GameInspector.FindTypeSafe("DG.Tweening.DOTween");
@@ -403,71 +400,59 @@ internal static partial class CompatAuditPatch
 
             var swallowFin = AccessTools.Method(typeof(CompatAuditPatch), nameof(SwallowUiFinalizer));
 
-            var mOnLoad = AccessTools.Method(eorType, "OnLoadUpdateChallengeData", Type.EmptyTypes);
-            if (mOnLoad != null)
-            {
-                patcher.TryPatchMethod(
-                    mOnLoad,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesOnLoadPrefix)),
-                    finalizer: swallowFin,
-                    optional: true,
-                    label: "Compat.Challenges.EndOfRunChallengesController.OnLoadUpdateChallengeData");
-            }
+            Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                eorType,
+                "OnLoadUpdateChallengeData",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesOnLoadPrefix)),
+                finalizer: swallowFin,
+                label: "Compat.Challenges.EndOfRunChallengesController.OnLoadUpdateChallengeData");
 
-            var mOnDisable = AccessTools.Method(eorType, "OnDisable", Type.EmptyTypes);
-            if (mOnDisable != null)
-            {
-                patcher.TryPatchMethod(
-                    mOnDisable,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesOnDisablePrefix)),
-                    finalizer: swallowFin,
-                    optional: true,
-                    label: "Compat.Challenges.EndOfRunChallengesController.OnDisable");
-            }
+            Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                eorType,
+                "OnDisable",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesOnDisablePrefix)),
+                finalizer: swallowFin,
+                label: "Compat.Challenges.EndOfRunChallengesController.OnDisable");
 
-            var mGetTier = AccessTools.Method(eorType, "GetTierData", new[] { typeof(int), typeof(int), typeof(bool) });
-            if (mGetTier != null)
-            {
-                patcher.TryPatchMethod(
-                    mGetTier,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesGetTierDataPrefix)),
-                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesObjectResultFinalizer)),
-                    optional: true,
-                    label: "Compat.Challenges.EndOfRunChallengesController.GetTierData");
-            }
+            Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                eorType,
+                "GetTierData",
+                new[] { typeof(int), typeof(int), typeof(bool) },
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesGetTierDataPrefix)),
+                finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesObjectResultFinalizer)),
+                label: "Compat.Challenges.EndOfRunChallengesController.GetTierData");
 
-            var mOnXpClaimed = AccessTools.Method(eorType, "OnChallengeXPClaimed", new[] { typeof(int) });
-            if (mOnXpClaimed != null)
-            {
-                patcher.TryPatchMethod(
-                    mOnXpClaimed,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesOnXpClaimedPrefix)),
-                    finalizer: swallowFin,
-                    optional: true,
-                    label: "Compat.Challenges.EndOfRunChallengesController.OnChallengeXPClaimed");
-            }
+            Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                eorType,
+                "OnChallengeXPClaimed",
+                new[] { typeof(int) },
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesOnXpClaimedPrefix)),
+                finalizer: swallowFin,
+                label: "Compat.Challenges.EndOfRunChallengesController.OnChallengeXPClaimed");
 
-            var mExit = AccessTools.Method(eorType, "ExitChallenges", Type.EmptyTypes);
-            if (mExit != null)
-            {
-                patcher.TryPatchMethod(
-                    mExit,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesExitPrefix)),
-                    finalizer: swallowFin,
-                    optional: true,
-                    label: "Compat.Challenges.EndOfRunChallengesController.ExitChallenges");
-            }
+            Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                eorType,
+                "ExitChallenges",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesExitPrefix)),
+                finalizer: swallowFin,
+                label: "Compat.Challenges.EndOfRunChallengesController.ExitChallenges");
 
-            var mTryClaimAll = AccessTools.Method(eorType, "TryClaimAllChallenges", Type.EmptyTypes);
-            if (mTryClaimAll != null)
-            {
-                patcher.TryPatchMethod(
-                    mTryClaimAll,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesTryClaimAllPrefix)),
-                    finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesFloatResultFinalizer)),
-                    optional: true,
-                    label: "Compat.Challenges.EndOfRunChallengesController.TryClaimAllChallenges");
-            }
+            Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                eorType,
+                "TryClaimAllChallenges",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesTryClaimAllPrefix)),
+                finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(EndOfRunChallengesFloatResultFinalizer)),
+                label: "Compat.Challenges.EndOfRunChallengesController.TryClaimAllChallenges");
         }
         catch (Exception ex)
         {

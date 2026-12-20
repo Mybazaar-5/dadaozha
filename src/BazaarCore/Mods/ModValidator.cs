@@ -64,6 +64,50 @@ public static partial class ModValidator
         "Vanessa", "Pygmalien", "Dooley", "Mak", "Stelle", "Jules", "Karnok", "Hero8"
     };
 
+    /// <summary>官方远征固定占用的天数（Day 6/9/10），Mod 替换遭遇集严禁撞日。</summary>
+    public static readonly HashSet<int> OfficialExpeditionDays = new() { 6, 9, 10 };
+
+    /// <summary>动态 Boss 类型白名单（允许免填静态 combatMonster.player.hand.items）。</summary>
+    public static readonly HashSet<string> ValidBossTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "DayStartPlayerMirror", "PoolGhostBoss", "DayScaledEncounterBoss"
+    };
+
+    /// <summary>Mod 特殊卖出原语白名单。</summary>
+    public static readonly HashSet<string> ValidCustomSellEffects = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ExactCloneLeftmostItem", "ReverseHandDirections", "ShrinkAllHandItems"
+    };
+
+    /// <summary>领域/奇遇舞台效果白名单。</summary>
+    public static readonly HashSet<string> ValidStageEffects = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "UpperYellowFog", "BlindBoxCards", "BoardLockedChains", "OpeningLagOverlay", "RetroSepiaFilter"
+    };
+
+    /// <summary>多探险轮换调度模式白名单。</summary>
+    public static readonly HashSet<string> ValidScheduleModes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "FixedDay", "RotatingExpeditionPool", "RandomFromDayPool"
+    };
+
+    /// <summary>奇遇事件/步骤特殊动作白名单。</summary>
+    public static readonly HashSet<string> ValidSpecialActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "TagBlindChoice",
+        "PreviewAndSwapThreeItems",
+        "LockHandUntilPvp",
+        "TrialFaultModule",
+        "VersionRerollRightmost",
+        "PinRightmostHistoricalForever",
+        "ChooseGraftRecipe",
+        "ExecuteSoulGraft",
+        "ShrinkLeftmostBigItem",
+        "UpgradeStashItems",
+        "DoubleStashSellPrice",
+        "GrantHeroItemsToStash"
+    };
+
     private static readonly HashSet<string> ForbiddenLegacyFields = new(StringComparer.OrdinalIgnoreCase)
     {
         "effects", "costGold", "rewardGold", "rewardXp", "chainEvent", "grantCards"
@@ -795,6 +839,8 @@ public static partial class ModValidator
                         cid, GateId: 1, FixHintZh: "为每个 tiers.* 显式补齐 \"auraIds\": [\"0\", ...]。"));
                 }
             }
+
+            ValidateEncounterAndStageExtensions(modId, cid, card.StageEffects, card.SpecialAction, card.CombatRules, card.ShopRules, issues);
         }
 
         foreach (var c in pkg.Cards) CheckCardSchema(c);
@@ -823,8 +869,8 @@ public static partial class ModValidator
             var evCardDef = ev.ToCardDefinition();
             CheckCardSchema(evCardDef);
             bool isCombatEncounter = string.Equals(evCardDef.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase);
-            bool isDayStartMirrorBoss = string.Equals(ev.BossType?.Trim(), "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
-            if (isCombatEncounter && !isDayStartMirrorBoss)
+            bool isDynamicBoss = !string.IsNullOrWhiteSpace(ev.BossType) && ValidBossTypes.Contains(ev.BossType.Trim());
+            if (isCombatEncounter && !isDynamicBoss)
             {
                 int validMonsterItemCount = ev.CombatMonster?.Player?.Hand?.Items?
                     .Count(it => it != null && !string.IsNullOrWhiteSpace(it.TemplateId)) ?? 0;
@@ -884,10 +930,6 @@ public static partial class ModValidator
         }
 
         // Part A：ReplacementSets 声明与防撞官方远征日（Day 6/9/10）+ BossType + CustomSellEffect 校验
-        var knownBossTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "DayStartPlayerMirror" };
-        var knownSellEffects = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ExactCloneLeftmostItem", "ReverseHandDirections" };
-        var officialExpeditionDays = new HashSet<int> { 6, 9, 10 };
-
         foreach (var rep in pkg.ReplacementSets)
         {
             string setId = (rep.SetId ?? string.Empty).Trim();
@@ -897,17 +939,46 @@ public static partial class ModValidator
                     "ReplacementSet 缺少 setId。", GateId: 1, FixHintZh: "请为替换遭遇集填写以 '<mod-id>:' 开头的 setId。"));
                 continue;
             }
-            if (officialExpeditionDays.Contains(rep.ForcedDay))
+            if (rep.ForcedDay > 0 && OfficialExpeditionDays.Contains(rep.ForcedDay))
             {
                 issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_FORCED_DAY_CONFLICT",
                     $"替换遭遇集 '{setId}' 的 forcedDay={rep.ForcedDay} 与官方远征固定日（Day 6/9/10）冲突。",
-                    setId, GateId: 1, FixHintZh: "请将 forcedDay 改为非 6/9/10 的天数（例如 Day 12）。"));
+                    setId, GateId: 1, FixHintZh: "请将 forcedDay 改为非 6/9/10 的天数（或设为 0 并仅通过 dayPool 调度）。"));
             }
             if (rep.ForcedDay < 0 || rep.ForcedDay > 99)
             {
                 issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_DAY",
                     $"替换遭遇集 '{setId}' 的 forcedDay={rep.ForcedDay} 超出合法范围（0..99）。", setId, GateId: 1));
             }
+            if (rep.DayPool != null)
+            {
+                foreach (int d in rep.DayPool)
+                {
+                    if (OfficialExpeditionDays.Contains(d))
+                    {
+                        issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_DAY_POOL_CONFLICT",
+                            $"替换遭遇集 '{setId}' 的 dayPool 包含官方远征固定日 Day {d}（严禁撞 Day 6/9/10）。",
+                            setId, GateId: 1, FixHintZh: "请从 dayPool 移除 6/9/10（例如使用 [4, 7, 8, 11, 12]）。"));
+                    }
+                    else if (d < 1 || d > 99)
+                    {
+                        issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_DAY_POOL",
+                            $"替换遭遇集 '{setId}' 的 dayPool 包含非法天数 {d}（合法范围 1..99）。", setId, GateId: 1));
+                    }
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(rep.ScheduleMode) && !ValidScheduleModes.Contains(rep.ScheduleMode.Trim()))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_SCHEDULE_MODE",
+                    $"替换遭遇集 '{setId}' 的 scheduleMode='{rep.ScheduleMode}' 非法。", setId, GateId: 1,
+                    FixHintZh: "仅允许 FixedDay | RotatingExpeditionPool | RandomFromDayPool。"));
+            }
+            if (!double.IsFinite(rep.Weight) || rep.Weight <= 0.0)
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_WEIGHT",
+                    $"替换遭遇集 '{setId}' 的 weight={rep.Weight} 非法（必须为 > 0 的有限数值）。", setId, GateId: 1));
+            }
+            ValidateStageEffectsList(modId, setId, rep.StageEffects, issues);
             if (rep.ForcedHour < 1 || rep.ForcedHour > 6)
             {
                 issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "REPLACEMENT_SET_INVALID_HOUR",
@@ -935,11 +1006,11 @@ public static partial class ModValidator
             if (!string.IsNullOrWhiteSpace(card.CustomSellEffect))
             {
                 string eff = card.CustomSellEffect.Trim();
-                if (!knownSellEffects.Contains(eff))
+                if (!ValidCustomSellEffects.Contains(eff))
                 {
                     issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "UNKNOWN_CUSTOM_SELL_EFFECT",
                         $"卡牌 '{card.CustomId}' 声明了未知的 customSellEffect='{eff}'。", card.CustomId, GateId: 4,
-                        FixHintZh: "仅允许 ExactCloneLeftmostItem 或 ReverseHandDirections。"));
+                        FixHintZh: "仅允许 ExactCloneLeftmostItem | ReverseHandDirections | ShrinkAllHandItems。"));
                 }
                 else if (!string.Equals(card.Type, "Item", StringComparison.OrdinalIgnoreCase))
                 {
@@ -954,11 +1025,11 @@ public static partial class ModValidator
             if (!string.IsNullOrWhiteSpace(ev.BossType))
             {
                 string bt = ev.BossType.Trim();
-                if (!knownBossTypes.Contains(bt))
+                if (!ValidBossTypes.Contains(bt))
                 {
                     issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "UNKNOWN_BOSS_TYPE",
                         $"事件 '{ev.EventId}' 声明了未知的 bossType='{bt}'。", ev.EventId, GateId: 4,
-                        FixHintZh: "当前支持的动态 Boss 类型：DayStartPlayerMirror。"));
+                        FixHintZh: "当前支持的动态 Boss 类型：DayStartPlayerMirror | PoolGhostBoss | DayScaledEncounterBoss。"));
                 }
                 if (ev.BossHpMultiplier.HasValue && (ev.BossHpMultiplier.Value < 0.25 || ev.BossHpMultiplier.Value > 10.0))
                 {
@@ -1025,6 +1096,81 @@ public static partial class ModValidator
 
         // Layer 1（v17）：若 Mod 来自磁盘目录，使用 JsonDocument 检视原文件顶层未知键，彻底杜绝反序列化/预归一化静默吞字段
         ScanRawModJsonUnknownFields(pkg, roots, reportedUnknownKeys, issues);
+    }
+
+    private static void ValidateStageEffectsList(
+        string modId,
+        string targetId,
+        List<string>? stageEffects,
+        List<ModValidationIssue> issues)
+    {
+        if (stageEffects == null || stageEffects.Count == 0) return;
+        foreach (var fx in stageEffects)
+        {
+            string trimmed = (fx ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(trimmed) || !ValidStageEffects.Contains(trimmed))
+            {
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_STAGE_EFFECT",
+                    $"条目 '{targetId}' 声明了非法舞台效果 stageEffect='{fx}'。",
+                    targetId, GateId: 1,
+                    FixHintZh: "合法 stageEffects 白名单：UpperYellowFog | BlindBoxCards | BoardLockedChains | OpeningLagOverlay | RetroSepiaFilter。"));
+            }
+        }
+    }
+
+    private static void ValidateEncounterAndStageExtensions(
+        string modId,
+        string targetId,
+        List<string>? stageEffects,
+        string? specialAction,
+        EncounterCombatRules? combatRules,
+        EncounterShopRules? shopRules,
+        List<ModValidationIssue> issues)
+    {
+        ValidateStageEffectsList(modId, targetId, stageEffects, issues);
+
+        if (!string.IsNullOrWhiteSpace(specialAction) && !ValidSpecialActions.Contains(specialAction.Trim()))
+        {
+            issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_SPECIAL_ACTION",
+                $"条目 '{targetId}' 声明了未知的 specialAction='{specialAction}'。",
+                targetId, GateId: 1,
+                FixHintZh: "请使用 ModValidator.ValidSpecialActions 白名单中的合法动作名。"));
+        }
+
+        if (combatRules != null)
+        {
+            if (combatRules.OpeningLagBurstMs < 0 || combatRules.OpeningLagBurstMs > 3000)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_COMBAT_RULE_RANGE",
+                    $"条目 '{targetId}' 的 combatRules.openingLagBurstMs={combatRules.OpeningLagBurstMs} 超出合法范围 [0, 3000]。", targetId, GateId: 1));
+            if (!double.IsFinite(combatRules.OpeningLagPlayerBoostPct) || combatRules.OpeningLagPlayerBoostPct < 0 || combatRules.OpeningLagPlayerBoostPct > 200)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_COMBAT_RULE_RANGE",
+                    $"条目 '{targetId}' 的 combatRules.openingLagPlayerBoostPct={combatRules.OpeningLagPlayerBoostPct} 超出合法范围 [0, 200]。", targetId, GateId: 1));
+            if (combatRules.BossSwapPlayerIntervalMs < 0 || combatRules.BossSwapPlayerIntervalMs > 15000)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_COMBAT_RULE_RANGE",
+                    $"条目 '{targetId}' 的 combatRules.bossSwapPlayerIntervalMs={combatRules.BossSwapPlayerIntervalMs} 超出合法范围 [0, 15000]。", targetId, GateId: 1));
+            if (combatRules.BossSwapChargeMs < 0 || combatRules.BossSwapChargeMs > 5000)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_COMBAT_RULE_RANGE",
+                    $"条目 '{targetId}' 的 combatRules.bossSwapChargeMs={combatRules.BossSwapChargeMs} 超出合法范围 [0, 5000]。", targetId, GateId: 1));
+            if (combatRules.PoolGhostDayOffset < -2 || combatRules.PoolGhostDayOffset > 3)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_COMBAT_RULE_RANGE",
+                    $"条目 '{targetId}' 的 combatRules.poolGhostDayOffset={combatRules.PoolGhostDayOffset} 超出合法范围 [-2, 3]。", targetId, GateId: 1));
+            if (combatRules.HalfChargedMulticastIntervalMs < 0 || combatRules.HalfChargedMulticastIntervalMs > 15000)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_COMBAT_RULE_RANGE",
+                    $"条目 '{targetId}' 的 combatRules.halfChargedMulticastIntervalMs={combatRules.HalfChargedMulticastIntervalMs} 超出合法范围 [0, 15000]。", targetId, GateId: 1));
+        }
+
+        if (shopRules != null)
+        {
+            if (shopRules.FreeRerolls < 0 || shopRules.FreeRerolls > 20)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_SHOP_RULE_RANGE",
+                    $"条目 '{targetId}' 的 shopRules.freeRerolls={shopRules.FreeRerolls} 超出合法范围 [0, 20]。", targetId, GateId: 1));
+            if (shopRules.DiscountPct < 0 || shopRules.DiscountPct > 80)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_SHOP_RULE_RANGE",
+                    $"条目 '{targetId}' 的 shopRules.discountPct={shopRules.DiscountPct} 超出合法范围 [0, 80]。", targetId, GateId: 1));
+            if (!double.IsFinite(shopRules.CrossHeroRatio) || shopRules.CrossHeroRatio < 0.0 || shopRules.CrossHeroRatio > 1.0)
+                issues.Add(new ModValidationIssue(ModValidationSeverity.Error, modId, "INVALID_SHOP_RULE_RANGE",
+                    $"条目 '{targetId}' 的 shopRules.crossHeroRatio={shopRules.CrossHeroRatio} 超出合法范围 [0, 1]。", targetId, GateId: 1));
+        }
     }
 
     private static void ValidateCardCounterDisplays(
@@ -3228,7 +3374,7 @@ public static partial class ModValidator
 
             if (string.Equals(card.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase))
             {
-                bool isDynamicMirrorBoss = string.Equals(card.BossType?.Trim(), "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
+                bool isDynamicMirrorBoss = !string.IsNullOrWhiteSpace(card.BossType) && ValidBossTypes.Contains(card.BossType.Trim());
                 string? linkedId = !string.IsNullOrWhiteSpace(card.CombatantType?.MonsterTemplateId)
                     ? card.CombatantType!.MonsterTemplateId!.Trim()
                     : (!string.IsNullOrWhiteSpace(card.CombatantType?.Id) ? card.CombatantType!.Id!.Trim() : card.CustomId?.Trim());
@@ -3278,7 +3424,7 @@ public static partial class ModValidator
             // Layer 1（v17）Gate 7 硬拦白板怪：CombatEncounter 内联或关联 Monster 必须满足 HealthMax > 0 且非镜像动态怪 >= 1 件装备
             if (string.Equals(ev.EventType, "CombatEncounter", StringComparison.OrdinalIgnoreCase))
             {
-                bool isDynamicMirrorBoss = string.Equals(ev.BossType?.Trim(), "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
+                bool isDynamicMirrorBoss = !string.IsNullOrWhiteSpace(ev.BossType) && ValidBossTypes.Contains(ev.BossType.Trim());
                 MonsterTemplate? mon = ev.CombatMonster;
                 if (mon == null && !string.IsNullOrWhiteSpace(ev.EventId))
                 {

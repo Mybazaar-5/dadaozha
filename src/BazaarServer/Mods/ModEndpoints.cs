@@ -986,6 +986,39 @@ public static class ModEndpoints
                 heroPortraitBindings[heroKey] = kv.Value;
             }
         }
+        // V4 领域舞台表现层 + 盲盒商店提示 + 手牌焊死 + 开局卡顿齐爆侧信道字段（与 PC/Android 100% 字节对齐）
+        var activeStageEffects = run != null && run.ActiveStageEffects.Count > 0
+            ? new List<string>(run.ActiveStageEffects)
+            : new List<string>();
+        string? stageBannerZh = run != null
+            ? (!string.IsNullOrWhiteSpace(run.ActiveStageBannerZh)
+                ? run.ActiveStageBannerZh
+                : (run.IsGoldenNostalgiaDay ? run.DailyVersionChaosSummaryZh : null))
+            : null;
+        var blindBoxInstanceIds = run != null && run.BlindBoxInstanceIds.Count > 0
+            ? run.BlindBoxInstanceIds.ToList()
+            : new List<string>();
+        var blindBoxHints = new Dictionary<string, object>(StringComparer.Ordinal);
+        if (run != null && blindBoxInstanceIds.Count > 0)
+        {
+            foreach (string bbId in blindBoxInstanceIds)
+            {
+                if (!run.Cards.TryGetValue(bbId, out var bbEntry)) continue;
+                int buyPrice = bbEntry.Attributes.GetValueOrDefault(BazaarGameShared.Domain.Core.Types.ECardAttributeType.BuyPrice, 0);
+                blindBoxHints[bbId] = new
+                {
+                    size = bbEntry.Size.ToString(),
+                    tier = bbEntry.Tier.ToString(),
+                    buyPrice,
+                };
+            }
+        }
+        bool handLockedUntilPvp = run?.IsHandLockedNow == true;
+        string? handLockedBannerZh = handLockedUntilPvp
+            ? (string.IsNullOrWhiteSpace(run!.HandLockedBannerZh) ? "手牌已焊死 · 完成今日对决后解锁" : run.HandLockedBannerZh)
+            : null;
+        int openingLagBurstMs = run != null ? Math.Clamp(run.OpeningLagBurstMs, 0, 10000) : 0;
+
         return Results.Json(new
         {
             ok = true,
@@ -999,6 +1032,13 @@ public static class ModEndpoints
             heroPortraits = heroPortraitBindings,
             maxEnchantmentSlots,
             extraEnchantments,
+            activeStageEffects,
+            stageBannerZh,
+            blindBoxInstanceIds,
+            blindBoxHints,
+            handLockedUntilPvp,
+            handLockedBannerZh,
+            openingLagBurstMs,
         }, JsonOpts);
     }
 

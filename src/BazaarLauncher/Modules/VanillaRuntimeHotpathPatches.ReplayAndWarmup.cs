@@ -1350,7 +1350,8 @@ public static partial class VanillaRuntimeHotpathPatches
         s_voIsTutorialPlayingMi = AccessTools.Method(typeof(VOPlayer), "IsTutorialVOPlaying", Type.EmptyTypes);
         s_cardAudioCharBankField = typeof(CardAudio).GetField("CharacterBank", anyInst);
         s_cardAudioCharBankAssetField = typeof(CardAudio).GetField("CharacterBankAsset", anyInst);
-        s_cardAudioMetaUnloadedField = typeof(CardAudio).GetField("isMetadataBankUnloaded", anyInst);
+        // S20 旧版元数据 Bank 卸载标记（S21 PTR 中 CardAudio 已移除该字段，仅保留 isInitialized）
+        s_cardAudioMetaUnloadedField = FindOptionalLegacyField(typeof(CardAudio), "isMetadataBankUnloaded");
         s_cardAudioInitMi = AccessTools.Method(typeof(CardAudio), "InitializeCardAudio", Type.EmptyTypes);
         s_cahPreloadAudioField = typeof(CardAudioHandler).GetField("PreloadCardAudio", anyInst);
         s_cahActiveAudioField = typeof(CardAudioHandler).GetField("ActiveCardAudio", anyInst);
@@ -2265,5 +2266,19 @@ public static partial class VanillaRuntimeHotpathPatches
             }
             tcs.TrySetResult(succeeded);
         }
+    }
+
+    private static FieldInfo FindOptionalLegacyField(Type t, string fieldName)
+    {
+        if (t == null || string.IsNullOrEmpty(fieldName)) return null;
+        for (Type cur = t; cur != null; cur = cur.BaseType)
+        {
+            foreach (var fi in cur.GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                if (string.Equals(fi.Name, fieldName, StringComparison.Ordinal))
+                    return fi;
+            }
+        }
+        return null;
     }
 }

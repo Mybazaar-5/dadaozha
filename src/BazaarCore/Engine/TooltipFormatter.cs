@@ -640,7 +640,7 @@ public static partial class TooltipFormatter
         "TActionCardDestroy" => "DestroyTargets",
         "TActionCardDisable" => "DisableTargets",
         "TActionCardEnchant" or "TActionCardEnchantRandom" => "EnchantTargets",
-        "TActionCardTransform" => "TransformTargets",
+        "TActionCardTransform" or "TActionCardMirrorTransform" => "TransformTargets",
         _ => null
     };
 

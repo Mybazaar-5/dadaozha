@@ -21,6 +21,9 @@ public sealed class PlayerState
     /// <summary>系统级 PlayerEffect 卡牌实例（独立于 Skills 存储，避免污染技能数量统计并随战斗克隆透传）。</summary>
     public List<CardInstance> PlayerEffects { get; } = new();
 
+    /// <summary>战中只读背包快照（由服务端或测试在入战前按需注入，供四维背包穿透共享与隔空代打原语消费；战中仅作用于独立克隆体）。</summary>
+    public IReadOnlyList<CardInstance>? CombatStashSnapshot { get; set; }
+
     /// <summary>当前局内禁用的模板 ID 集合（源自 GameMode.ExclusionSet，可被规则增删）。</summary>
     public HashSet<string> ExclusionSet { get; } = new(StringComparer.OrdinalIgnoreCase);
     public bool ExclusionSetInitialized { get; set; }
@@ -1169,6 +1172,7 @@ public sealed class PlayerState
             Poison = Math.Max(0, Poison),
         };
         clone.Hand.UnlockedMask = Hand.UnlockedMask;
+        clone.Hand.IsCircular = Hand.IsCircular;
         clone.Stash.UnlockedMask = Stash.UnlockedMask;
         foreach (var exId in ExclusionSet) clone.ExclusionSet.Add(exId);
         clone.ExclusionSetInitialized = ExclusionSetInitialized;
@@ -1214,6 +1218,18 @@ public sealed class PlayerState
             var pec = pe.CloneForCombatInternal(resetImmediately: false);
             sourceMap[pe.InstanceId] = pe;
             clone.PlayerEffects.Add(pec);
+        }
+        if (CombatStashSnapshot is { Count: > 0 })
+        {
+            var snapClones = new List<CardInstance>(CombatStashSnapshot.Count);
+            for (int i = 0; i < CombatStashSnapshot.Count; i++)
+            {
+                var sc = CombatStashSnapshot[i];
+                if (sc == null) continue;
+                var clonedSnap = sc.CloneForCombatInternal(resetImmediately: false);
+                snapClones.Add(clonedSnap);
+            }
+            clone.CombatStashSnapshot = snapClones;
         }
         clone.CombatSourceCardMap = sourceMap;
         clone.CombatSourcePlayerAttributes = new Dictionary<string, double>(Attributes, StringComparer.OrdinalIgnoreCase);

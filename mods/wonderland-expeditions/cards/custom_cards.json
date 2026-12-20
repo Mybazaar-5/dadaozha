@@ -1,0 +1,861 @@
+{
+  "cards": [
+    {
+      "customId": "wonderland-expeditions:item_ouroboros_ring",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Apparel"
+      ],
+      "hiddenTags": [
+        "Passive",
+        "Charge"
+      ],
+      "titleZh": "衔尾之环",
+      "titleEn": "Ouroboros Ring",
+      "descZh": "你的棋盘永久首尾相连成环：最左侧与最右侧的物品互相视为相邻。每当首尾物品跨界触发相邻联动时，为首尾两件物品各充能 0.4 秒。",
+      "descEn": "Your board forms a closed ring: your leftmost and rightmost items count as adjacent. Whenever they trigger adjacency across the wrap, Charge both endpoints by 0.4s.",
+      "passiveTooltipsZh": [
+        "你的棋盘永久首尾成环：最左侧与最右侧的物品互相视为相邻。",
+        "每当首尾物品互相触发相邻联动时，为首尾两件物品各<link=\"Charge\">充能</link> 0.4 秒。"
+      ],
+      "passiveTooltipsEn": [
+        "Your board forms a closed ring: your leftmost and rightmost items count as adjacent.",
+        "Whenever the endpoints trigger wrap-around adjacency, Charge both by 0.4s."
+      ],
+      "customArtFile": "assets/item_ouroboros_ring.png",
+      "attributes": {
+        "BuyPrice": 24,
+        "SellPrice": 12
+      },
+      "tiers": {
+        "Bronze": {
+          "Attributes": {
+            "BuyPrice": 2,
+            "SellPrice": 1
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Silver": {
+          "Attributes": {
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Gold": {
+          "Attributes": {
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Diamond": {
+          "Attributes": {
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Legendary": {
+          "Attributes": {
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "wonderland-expeditions:mech_ouroboros_ring",
+          "params": {
+            "chargeMs": 400
+          }
+        }
+      ]
+    },
+    {
+      "customId": "wonderland-expeditions:item_lag_burst_box",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tech"
+      ],
+      "hiddenTags": [
+        "Passive"
+      ],
+      "titleZh": "延迟发包盒",
+      "titleEn": "Lag Burst Box",
+      "descZh": "开战前 1.0 秒进入蓄压齐爆窗口，期间你造成的所有伤害、护盾、灼烧与剧毒提升 45%；之后每 8 秒再次蓄压 1.0 秒并获得同等 45% 齐爆增幅。",
+      "descEn": "During the first 1.0s of combat, enter a Lag Burst window boosting all your Damage, Shield, Burn, and Poison by +45%. Every 8s, enter another 1.0s Lag Burst window.",
+      "passiveTooltipsZh": [
+        "开战前 1.0 秒蓄压齐爆，期间我方伤害、护盾、灼烧与剧毒提升 45%。",
+        "之后每 8 秒再次蓄压 1.0 秒，并获得同等 45% 全额齐爆增幅。"
+      ],
+      "passiveTooltipsEn": [
+        "For the first 1.0s of combat, your Damage, Shield, Burn, and Poison are increased by 45%.",
+        "Every 8s thereafter, enter another 1.0s burst window with the same +45% boost."
+      ],
+      "customArtFile": "assets/item_lag_burst_box.png",
+      "attributes": {
+        "BuyPrice": 48,
+        "SellPrice": 24
+      },
+      "tiers": {
+        "Bronze": {
+          "Attributes": {
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Silver": {
+          "Attributes": {
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Gold": {
+          "Attributes": {
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Diamond": {
+          "Attributes": {
+            "BuyPrice": 32,
+            "SellPrice": 16
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Legendary": {
+          "Attributes": {
+            "BuyPrice": 48,
+            "SellPrice": 24
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "wonderland-expeditions:mech_lag_burst_box",
+          "params": {
+            "burstMs": 1000,
+            "boostPct": 45,
+            "periodicMs": 8000
+          }
+        }
+      ]
+    },
+    {
+      "customId": "wonderland-expeditions:item_ghost_echo",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tech"
+      ],
+      "hiddenTags": [
+        "Active"
+      ],
+      "titleZh": "幽灵重影仪",
+      "titleEn": "Ghost Echo Projector",
+      "descZh": "每 3 秒随机选中己方 1 件冷却进度已过半（≥ 50%）的物品，立即使其额外释放一次 ×2 多重触发（单场至多触发 16 次）。",
+      "descEn": "Every 3.0s, pick a random ally item at 50% or more cooldown progress and immediately fire it with ×2 Multicast (up to 16 times per combat).",
+      "activeTooltipsZh": [
+        "随机选中己方 1 件冷却进度过半（≥ 50%）的物品，立即使其额外执行一次 ×2 多重触发（单场至多触发 16 次）。"
+      ],
+      "activeTooltipsEn": [
+        "Pick a random ally item at 50%+ cooldown progress and immediately fire it with ×2 Multicast (max 16 per combat)."
+      ],
+      "customArtFile": "assets/item_ghost_echo.png",
+      "attributes": {
+        "CooldownMax": 3000,
+        "BuyPrice": 24,
+        "SellPrice": 12,
+        "Custom_0": 0
+      },
+      "tiers": {
+        "Bronze": {
+          "Attributes": {
+            "CooldownMax": 3000,
+            "BuyPrice": 2,
+            "SellPrice": 1,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Silver": {
+          "Attributes": {
+            "CooldownMax": 3000,
+            "BuyPrice": 4,
+            "SellPrice": 2,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Gold": {
+          "Attributes": {
+            "CooldownMax": 3000,
+            "BuyPrice": 8,
+            "SellPrice": 4,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Diamond": {
+          "Attributes": {
+            "CooldownMax": 3000,
+            "BuyPrice": 16,
+            "SellPrice": 8,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Legendary": {
+          "Attributes": {
+            "CooldownMax": 3000,
+            "BuyPrice": 24,
+            "SellPrice": 12,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "wonderland-expeditions:mech_ghost_echo",
+          "params": {}
+        }
+      ],
+      "counterDisplays": [
+        {
+          "labelZh": "重影",
+          "syncAttribute": "Custom_0",
+          "maxConst": 16,
+          "colorHex": "#A78BFA",
+          "style": "pill"
+        }
+      ]
+    },
+    {
+      "customId": "wonderland-expeditions:item_version_anchor",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tool"
+      ],
+      "hiddenTags": [
+        "Active",
+        "Shield",
+        "Charge"
+      ],
+      "titleZh": "版本定格锚",
+      "titleEn": "Version Anchor",
+      "descZh": "在「版本乱战」中跨天保护你场上最右侧的物品免疫历史版本切换（售价为 0 防止误卖）；战斗中每 5 秒为你提供护盾并为最右侧物品充能 0.5 秒。",
+      "descEn": "In Version Chaos, shields your rightmost board item from daily historical revision switches (0 sell price to prevent accidental selling). In combat, grants Shield and Charges your rightmost item.",
+      "activeTooltipsZh": [
+        "获得 {attr.ShieldApplyAmount} 点<link=\"Shield\">护盾</link>，并为最右侧的己方物品<link=\"Charge\">充能</link> 0.5 秒。"
+      ],
+      "activeTooltipsEn": [
+        "Gain {attr.ShieldApplyAmount} Shield and Charge your rightmost item by 0.5s."
+      ],
+      "passiveTooltipsZh": [
+        "跨天时保护你场上最右侧的物品免受历史版本切换影响（出售价为 0，避免误卖）。"
+      ],
+      "passiveTooltipsEn": [
+        "Protects your rightmost board item from daily historical revision changes (0 sell value)."
+      ],
+      "customArtFile": "assets/item_version_anchor.png",
+      "attributes": {
+        "CooldownMax": 5000,
+        "ShieldApplyAmount": 45,
+        "ChargeAmount": 500,
+        "BuyPrice": 24,
+        "SellPrice": 0
+      },
+      "tiers": {
+        "Bronze": {
+          "Attributes": {
+            "CooldownMax": 5000,
+            "ShieldApplyAmount": 15,
+            "ChargeAmount": 500,
+            "BuyPrice": 2,
+            "SellPrice": 0
+          },
+          "AbilityIds": [
+            "ab_shield",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        },
+        "Silver": {
+          "Attributes": {
+            "CooldownMax": 5000,
+            "ShieldApplyAmount": 25,
+            "ChargeAmount": 500,
+            "BuyPrice": 4,
+            "SellPrice": 0
+          },
+          "AbilityIds": [
+            "ab_shield",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        },
+        "Gold": {
+          "Attributes": {
+            "CooldownMax": 5000,
+            "ShieldApplyAmount": 35,
+            "ChargeAmount": 500,
+            "BuyPrice": 8,
+            "SellPrice": 0
+          },
+          "AbilityIds": [
+            "ab_shield",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        },
+        "Diamond": {
+          "Attributes": {
+            "CooldownMax": 5000,
+            "ShieldApplyAmount": 40,
+            "ChargeAmount": 500,
+            "BuyPrice": 16,
+            "SellPrice": 0
+          },
+          "AbilityIds": [
+            "ab_shield",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        },
+        "Legendary": {
+          "Attributes": {
+            "CooldownMax": 5000,
+            "ShieldApplyAmount": 45,
+            "ChargeAmount": 500,
+            "BuyPrice": 24,
+            "SellPrice": 0
+          },
+          "AbilityIds": [
+            "ab_shield",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        }
+      },
+      "abilities": {
+        "ab_shield": {
+          "Id": "ab_shield",
+          "Trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "Action": {
+            "$type": "TActionPlayerShieldApply",
+            "Target": {
+              "$type": "TTargetPlayerRelative",
+              "TargetMode": "Self"
+            }
+          }
+        },
+        "ab_charge_rightmost": {
+          "Id": "ab_charge_rightmost",
+          "Trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "Action": {
+            "$type": "TActionCardCharge",
+            "Target": {
+              "$type": "TTargetCardXMost",
+              "TargetSection": "SelfHand",
+              "TargetMode": "RightMostCard",
+              "ExcludeSelf": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "customId": "wonderland-expeditions:item_time_hourglass",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tool"
+      ],
+      "hiddenTags": [
+        "Active",
+        "Slow",
+        "Haste",
+        "Charge"
+      ],
+      "titleZh": "时光回溯沙漏",
+      "titleEn": "Chrono Hourglass",
+      "descZh": "开战时将敌方最左侧拥有历史版本的物品打回随机旧版；每 4 秒使 1 件敌方物品减速 2 秒，并令最右侧的己方物品加速 2 秒、充能 1 秒。",
+      "descEn": "At combat start, reverts the enemy's leftmost eligible item to a random historical revision. Every 4.0s, Slows an enemy item for 2s and Hastes (2s) + Charges (1s) your rightmost item.",
+      "activeTooltipsZh": [
+        "使随机 1 件敌方物品<link=\"Slow\">减速</link> 2 秒；令最右侧的己方物品<link=\"Haste\">加速</link> 2 秒并<link=\"Charge\">充能</link> 1 秒。"
+      ],
+      "activeTooltipsEn": [
+        "Slow a random enemy item for 2s; Haste your rightmost item for 2s and Charge it by 1s."
+      ],
+      "passiveTooltipsZh": [
+        "开战时尝试将敌方最左侧物品回溯至一个随机历史旧版本。"
+      ],
+      "passiveTooltipsEn": [
+        "At start of combat, attempts to revert the enemy's leftmost item to a random historical version."
+      ],
+      "customArtFile": "assets/item_time_hourglass.png",
+      "attributes": {
+        "CooldownMax": 4000,
+        "SlowAmount": 2000,
+        "SlowTargets": 1,
+        "HasteAmount": 2000,
+        "ChargeAmount": 1000,
+        "BuyPrice": 24,
+        "SellPrice": 12
+      },
+      "tiers": {
+        "Bronze": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "SlowAmount": 1000,
+            "SlowTargets": 1,
+            "HasteAmount": 1000,
+            "ChargeAmount": 500,
+            "BuyPrice": 2,
+            "SellPrice": 1
+          },
+          "AbilityIds": [
+            "ab_slow_enemy",
+            "ab_haste_rightmost",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        },
+        "Silver": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "SlowAmount": 1500,
+            "SlowTargets": 1,
+            "HasteAmount": 1500,
+            "ChargeAmount": 750,
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "AbilityIds": [
+            "ab_slow_enemy",
+            "ab_haste_rightmost",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        },
+        "Gold": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "SlowAmount": 1500,
+            "SlowTargets": 1,
+            "HasteAmount": 1500,
+            "ChargeAmount": 1000,
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "AbilityIds": [
+            "ab_slow_enemy",
+            "ab_haste_rightmost",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        },
+        "Diamond": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "SlowAmount": 2000,
+            "SlowTargets": 1,
+            "HasteAmount": 2000,
+            "ChargeAmount": 1000,
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "AbilityIds": [
+            "ab_slow_enemy",
+            "ab_haste_rightmost",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        },
+        "Legendary": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "SlowAmount": 2000,
+            "SlowTargets": 1,
+            "HasteAmount": 2000,
+            "ChargeAmount": 1000,
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "AbilityIds": [
+            "ab_slow_enemy",
+            "ab_haste_rightmost",
+            "ab_charge_rightmost"
+          ],
+          "AuraIds": []
+        }
+      },
+      "abilities": {
+        "ab_slow_enemy": {
+          "Id": "ab_slow_enemy",
+          "Trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "Action": {
+            "$type": "TActionCardSlow",
+            "Target": {
+              "$type": "TTargetCardRandom",
+              "TargetSection": "OpponentHand"
+            }
+          }
+        },
+        "ab_haste_rightmost": {
+          "Id": "ab_haste_rightmost",
+          "Trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "Action": {
+            "$type": "TActionCardHaste",
+            "Target": {
+              "$type": "TTargetCardXMost",
+              "TargetSection": "SelfHand",
+              "TargetMode": "RightMostCard",
+              "ExcludeSelf": false
+            }
+          }
+        },
+        "ab_charge_rightmost": {
+          "Id": "ab_charge_rightmost",
+          "Trigger": {
+            "$type": "TTriggerOnCardFired"
+          },
+          "Action": {
+            "$type": "TActionCardCharge",
+            "Target": {
+              "$type": "TTargetCardXMost",
+              "TargetSection": "SelfHand",
+              "TargetMode": "RightMostCard",
+              "ExcludeSelf": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "customId": "wonderland-expeditions:item_stash_nexus",
+      "type": "Item",
+      "size": "Small",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tech"
+      ],
+      "hiddenTags": [
+        "Passive"
+      ],
+      "titleZh": "次元链接枢纽",
+      "titleEn": "Dimensional Stash Nexus",
+      "descZh": "开战时，将你背包中所有物品的类型标签，以及背包内最高伤害、护盾、灼烧、剧毒数值的 50% 投影共享给本卡及左右相邻物品（仅本场战斗生效）。",
+      "descEn": "At combat start, projects all item tags and 50% of the highest Damage, Shield, Burn, and Poison from your Stash onto this item and its adjacent allies for this fight.",
+      "passiveTooltipsZh": [
+        "开战时，将背包中全部物品的类型标签并集，与最高的伤害、护盾、灼烧、剧毒数值的 50% 投影共享给本卡及左右相邻物品。"
+      ],
+      "passiveTooltipsEn": [
+        "At start of combat, projects the union of your Stash's item tags plus 50% of its highest Damage, Shield, Burn, and Poison onto this and adjacent items."
+      ],
+      "customArtFile": "assets/item_stash_nexus.png",
+      "attributes": {
+        "BuyPrice": 24,
+        "SellPrice": 12
+      },
+      "tiers": {
+        "Bronze": {
+          "Attributes": {
+            "BuyPrice": 2,
+            "SellPrice": 1
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Silver": {
+          "Attributes": {
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Gold": {
+          "Attributes": {
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Diamond": {
+          "Attributes": {
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Legendary": {
+          "Attributes": {
+            "BuyPrice": 24,
+            "SellPrice": 12
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "wonderland-expeditions:mech_stash_nexus",
+          "params": {
+            "projectionRatio": 0.5
+          }
+        }
+      ]
+    },
+    {
+      "customId": "wonderland-expeditions:item_collapse_singularity",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tech"
+      ],
+      "hiddenTags": [
+        "Passive"
+      ],
+      "titleZh": "坍缩奇点",
+      "titleEn": "Collapse Singularity",
+      "descZh": "卖出此物品时，使当前场上所有 2 格与 3 格物品永久缩小 1 档尺寸；若场上已全部为 1 格小物品，则改为使场上全队核心属性永久提升 25%。",
+      "descEn": "When sold, permanently shrink all Medium and Large items on your board by 1 size tier. If all board items are already Small, permanently boost their core stats by +25% instead.",
+      "passiveTooltipsZh": [
+        "卖出此物品时，使场上所有 2 格与 3 格物品永久缩小 1 档尺寸。",
+        "若场上已全部为 1 格小物品，则改为使全队物品核心属性永久提升 25%。"
+      ],
+      "passiveTooltipsEn": [
+        "When sold, permanently shrink all Medium and Large items on your board by 1 size tier.",
+        "If all items on your board are already Small, permanently increase their core attributes by 25% instead."
+      ],
+      "customArtFile": "assets/item_collapse_singularity.png",
+      "customSellEffect": "ShrinkAllHandItems",
+      "disableAutoEnchantments": true,
+      "attributes": {
+        "BuyPrice": 48,
+        "SellPrice": 24
+      },
+      "tiers": {
+        "Bronze": {
+          "Attributes": {
+            "BuyPrice": 4,
+            "SellPrice": 2
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Silver": {
+          "Attributes": {
+            "BuyPrice": 8,
+            "SellPrice": 4
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Gold": {
+          "Attributes": {
+            "BuyPrice": 16,
+            "SellPrice": 8
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Diamond": {
+          "Attributes": {
+            "BuyPrice": 32,
+            "SellPrice": 16
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Legendary": {
+          "Attributes": {
+            "BuyPrice": 48,
+            "SellPrice": 24
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        }
+      }
+    },
+    {
+      "customId": "wonderland-expeditions:item_stash_ammo_box",
+      "type": "Item",
+      "size": "Medium",
+      "startingTier": "Legendary",
+      "spawningEligibility": "GuidOnly",
+      "heroes": [
+        "Common"
+      ],
+      "tags": [
+        "Relic",
+        "Tech",
+        "Tool"
+      ],
+      "hiddenTags": [
+        "Active"
+      ],
+      "titleZh": "超时空弹药箱",
+      "titleEn": "Hyper-Space Ammo Box",
+      "descZh": "每 4 秒从你的背包中随机挑选 1 件拥有主动效果的物品，隔空投影释放 1 次其主动效果（单场至多触发 12 次）。",
+      "descEn": "Every 4.0s, pick a random active item from your Stash and remotely project its active effect once (up to 12 times per combat).",
+      "activeTooltipsZh": [
+        "从背包中随机挑选 1 件拥有主动效果的物品，隔空投影释放 1 次其主动效果（单场至多触发 12 次）。"
+      ],
+      "activeTooltipsEn": [
+        "Pick a random active item in your Stash and remotely fire its active effect once (max 12 per combat)."
+      ],
+      "customArtFile": "assets/item_stash_ammo_box.png",
+      "attributes": {
+        "CooldownMax": 4000,
+        "BuyPrice": 48,
+        "SellPrice": 24,
+        "Custom_0": 0
+      },
+      "tiers": {
+        "Bronze": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "BuyPrice": 4,
+            "SellPrice": 2,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Silver": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "BuyPrice": 8,
+            "SellPrice": 4,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Gold": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "BuyPrice": 16,
+            "SellPrice": 8,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Diamond": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "BuyPrice": 32,
+            "SellPrice": 16,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        },
+        "Legendary": {
+          "Attributes": {
+            "CooldownMax": 4000,
+            "BuyPrice": 48,
+            "SellPrice": 24,
+            "Custom_0": 0
+          },
+          "AbilityIds": [],
+          "AuraIds": []
+        }
+      },
+      "customMechanics": [
+        {
+          "mechanicId": "wonderland-expeditions:mech_stash_ammo_box",
+          "params": {}
+        }
+      ],
+      "counterDisplays": [
+        {
+          "labelZh": "投射",
+          "syncAttribute": "Custom_0",
+          "maxConst": 12,
+          "colorHex": "#38BDF8",
+          "style": "pill"
+        }
+      ]
+    }
+  ]
+}

@@ -38,7 +38,8 @@ public sealed class ZeroShellArchitectureTests
     [
         "ai-chan-war",
         "clockwork-forge",
-        "mirror-world"
+        "mirror-world",
+        "wonderland-expeditions"
     ];
 
     private static readonly string[] RequiredFourTiers = ["Bronze", "Silver", "Gold", "Diamond"];

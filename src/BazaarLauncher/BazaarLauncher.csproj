@@ -126,4 +126,23 @@
       <FileWrites Include="$(_IsExternalInitFile)" />
     </ItemGroup>
   </Target>
+
+  <!-- 增量打包 PC 离线图鉴/工坊内嵌资源包（WebAssets/* + dist/data/codex_web_assets.zip -> obj/.../web.zip），LogicalName="web.zip" -->
+  <Target Name="BuildCodexWebBundle" BeforeTargets="AssignTargetPaths;PrepareResources;CoreCompile">
+    <PropertyGroup>
+      <_CodexWebBundleZip>$(IntermediateOutputPath)web.zip</_CodexWebBundleZip>
+      <_CodexWebAssetsDir>$(MSBuildThisFileDirectory)WebAssets</_CodexWebAssetsDir>
+      <_CodexSharedAssetsZip>$(MSBuildThisFileDirectory)..\..\dist\data\codex_web_assets.zip</_CodexSharedAssetsZip>
+      <_CodexBundleScript>$(MSBuildThisFileDirectory)..\..\tools\build_codex_web_bundle.py</_CodexBundleScript>
+      <_CodexPythonExe Condition="'$(_CodexPythonExe)'=='' And '$([MSBuild]::IsOSPlatform(Windows))'=='true'">python</_CodexPythonExe>
+      <_CodexPythonExe Condition="'$(_CodexPythonExe)'==''">python3</_CodexPythonExe>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Exec Command="$(_CodexPythonExe) &quot;$(_CodexBundleScript)&quot; --web-assets &quot;$(_CodexWebAssetsDir)&quot; --shared-assets &quot;$(_CodexSharedAssetsZip)&quot; --output &quot;$(_CodexWebBundleZip)&quot;" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(_CodexWebBundleZip)" LogicalName="web.zip" />
+      <FileWrites Include="$(_CodexWebBundleZip)" />
+      <FileWrites Include="$(_CodexWebBundleZip).stamp" />
+    </ItemGroup>
+  </Target>
 </Project>

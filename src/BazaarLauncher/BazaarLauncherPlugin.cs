@@ -1,6 +1,7 @@
 using System;
 using BazaarLauncher.Core;
 using BazaarLauncher.Modules;
+using BazaarLauncher.Modules.DesktopR16;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -15,7 +16,7 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "17.7")]
+[BepInPlugin(Guid, "BazaarLauncher", "17.8")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
@@ -76,6 +77,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
     // 局内军师 HUD 配置（供 Wave 2 CombatAdvisorHudModule 直接读取并由「体验与性能」卡片统一绑定）
     internal static ConfigEntry<bool> AdvisorHudEnabled;
     internal static ConfigEntry<bool> AdvisorShowMonsterWinRate;
+    internal static ConfigEntry<bool> AdvisorShowEventPreview;
     internal static ConfigEntry<bool> AdvisorShowStashDigest;
     internal static ConfigEntry<bool> AdvisorShowCurvePanel;
     internal static ConfigEntry<bool> AdvisorShowHoverPreviewCurve;
@@ -97,6 +99,10 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
     internal static void NotifyAdvisorHudConfigChanged()
     {
         System.Threading.Interlocked.Increment(ref _advisorHudConfigVersion);
+        if (AdvisorShowEventPreview != null && !AdvisorShowEventPreview.Value)
+        {
+            Desktop.OnHostDismissEncounterPreview();
+        }
         try { AdvisorHudEnabled?.ConfigFile?.Save(); } catch { }
     }
 
@@ -188,6 +194,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         Host.RegisterAndLoad(new QoLConvenienceModule());
         Host.RegisterAndLoad(new VisualQuickResetModule());
         Host.RegisterAndLoad(new CombatAdvisorHudModule());
+        Host.RegisterAndLoad(new RealmStageOverlayModule());
         Host.RegisterAndLoad(new ArenaAndReportBridgeModule());
         Host.RegisterAndLoad(new CompatGameSimModule(), enabledOverride: compatSelfHealingOverride);
         Host.RegisterAndLoad(new CompatHintEnchantModule(), enabledOverride: compatSelfHealingOverride);
@@ -208,13 +215,15 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "17.7");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "17.8");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
+        Desktop.Handle(0, this);
     }
 
     private void OnDestroy()
     {
+        Desktop.Handle(9, this);
         try { DiagLog.UninstallUnityErrorCapture(); } catch { }
         try { Host?.ShutdownAll(); } catch { }
         try { BareClientAuditRuntime.Shutdown(); } catch { }
@@ -273,6 +282,8 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             "局内军师 HUD 总开关（控制野怪胜率徽标、背包摘要、伤害/防御曲线、悬停预览曲线与 Tooltip 触发链）。");
         AdvisorShowMonsterWinRate = Config.Bind("AdvisorHud", "ShowMonsterWinRate", true,
             "显示野怪三选一战前胜率徽标（支持 + 追加采样、开背包自动淡出与战后冻结回顾）。");
+        AdvisorShowEventPreview = Config.Bind("AdvisorHud", "ShowEventPreview", true,
+            "点击/悬停奇遇事件时在右侧显示事件详情预览。");
         AdvisorShowStashDigest = Config.Bind("AdvisorHud", "ShowStashDigest", true,
             "背包关闭时在背包锚点旁显示实时摘要条（装配线拆解/加密货币估值/持有任务/包裹商人提醒）。");
         AdvisorShowCurvePanel = Config.Bind("AdvisorHud", "ShowCurvePanel", true,
@@ -469,10 +480,13 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         string baseUrl = (ServerBase?.Value ?? string.Empty).TrimEnd('/');
         if (string.IsNullOrEmpty(baseUrl)) return;
 
-        foreach (var prop in new[] { "NetURL", "SocketURL", "TournamentURL", "DataURL", "MaintenanceDataURL" })
+        foreach (var prop in new[] { "SocketURL", "DataURL", "MaintenanceDataURL" })
         {
             SetStatic(t, prop, baseUrl);
         }
+        // S20 旧版静态属性回退（S21 PTR 中 NetURL 已移除、TournamentURL 改为计算属性并由 BazaarSdkV2Bridge 劫持 ServerAddresses.For 重定向）
+        TrySetOptionalLegacyStatic(t, "NetURL", baseUrl);
+        TrySetOptionalLegacyStatic(t, "TournamentURL", baseUrl);
         Log?.LogInfo($"服务器端点已重定向 -> {baseUrl}");
     }
 
@@ -481,5 +495,20 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         var p = AccessTools.Property(t, prop);
         if (p != null && p.CanWrite) { p.SetValue(null, value); return; }
         AccessTools.Field(t, "<" + prop + ">k__BackingField")?.SetValue(null, value);
+    }
+
+    private static void TrySetOptionalLegacyStatic(Type t, string prop, string value)
+    {
+        var p = AccessTools.Property(t, prop);
+        if (p != null && p.CanWrite) { p.SetValue(null, value); return; }
+        string backingName = "<" + prop + ">k__BackingField";
+        foreach (var fi in t.GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public))
+        {
+            if (string.Equals(fi.Name, backingName, StringComparison.Ordinal))
+            {
+                fi.SetValue(null, value);
+                return;
+            }
+        }
     }
 }

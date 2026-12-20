@@ -1,7 +1,9 @@
 using System;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using BazaarLauncher.Core;
+using BazaarLauncher.Modules;
 using HarmonyLib;
 
 namespace BazaarLauncher;
@@ -39,7 +41,11 @@ public static class NoSteamTicketFallbackCore
 }
 
 /// <summary>
-/// 摘掉 Steam 依赖（修复 P1-6 值类型 CSteamID 拆箱 NRE 风险与热重载状态清理）。
+/// 摘掉 Steam 依赖（支持旧版正式服 v1.0.13269 与 S21 PTR v1.0.13631+ 双版本自适应）：
+/// - 根治 S21 PTR「Failed to connect with Steam」：同时旁路 SteamModule.Initialize、SteamModule.InitializePlatform、
+///   SteamModule+SteamAuthentication.AuthenticateAsync / ReleaseTicket；
+/// - 保留值类型 CSteamID / SteamTicket 拆箱 NRE 防御；
+/// - 旧版 SteamDLCService.IsInstalled 走跨版本条件补丁，在 PTR 上 0 死补丁。
 /// </summary>
 internal static class NoSteam
 {
@@ -48,7 +54,11 @@ internal static class NoSteam
     private static object _cachedDefaultCSteamId;
     private static Type _cachedSteamTicketType;
 
-    internal static void ResetAppliedFlag() => _applied = false;
+    internal static void ResetAppliedFlag()
+    {
+        _applied = false;
+        BazaarSdkV2Bridge.ResetAppliedFlag();
+    }
 
     internal static void Apply(SafeHarmonyPatcher patcher)
     {
@@ -77,20 +87,59 @@ internal static class NoSteam
             }
         }
 
+        // 双版本共通 SteamModule 补丁
         patcher.TryPatch(steamModule, "Initialize", prefix: AccessTools.Method(typeof(NoSteam), nameof(SkipInitialize)));
         patcher.TryPatch(steamModule, "RegisterWithUpdater", prefix: AccessTools.Method(typeof(NoSteam), nameof(NoOpTask)));
         patcher.TryPatch(steamModule, "Shutdown", prefix: AccessTools.Method(typeof(NoSteam), nameof(SkipShutdown)));
         patcher.TryPatch(steamModule, "Tick", prefix: AccessTools.Method(typeof(NoSteam), nameof(NoOpVoid)));
         patcher.TryPatch(steamModule, "GetSteamTicket", prefix: AccessTools.Method(typeof(NoSteam), nameof(FakeTicket)));
 
+        // S21 PTR 新增 SteamModule.InitializePlatform（AppLoader 调 InitializeSteam -> InitializePlatform，不拦截会弹 Failed to connect with Steam）
+        BazaarSdkV2Bridge.PatchConditionalMethod(
+            patcher,
+            steamModule,
+            "InitializePlatform",
+            Type.EmptyTypes,
+            prefix: AccessTools.Method(typeof(NoSteam), nameof(SkipInitializePlatform)),
+            label: "NoSteam.SteamModule.InitializePlatform");
+
+        // S21 PTR 新增 SteamModule+SteamAuthentication.AuthenticateAsync / ReleaseTicket
+        // 注意：SteamModule.WithTicket<T> 为泛型方法，通过拦截其内部调用的非泛型 SteamAuthentication.AuthenticateAsync + ReleaseTicket
+        // 即可让 WithTicket<T> 100% 原生顺畅向 BazaarSdk.SignInWithSteam / SignUpWithSteam 投递伪票据且零崩溃。
+        BazaarSdkV2Bridge.PatchConditionalMethod(
+            patcher,
+            "TheBazaar.Steam.SteamModule+SteamAuthentication",
+            "AuthenticateAsync",
+            new[] { typeof(CancellationToken) },
+            prefix: AccessTools.Method(typeof(NoSteam), nameof(FakeSteamAuthenticationPrefix)),
+            label: "NoSteam.SteamAuthentication.AuthenticateAsync");
+
+        BazaarSdkV2Bridge.PatchConditionalMethod(
+            patcher,
+            "TheBazaar.Steam.SteamModule+SteamAuthentication",
+            "ReleaseTicket",
+            Type.EmptyTypes,
+            prefix: AccessTools.Method(typeof(NoSteam), nameof(SafeReleaseTicketPrefix)),
+            label: "NoSteam.SteamAuthentication.ReleaseTicket");
+
         var dlc = AccessTools.TypeByName("TheBazaar.Steam.SteamDLCService");
         if (dlc != null)
         {
             patcher.TryPatch(dlc, "Initialize", prefix: AccessTools.Method(typeof(NoSteam), nameof(NoOpVoid)), optional: true);
-            patcher.TryPatch(dlc, "IsInstalled", prefix: AccessTools.Method(typeof(NoSteam), nameof(ReturnTrue)), optional: true);
+            // 旧版正式服存在 SteamDLCService.IsInstalled，S21 PTR 已移除（改为 CheckForUpdates 轮询）
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                dlc,
+                "IsInstalled",
+                parameterTypes: null,
+                prefix: AccessTools.Method(typeof(NoSteam), nameof(ReturnTrue)),
+                label: "NoSteam.SteamDLCService.IsInstalled");
         }
 
         PatchSteamStatics(patcher);
+
+        // 幂等挂接 S21 PTR Bazaar.Sdk V2 协议桥接（旧正式服上静默跳过，零冲突无需改动 BazaarLauncherPlugin.cs）
+        BazaarSdkV2Bridge.Apply(patcher);
     }
 
     internal static void Apply(Harmony harmony)
@@ -149,6 +198,21 @@ internal static class NoSteam
         }
     }
 
+    private static bool SkipInitializePlatform(object __instance, ref Task __result)
+    {
+        try
+        {
+            SetBacking(__instance.GetType(), __instance, "Initialized", true);
+            BazaarLauncherPlugin.Log?.LogInfo("NoSteam: 已完成 S21 PTR SteamModule.InitializePlatform 离线旁路初始化");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogError("NoSteam SkipInitializePlatform 失败: " + ex);
+        }
+        __result = Task.CompletedTask;
+        return false;
+    }
+
     private static bool SkipInitialize(object __instance, ref Task __result)
     {
         try
@@ -165,6 +229,48 @@ internal static class NoSteam
         return false;
     }
 
+    private static bool FakeSteamAuthenticationPrefix(object __instance, CancellationToken ct, ref Task<bool> __result)
+    {
+        if (ct.IsCancellationRequested)
+        {
+            __result = Task.FromCanceled<bool>(ct);
+            return false;
+        }
+
+        try
+        {
+            Type t = __instance.GetType();
+            string name = PlayerIdentity.ResolveName();
+            string ticket = PlayerIdentity.FakeSteamTicket(name);
+            SetBacking(t, __instance, "TicketAsString", ticket);
+            SetBacking(t, __instance, "IsTicketReady", true);
+            if (_cachedDefaultCSteamId != null)
+            {
+                SetBacking(t, __instance, "ID", _cachedDefaultCSteamId);
+            }
+            BazaarLauncherPlugin.Log?.LogInfo($"NoSteam: 已签发离线 Steam 伪票据供 Bazaar.Sdk 登录 -> 玩家「{name}」");
+        }
+        catch (Exception ex)
+        {
+            BazaarLauncherPlugin.Log?.LogError("NoSteam FakeSteamAuthenticationPrefix 失败: " + ex);
+        }
+
+        __result = Task.FromResult(true);
+        return false;
+    }
+
+    private static bool SafeReleaseTicketPrefix(object __instance)
+    {
+        try
+        {
+            Type t = __instance.GetType();
+            SetBacking(t, __instance, "TicketAsString", null);
+            SetBacking(t, __instance, "IsTicketReady", false);
+        }
+        catch { }
+        return false;
+    }
+
     private static bool NoOpTask(ref Task __result)
     {
         __result = Task.CompletedTask;
@@ -173,7 +279,12 @@ internal static class NoSteam
 
     private static bool SkipShutdown(object __instance)
     {
-        try { SetBacking(__instance.GetType(), __instance, "Initialized", false); }
+        try
+        {
+            Type t = __instance.GetType();
+            SetBacking(t, __instance, "Initialized", false);
+            SetBacking(t, __instance, "IsAuthenticated", false);
+        }
         catch { }
         return false;
     }

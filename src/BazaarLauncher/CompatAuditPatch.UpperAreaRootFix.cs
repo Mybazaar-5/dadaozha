@@ -14,6 +14,7 @@ using BazaarGameShared.Domain.Runs;
 using BazaarGameShared.Infra.Messages;
 using BazaarGameShared.Infra.Messages.GameSimEvents;
 using BazaarLauncher.Core;
+using BazaarLauncher.Modules.DesktopR16;
 using DG.Tweening;
 using HarmonyLib;
 using TheBazaar;
@@ -4837,12 +4838,14 @@ internal static partial class CompatAuditPatch
                 $"[UpperAreaRootFix][Layer4] 权威 Data.Entities 缺失 {filtered.Count} 张上半区 CardController，正在调 SpawnCards 重建 " +
                 $"(key={signatureKey}, attempt={attempt}/{UafMaxRespawnRetriesPerKey}, totalRespawns={cnt})");
 
-            await bm.SpawnCards(
+            await InvokeSpawnCardsCompatAsync(
+                bm,
                 filtered,
                 repositionExistingCards: true,
                 playRevealAnimation: false,
                 activateAtSpawn: true,
-                allowSpawnWhileDisconnected: true);
+                allowSpawnWhileDisconnected: true,
+                rebuildSkillPresentationsFromSnapshot: false);
 
             if (!IsUnityObjectAlive(bm) || Data.CurrentState == null || Data.CurrentState.StateName != expectedState)
                 return;
@@ -4861,6 +4864,65 @@ internal static partial class CompatAuditPatch
         {
             _uafRespawnInFlight = false;
         }
+    }
+
+    private static MethodInfo _cachedSpawnCardsCompatMethod;
+
+    /// <summary>
+    /// 双版本自适应调用 BoardManager.SpawnCards（兼容旧正式服 5/6 参与 S21 PTR 7 参 deferToNextFrame），
+    /// 彻底避免不同 Managed DLL 编译/运行期产生 MissingMethodException。
+    /// </summary>
+    internal static Task InvokeSpawnCardsCompatAsync(
+        object bm,
+        List<Card> cards,
+        bool repositionExistingCards,
+        bool playRevealAnimation,
+        bool activateAtSpawn,
+        bool allowSpawnWhileDisconnected,
+        bool rebuildSkillPresentationsFromSnapshot)
+    {
+        if (bm == null || cards == null || cards.Count == 0)
+            return Task.CompletedTask;
+
+        MethodInfo m = _cachedSpawnCardsCompatMethod;
+        if (m == null || !m.DeclaringType.IsInstanceOfType(bm))
+        {
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            MethodInfo best = null;
+            int bestLen = -1;
+            foreach (var cand in bm.GetType().GetMethods(flags))
+            {
+                if (cand.Name != "SpawnCards") continue;
+                var cps = cand.GetParameters();
+                if (cps.Length >= 5 && cps.Length > bestLen)
+                {
+                    best = cand;
+                    bestLen = cps.Length;
+                }
+            }
+            m = best;
+            _cachedSpawnCardsCompatMethod = m;
+        }
+
+        if (m == null)
+            return Task.CompletedTask;
+
+        var ps = m.GetParameters();
+        var args = new object[ps.Length];
+        args[0] = cards;
+        if (ps.Length > 1) args[1] = repositionExistingCards;
+        if (ps.Length > 2) args[2] = playRevealAnimation;
+        if (ps.Length > 3) args[3] = activateAtSpawn;
+        if (ps.Length > 4) args[4] = allowSpawnWhileDisconnected;
+        if (ps.Length > 5) args[5] = rebuildSkillPresentationsFromSnapshot;
+        for (int i = 6; i < ps.Length; i++)
+        {
+            args[i] = ps[i].HasDefaultValue
+                ? ps[i].DefaultValue
+                : (ps[i].ParameterType == typeof(bool) ? (object)true : null);
+        }
+
+        return m.Invoke(bm, args) as Task ?? Task.CompletedTask;
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -5470,18 +5532,21 @@ internal static partial class CompatAuditPatch
         return true;
     }
 
-    private static void UpperAreaEncounterProceedClickPrefix(EncounterController __instance)
+    private static bool UpperAreaEncounterProceedClickPrefix(EncounterController __instance, PointerEventData __0)
     {
         try
         {
-            if (!IsUnityObjectAlive(__instance) || !__instance.IsLockedToSocket) return;
-            if (AppState.IsWaitingForServerResponse || Data.IsStorageOpen) return;
-            TryUnlockStaleLockedSelectionEncounter(GameInspector.GetBoardManagerCached() as BoardManager, __instance, "ProceedClick");
+            if (IsUnityObjectAlive(__instance) && __instance.IsLockedToSocket
+                && !AppState.IsWaitingForServerResponse && !Data.IsStorageOpen)
+            {
+                TryUnlockStaleLockedSelectionEncounter(GameInspector.GetBoardManagerCached() as BoardManager, __instance, "ProceedClick");
+            }
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("[UpperAreaRootFix] EncounterProceedClickPrefix 异常: " + ex.Message);
         }
+        return Desktop.OnEncounterProceedClick(__instance, __0);
     }
 
     private static void HealStaleLockedSelectionEncounters(BoardManager bm, ERunState dataStateName, AppState curAppState)

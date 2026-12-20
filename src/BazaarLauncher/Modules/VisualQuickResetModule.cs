@@ -639,7 +639,8 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
 
             if (cardsToDeal.Count > 0)
             {
-                await bm.SpawnCards(
+                await CompatAuditPatch.InvokeSpawnCardsCompatAsync(
+                    bm,
                     cardsToDeal,
                     repositionExistingCards: false,
                     playRevealAnimation: false,
@@ -650,7 +651,8 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
 
             if (nonSkillOwnedToSpawn.Count > 0)
             {
-                await bm.SpawnCards(
+                await CompatAuditPatch.InvokeSpawnCardsCompatAsync(
+                    bm,
                     nonSkillOwnedToSpawn,
                     repositionExistingCards: false,
                     playRevealAnimation: false,

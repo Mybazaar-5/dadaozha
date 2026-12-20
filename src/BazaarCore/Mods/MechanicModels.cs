@@ -490,7 +490,12 @@ public sealed class MechanicDefinition
         "ForceUseCard",
         "EmitCustomEvent",
         "QueuePostCombatRemoveCard",
-        "QueuePostCombatModifyAttr"
+        "QueuePostCombatModifyAttr",
+        "ProjectStashToHand",
+        "ProxyFireStashCard",
+        "TriggerHalfChargedMulticast",
+        "EnableCircularBoard",
+        "EnableLagBurst"
     };
 
     public static readonly IReadOnlySet<string> AllowedParamTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)

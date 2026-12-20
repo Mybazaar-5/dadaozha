@@ -1011,7 +1011,8 @@ namespace BazaarPerfPreloader
                         if (i + 1 < insList.Count && (insList[i + 1].OpCode == OpCodes.Brtrue || insList[i + 1].OpCode == OpCodes.Brtrue_S))
                         {
                             var brTarget = insList[i + 1].Operand as Instruction;
-                            for (int j = i + 2; j < Math.Min(insList.Count, i + 10); j++)
+                            // 兼容 S20 原版与 S21 PTR（新增 && GemController != null 判空使 InitializeGems 后移约 5 条 IL）
+                            for (int j = i + 2; j < Math.Min(insList.Count, i + 20); j++)
                             {
                                 if (insList[j] == brTarget) break;
                                 if (insList[j].Operand is MethodReference mr2 && mr2.Name == "InitializeGems")

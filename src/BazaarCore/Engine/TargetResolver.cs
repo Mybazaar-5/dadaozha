@@ -1276,7 +1276,7 @@ public static class TargetResolver
                 var nl = grid.GetLeftNeighbor(origin, includeDestroyed: true);
                 if (nl != null && IsEligibleCard(nl, includeDestroyed, includeDisabled)) dest.Add(nl);
                 var nr = grid.GetRightNeighbor(origin, includeDestroyed: true);
-                if (nr != null && IsEligibleCard(nr, includeDestroyed, includeDisabled)) dest.Add(nr);
+                if (nr != null && !ReferenceEquals(nr, nl) && IsEligibleCard(nr, includeDestroyed, includeDisabled)) dest.Add(nr);
                 break;
             }
         }

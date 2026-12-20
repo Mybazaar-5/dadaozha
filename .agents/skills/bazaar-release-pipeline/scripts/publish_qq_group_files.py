@@ -17,6 +17,8 @@ import json
 import shlex
 import subprocess
 import sys
+import time
+import urllib.request
 import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
@@ -132,6 +134,57 @@ def validate_pc_release_zip_for_qq_group(win_zip_path: Path, ver: str = "") -> N
     )
 
 
+def validate_oss_release_published(repo_root: Path, ver: str, channel: str = "stable") -> None:
+    """
+    发群前阿里云 OSS 硬门禁（机械防漏锁）：
+    只要本机存在 tools/oss.local.json（已配置在线更新 OSS），在向 QQ 群直发双包前强制核验
+    线上 {publicBaseUrl}/public/releases/{channel}/latest.json 的 version == ver，
+    彻底杜绝“发完群包和公告却忘了推阿里云 OSS 导致大厅检查更新看不到新版”的事故。
+    """
+    oss_cfg_path = repo_root / "tools" / "oss.local.json"
+    if not oss_cfg_path.is_file():
+        return
+    try:
+        oss_cfg = json.loads(oss_cfg_path.read_text(encoding="utf-8-sig"))
+    except Exception as ex:
+        raise RuntimeError(f"[GATE BLOCK] 读取 tools/oss.local.json 失败: {ex}") from ex
+
+    public_base = str(oss_cfg.get("publicBaseUrl") or "").strip().rstrip("/")
+    if not public_base:
+        bucket = str(oss_cfg.get("bucket") or "").strip()
+        endpoint = str(oss_cfg.get("endpoint") or "").strip().removeprefix("https://").removeprefix("http://").strip("/")
+        if bucket and endpoint:
+            public_base = f"https://{bucket}.{endpoint}"
+    if not public_base:
+        return
+
+    manifest_url = f"{public_base}/public/releases/{channel}/latest.json?ts={int(time.time())}"
+    try:
+        req = urllib.request.Request(manifest_url, headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8-sig"))
+    except Exception as ex:
+        raise RuntimeError(
+            f"[GATE BLOCK] 无法核验阿里云 OSS 线上最新清单（{manifest_url}）: {ex}\n"
+            f"请先完成阿里云 OSS 增量发布：\n"
+            f"  python -u tools/publish_oss.py --version {ver} --channel {channel} --notes \"<更新摘要>\""
+        ) from ex
+
+    live_ver = normalize_version(str(payload.get("version") or "")) if payload.get("version") else ""
+    if live_ver != ver:
+        raise RuntimeError(
+            f"[GATE BLOCK] 阿里云 OSS 线上版本仍为 v{live_ver or '未知'}，尚未发布目标版本 v{ver}！\n"
+            f"严禁在未推阿里云 OSS 的情况下直接发 QQ 群包（否则玩家大厅点「检查更新」看不到新版）。\n"
+            f"请先执行：\n"
+            f"  python -u tools/publish_oss.py --version {ver} --channel {channel} --notes \"<更新摘要>\""
+        )
+
+    print(
+        f"[GATE PASS] 阿里云 OSS 在线更新硬校验通过（线上 {channel}/latest.json 已为 v{live_ver}）",
+        flush=True,
+    )
+
+
 def resolve_default_artifacts(repo_root: Path, ver: str) -> tuple[Path, Path]:
     rel_dir = repo_root / "dist" / f"release-v{ver}"
     apk_candidates = [
@@ -152,6 +205,8 @@ def main() -> int:
     ap.add_argument("--win-zip", default="", help="可选：显式指定 PC 完整 ZIP 本地路径")
     ap.add_argument("--skip-apk", action="store_true", help="仅发送 PC 完整包")
     ap.add_argument("--skip-win", action="store_true", help="仅发送安卓 Lite APK")
+    ap.add_argument("--skip-oss-check", action="store_true", help="紧急跳过发群前阿里云 OSS 线上版本硬校验")
+    ap.add_argument("--oss-channel", default="stable", help="校验阿里云 OSS 清单渠道（默认 stable）")
     ap.add_argument("--bot-root", default="/opt/bazaar-group-bot", help="云端群机器人安装根目录")
     args = ap.parse_args()
 
@@ -171,6 +226,8 @@ def main() -> int:
     sender_script = f"{bot_root}/deploy/send_outbound_with_progress.py"
 
     repo_root = find_repo_root()
+    if not args.skip_oss_check:
+        validate_oss_release_published(repo_root, ver, channel=args.oss_channel)
     default_apk, default_win = resolve_default_artifacts(repo_root, ver)
 
     queue: list[tuple[Path, str, str]] = []

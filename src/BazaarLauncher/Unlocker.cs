@@ -60,6 +60,9 @@ internal static class Unlocker
     private static MethodInfo _cmRebuildEquippedMethod;
     private static MethodInfo _cmLoadItemAsyncMethod;
     private static MethodInfo _cmGetCollectibleItemIdMethod;
+    private static MethodInfo _cmLegacyGetHeroLoadoutMethod;
+    private static MethodInfo _cmPtrEquippedLoadoutItemMethod;
+    private static object _cmPtrEquippedHeroSkinsEnumVal;
     private static FieldInfo _saleItemAssetDataField;
     private static PropertyInfo _saleItemAssetDataProp;
     private static FieldInfo _skinEditActiveGoField;
@@ -241,6 +244,7 @@ internal static class Unlocker
 
         patched += PatchHero8RuntimeFallbacks(patcher);
         patched += PatchLazyCollectionLoading(patcher);
+        Modules.BazaarSdkV2Bridge.Apply(patcher);
 
         BazaarLauncherPlugin.Log?.LogInfo($"Unlocker: 已安全安装 {patched} 个全解锁与懒加载补丁");
     }
@@ -269,55 +273,58 @@ internal static class Unlocker
         var cmType = AccessTools.TypeByName("TheBazaar.CollectionManager");
         if (cmType == null) return 0;
 
-        _cmIsLoadingField = AccessTools.Field(cmType, "isLoading");
-        _cmLoadCtsField = AccessTools.Field(cmType, "_collectionLoadCts");
-        _cmSaleMapField = AccessTools.Field(cmType, "_guidSaleItemMap");
-        _cmUnavailableField = AccessTools.Field(cmType, "_unavailableItemIds");
-        _cmOwnedIdsField = AccessTools.Field(cmType, "_ownedItemIds");
-        _cmDisplayItemsField = AccessTools.Field(cmType, "_displayItems");
-        _cmDisplayHeroesField = AccessTools.Field(cmType, "_displayHeroes");
-        _cmCollectionItemIdsField = AccessTools.Field(cmType, "_collectionItemIds");
+        // 旧版正式服 (v1.0.13269) CollectionManager 内部懒加载字段与方法（S21 PTR 已重构至 Bazaar.Sdk，走跨版本条件反射与补丁）
+        _cmIsLoadingField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "isLoading");
+        _cmLoadCtsField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_collectionLoadCts");
+        _cmSaleMapField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_guidSaleItemMap");
+        _cmUnavailableField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_unavailableItemIds");
+        _cmOwnedIdsField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_ownedItemIds");
+        _cmDisplayItemsField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_displayItems");
+        _cmDisplayHeroesField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_displayHeroes");
+        _cmCollectionItemIdsField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_collectionItemIds");
         _cmCompleteCollectionItemMethod = AccessTools.Method(cmType, "CompleteCollectionItem", new[] { typeof(string) });
         _cmRebuildEquippedMethod = AccessTools.Method(cmType, "RebuildEquippedCards");
         _cmLoadItemAsyncMethod = AccessTools.Method(cmType, "LoadCollectionItemAsync", new[] { typeof(string), typeof(CancellationToken) });
         _cmGetCollectibleItemIdMethod = AccessTools.Method(cmType, "GetCollectibleItemId", new[] { typeof(string) });
+        _cmLegacyGetHeroLoadoutMethod = AccessTools.Method(cmType, "GetHeroLoadout", new[] { typeof(EHero) });
+        EnsurePtrEquippedLoadoutItemResolved(cmType);
         // 原版 BazaarSaleItem.AssetData 为结构体字段（非 Property），保留 Property 兼容回退
         _saleItemAssetDataField = AccessTools.Field(typeof(BazaarSaleItem), "AssetData");
         _saleItemAssetDataProp = AccessTools.Property(typeof(BazaarSaleItem), "AssetData");
         _skinEditActiveGoField = AccessTools.Field(typeof(SkinEditComponent), "_activeGameObject");
 
         // 问题 #4 防线 1：在 PrepareDisplayItems 阶段将非可穿戴内部形态皮肤（如 Karnok Beast Form / Skin_KAR_01_Creature）
-        // 标记为不可用并从展示列表剔除，使其不会出现在藏品列表、不会触发预加载、不会被随机配装抽中，且不破坏 RefreshCollectionIfChanged 的 _ownedItemIds 集合比对。
-        if (patcher.TryPatch(
+        // 标记为不可用并从展示列表剔除（旧版正式服生效；S21 PTR 由 CreateDisplayItem 条件补丁 + 服务端目录过滤共同兜底）
+        if (Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
                 cmType,
                 "PrepareDisplayItems",
                 Type.EmptyTypes,
                 postfix: AccessTools.Method(typeof(Unlocker), nameof(PrepareDisplayItemsPostfix)),
-                optional: true,
                 label: "CollectionManager.PrepareDisplayItems"))
         {
             count++;
         }
 
-        // 问题 #4 防线 2：在藏品落入 _heroSkins / _guidSaleItemMap 前二次校验资产结构，拦截任何运行时发现的异常形态皮肤
-        if (patcher.TryPatch(
+        // 问题 #4 防线 2：在藏品落入 _heroSkins / _guidSaleItemMap 前二次校验资产结构（旧版正式服）
+        if (Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
                 cmType,
                 "AddCollectibleToCollection",
                 new[] { typeof(BazaarSaleItem) },
                 prefix: AccessTools.Method(typeof(Unlocker), nameof(AddCollectibleToCollectionPrefix)),
-                optional: true,
                 label: "CollectionManager.AddCollectibleToCollection"))
         {
             count++;
         }
 
         // 问题 #4 防线 3：清洗本地/历史遗留 HeroLoadout 与 CollectionLoadout 中已误穿的异常皮肤，自动回退默认皮肤
-        if (patcher.TryPatch(
+        if (Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
                 cmType,
                 "SanitizeHeroLoadout",
                 new[] { typeof(BazaarHeroLoadout) },
                 postfix: AccessTools.Method(typeof(Unlocker), nameof(SanitizeHeroLoadoutPostfix)),
-                optional: true,
                 label: "CollectionManager.SanitizeHeroLoadout"))
         {
             count++;
@@ -347,7 +354,8 @@ internal static class Unlocker
             count++;
         }
 
-        if (patcher.TryPatch(
+        if (Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
                 cmType,
                 "LoadRemainingCollectionAsync",
                 new[] { typeof(Task), typeof(string[]), typeof(CancellationToken) },
@@ -357,16 +365,19 @@ internal static class Unlocker
             count++;
         }
 
-        if (patcher.TryPatch(
+        if (Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
                 cmType,
                 "RetryMissingCollectionItemsAsync",
+                parameterTypes: null,
                 prefix: AccessTools.Method(typeof(Unlocker), nameof(RetryMissingCollectionItemsPrefix)),
                 label: "CollectionManager.RetryMissingCollectionItemsAsync"))
         {
             count++;
         }
 
-        if (patcher.TryPatch(
+        if (Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
                 cmType,
                 "WaitForCollectionItemAsync",
                 new[] { typeof(string), typeof(CancellationToken) },
@@ -833,26 +844,107 @@ internal static class Unlocker
         catch { }
     }
 
+    private static void EnsurePtrEquippedLoadoutItemResolved(Type cmType)
+    {
+        if (_cmPtrEquippedLoadoutItemMethod != null && _cmPtrEquippedHeroSkinsEnumVal != null) return;
+        if (cmType == null) return;
+
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
+        foreach (var m in cmType.GetMethods(flags))
+        {
+            if (m.Name != "EquippedLoadoutItem") continue;
+            var ps = m.GetParameters();
+            if (ps.Length != 2 || ps[0].ParameterType != typeof(EHero) || !ps[1].ParameterType.IsEnum) continue;
+
+            object enumVal = null;
+            try { enumVal = Enum.Parse(ps[1].ParameterType, "HeroSkins", ignoreCase: true); }
+            catch
+            {
+                try { enumVal = Enum.Parse(ps[1].ParameterType, "HeroSkin", ignoreCase: true); }
+                catch { }
+            }
+            if (enumVal != null)
+            {
+                _cmPtrEquippedLoadoutItemMethod = m;
+                _cmPtrEquippedHeroSkinsEnumVal = enumVal;
+                return;
+            }
+        }
+    }
+
+    private static string TryResolveEquippedHeroSkinIdDualVersion(CollectionManager cm, EHero hero)
+    {
+        if (IsDeadUnityObj(cm)) return null;
+
+        // 1) 旧版正式服 (v1.0.13269)：CollectionManager.GetHeroLoadout(EHero) -> BazaarHeroLoadout.heroSkinId
+        _cmLegacyGetHeroLoadoutMethod ??= AccessTools.Method(typeof(CollectionManager), "GetHeroLoadout", new[] { typeof(EHero) });
+        if (_cmLegacyGetHeroLoadoutMethod != null)
+        {
+            try
+            {
+                object loadoutObj = _cmLegacyGetHeroLoadoutMethod.Invoke(cm, new object[] { hero });
+                if (loadoutObj is BazaarHeroLoadout heroLoadout && !string.IsNullOrWhiteSpace(heroLoadout.heroSkinId))
+                {
+                    return heroLoadout.heroSkinId;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // 2) S21 PTR (v1.0.13631+)：CollectionManager.EquippedLoadoutItem(EHero, ECollectionType.HeroSkins) -> Collectible.SourceId
+        //    纯反射按参数形态解析枚举，避免对不同版本间变动的 BazaarInventoryTypes 命名空间产生编译期硬依赖
+        EnsurePtrEquippedLoadoutItemResolved(typeof(CollectionManager));
+        if (_cmPtrEquippedLoadoutItemMethod != null && _cmPtrEquippedHeroSkinsEnumVal != null)
+        {
+            try
+            {
+                object target = _cmPtrEquippedLoadoutItemMethod.IsStatic ? null : cm;
+                object collectibleObj = _cmPtrEquippedLoadoutItemMethod.Invoke(
+                    target,
+                    new object[] { hero, _cmPtrEquippedHeroSkinsEnumVal });
+                if (collectibleObj != null)
+                {
+                    object srcIdObj = GameInspector.GetMember(collectibleObj, "SourceId");
+                    if (srcIdObj is Guid g && g != Guid.Empty)
+                    {
+                        return g.ToString("N");
+                    }
+                    string s = srcIdObj?.ToString();
+                    if (!string.IsNullOrWhiteSpace(s)) return s;
+                }
+            }
+            catch { }
+        }
+
+        return null;
+    }
+
     private static async Task<SkinAssetDataSO> SafeGetEquippedHeroSkinAsync(CollectionManager cm, EHero hero)
     {
         try
         {
             if (IsDeadUnityObj(cm)) return null;
-            BazaarHeroLoadout heroLoadout = cm.GetHeroLoadout(hero);
-            if (heroLoadout == null || string.IsNullOrWhiteSpace(heroLoadout.heroSkinId))
+            string heroSkinId = TryResolveEquippedHeroSkinIdDualVersion(cm, hero);
+            if (string.IsNullOrWhiteSpace(heroSkinId))
             {
                 return SafeGetDefaultHeroSkin(cm, hero);
             }
 
-            if (IsNonEquippableHeroSkinId(heroLoadout.heroSkinId))
+            if (IsNonEquippableHeroSkinId(heroSkinId))
             {
                 LogHeroSkinFallbackOnce(
-                    $"blocked_equipped:{hero}:{heroLoadout.heroSkinId}",
-                    $"[Unlocker] GetEquippedHeroSkin({hero}) 拦截非可穿戴变身皮肤 ({heroLoadout.heroSkinId})，已回退默认皮肤");
+                    $"blocked_equipped:{hero}:{heroSkinId}",
+                    $"[Unlocker] GetEquippedHeroSkin({hero}) 拦截非可穿戴变身皮肤 ({heroSkinId})，已回退默认皮肤");
                 return SafeGetDefaultHeroSkin(cm, hero);
             }
 
-            string collectibleItemId = ResolveCollectibleItemIdSafe(cm, heroLoadout.heroSkinId);
+            string collectibleItemId = ResolveCollectibleItemIdSafe(cm, heroSkinId);
+            if (string.IsNullOrWhiteSpace(collectibleItemId))
+            {
+                // PTR 下 EquippedLoadoutItem 直接返回 SourceId 地址，无需查 _guidSaleItemMap
+                collectibleItemId = FixGuidNamingSafe(heroSkinId);
+            }
             if (string.IsNullOrWhiteSpace(collectibleItemId) || IsNonEquippableHeroSkinId(collectibleItemId))
             {
                 return SafeGetDefaultHeroSkin(cm, hero);
@@ -1379,7 +1471,8 @@ internal static class Unlocker
                 MethodInfo salePrefix = (ps.Length > 1 && ps[1].ParameterType == typeof(EHero))
                     ? AccessTools.Method(typeof(Unlocker), nameof(CollectionManagerGetDefaultSaleItemByEnumPrefix))
                     : AccessTools.Method(typeof(Unlocker), nameof(CollectionManagerGetDefaultSaleItemPrefix));
-                if (patcher.TryPatchMethod(
+                if (Modules.BazaarSdkV2Bridge.PatchConditionalMethodBase(
+                        patcher,
                         getDefaultSaleItemMethod,
                         prefix: salePrefix,
                         label: "CollectionManager.GetDefaultCollectibleSaleItem"))

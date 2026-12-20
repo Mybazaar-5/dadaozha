@@ -321,11 +321,12 @@ internal static partial class CompatAuditPatch
                 }
 
                 // 3. SpawnCards：Resume 期间强制走技能快照批量 Initialize，并挂载 Finalizer 兜底清理 skillsForPlayerPresentation 与 IsUpdatingSkillBoard (P1-11)
+                //    兼容正式服 6 参与 S21 PTR 7 参重载（第 7 参为 bool deferToNextFrame = true）
                 foreach (var m in bmType.GetMethods(instFlags))
                 {
                     if (m.Name != "SpawnCards") continue;
                     var ps = m.GetParameters();
-                    if (ps.Length == 6 && ps[5].ParameterType == typeof(bool))
+                    if (ps.Length >= 6 && ps[5].ParameterType == typeof(bool))
                     {
                         _bmSpawnCardsMethod = m;
                         patcher.TryPatchMethod(m,
@@ -2975,7 +2976,7 @@ internal static partial class CompatAuditPatch
         try
         {
             var ps = _bmSpawnCardsMethod.GetParameters();
-            if (ps.Length != 6 || !ps[0].ParameterType.IsGenericType) return null;
+            if (ps.Length < 6 || !ps[0].ParameterType.IsGenericType) return null;
             var elemType = ps[0].ParameterType.GetGenericArguments()[0];
             var typedList = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(elemType));
             for (int i = 0; i < cards.Count; i++)
@@ -2985,7 +2986,21 @@ internal static partial class CompatAuditPatch
             }
             if (typedList.Count == 0) return null;
 
-            return _bmSpawnCardsMethod.Invoke(bm, new object[] { typedList, false, false, true, true, rebuildSkills }) as Task;
+            var invokeArgs = new object[ps.Length];
+            invokeArgs[0] = typedList;
+            invokeArgs[1] = false;
+            invokeArgs[2] = false;
+            invokeArgs[3] = true;
+            invokeArgs[4] = true;
+            invokeArgs[5] = rebuildSkills;
+            for (int i = 6; i < ps.Length; i++)
+            {
+                invokeArgs[i] = ps[i].HasDefaultValue
+                    ? ps[i].DefaultValue
+                    : (ps[i].ParameterType == typeof(bool) ? (object)true : null);
+            }
+
+            return _bmSpawnCardsMethod.Invoke(bm, invokeArgs) as Task;
         }
         catch (Exception ex)
         {
@@ -3970,13 +3985,19 @@ internal static partial class CompatAuditPatch
                     label: "Wave173.Bug01.AssetLoader.InstantiateUICardAsync(TCardInstance)");
             }
 
-            // 1b. Bug-01：AssetLoader.GenerateUICard(Transform, CancellationToken, TCardBase)
+            // 1b. Bug-01：AssetLoader.GenerateUICard（兼容正式服 3 参与 S21 PTR 4 参重载）
             var genUiCard = alType.GetMethod(
                 "GenerateUICard",
                 anyInst,
                 null,
                 new[] { typeof(Transform), typeof(CancellationToken), typeof(TCardBase) },
-                null);
+                null)
+                ?? alType.GetMethod(
+                    "GenerateUICard",
+                    anyInst,
+                    null,
+                    new[] { typeof(Transform), typeof(CancellationToken), typeof(TCardBase), typeof(TCardInstance) },
+                    null);
             if (genUiCard != null)
             {
                 patcher.TryPatchMethod(

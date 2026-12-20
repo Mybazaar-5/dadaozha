@@ -3,6 +3,13 @@ using BazaarCore.Models;
 
 namespace BazaarCore.Data;
 
+/// <summary>S21+ 官方 GameData.db day_hours 表行结构（按遭遇集与天数定义每小时可选遭遇卡池）。</summary>
+public sealed record DayHourPoolEntry(
+    string Id,
+    string SetId,
+    int Day,
+    IReadOnlyList<string> CardIds);
+
 /// <summary>
 /// 内存中已索引的只读全量游戏数据库，供战斗、构筑与大厅逻辑毫秒级检索；
 /// 提供多维只读索引（ItemsByHero / SkillsByHero / LevelUpsByLevel / AlwaysSpawnable*）以及不可变 Mod Overlay 合并副本能力。
@@ -30,8 +37,12 @@ public sealed class GameDataRepository
     public IReadOnlyList<ChallengeTemplate> ActiveWeeklyChallenges { get; }
     /// <summary>collectibles 整表 1,644 条藏品完整只读索引（含 Rarity/IsFoundInChests/InStore/SeasonId）。</summary>
     public IReadOnlyDictionary<string, CollectibleTemplate> CollectiblesById { get; }
-    /// <summary>seasons 整表 21 个赛季完整只读索引（Id 1..21）。</summary>
+    /// <summary>seasons 整表 21+ 个赛季完整只读索引（Id 1..22+）。</summary>
     public IReadOnlyDictionary<int, SeasonTemplate> SeasonsById { get; }
+    /// <summary>S21+ 官方 day_hours 表按 Id 索引的只读每小时遭遇卡池（S20 库自动为空）。</summary>
+    public IReadOnlyDictionary<string, DayHourPoolEntry> DayHoursById { get; }
+    /// <summary>S21+ 官方 day_hours 表按 (SetId, Day) 分桶的只读索引。</summary>
+    public IReadOnlyDictionary<(string SetId, int Day), IReadOnlyList<DayHourPoolEntry>> DayHoursBySetAndDay { get; }
     public IReadOnlySet<string> ObservedRuleTypes { get; }
     public IReadOnlySet<string> UnknownRuleTypes { get; }
 
@@ -84,7 +95,8 @@ public sealed class GameDataRepository
         Dictionary<string, ChallengeTemplate>? challenges = null,
         Dictionary<string, CollectibleTemplate>? collectibles = null,
         Dictionary<int, SeasonTemplate>? seasons = null,
-        Dictionary<string, TooltipSymbolTemplate>? tooltipSymbols = null)
+        Dictionary<string, TooltipSymbolTemplate>? tooltipSymbols = null,
+        Dictionary<string, DayHourPoolEntry>? dayHours = null)
     {
         SourceZipPath = sourceZipPath;
         SourceDataPath = string.IsNullOrEmpty(sourceDataPath) ? sourceZipPath : sourceDataPath;
@@ -127,6 +139,22 @@ public sealed class GameDataRepository
 
         CollectiblesById = collectibles ?? new Dictionary<string, CollectibleTemplate>(StringComparer.OrdinalIgnoreCase);
         SeasonsById = seasons ?? new Dictionary<int, SeasonTemplate>();
+        var dayHourMap = dayHours ?? new Dictionary<string, DayHourPoolEntry>(StringComparer.OrdinalIgnoreCase);
+        DayHoursById = dayHourMap;
+        var dayHoursGrouped = new Dictionary<(string SetId, int Day), List<DayHourPoolEntry>>();
+        foreach (var dh in dayHourMap.Values)
+        {
+            var key = (dh.SetId.ToLowerInvariant(), dh.Day);
+            if (!dayHoursGrouped.TryGetValue(key, out var bucket))
+            {
+                bucket = new List<DayHourPoolEntry>();
+                dayHoursGrouped[key] = bucket;
+            }
+            bucket.Add(dh);
+        }
+        DayHoursBySetAndDay = dayHoursGrouped.ToDictionary(
+            kv => kv.Key,
+            kv => (IReadOnlyList<DayHourPoolEntry>)kv.Value);
 
         ObservedRuleTypes = observedRuleTypes;
         UnknownRuleTypes = unknownRuleTypes;
@@ -385,7 +413,8 @@ public sealed class GameDataRepository
             new Dictionary<string, ChallengeTemplate>(ChallengesById, StringComparer.OrdinalIgnoreCase),
             new Dictionary<string, CollectibleTemplate>(CollectiblesById, StringComparer.OrdinalIgnoreCase),
             new Dictionary<int, SeasonTemplate>(SeasonsById),
-            new Dictionary<string, TooltipSymbolTemplate>(TooltipSymbolsById, StringComparer.OrdinalIgnoreCase));
+            new Dictionary<string, TooltipSymbolTemplate>(TooltipSymbolsById, StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, DayHourPoolEntry>(DayHoursById, StringComparer.OrdinalIgnoreCase));
     }
 
     /// <summary>

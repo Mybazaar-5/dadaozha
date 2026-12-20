@@ -117,6 +117,12 @@ internal static class NameAuth
                 _currentUsername = fromCache;
                 return fromCache;
             }
+            if (Modules.BazaarSdkV2Bridge.TryReadCurrentSession(out _, out string sdkUser, out _)
+                && !string.IsNullOrWhiteSpace(sdkUser))
+            {
+                _currentUsername = sdkUser;
+                return sdkUser;
+            }
             return PlayerIdentity.ResolveName();
         }
     }
@@ -561,11 +567,54 @@ internal static class NameAuth
         {
             EnsureNativeAuthHandles();
             object gi = _getGameInstance?.Invoke();
-            if (gi == null) return null;
-            object provider = _getAccessTokenProvider?.Invoke(gi);
-            return provider != null ? GameInspector.GetMember(provider, "AccessToken")?.ToString() : null;
+            if (gi != null)
+            {
+                object provider = _getAccessTokenProvider?.Invoke(gi);
+                string legacyTok = provider != null ? GameInspector.GetMember(provider, "AccessToken")?.ToString() : null;
+                if (!string.IsNullOrWhiteSpace(legacyTok))
+                {
+                    return legacyTok;
+                }
+            }
+
+            if (Modules.BazaarSdkV2Bridge.TryReadCurrentSession(out string sdkTok, out _, out _)
+                && !string.IsNullOrWhiteSpace(sdkTok))
+            {
+                return sdkTok;
+            }
+            return null;
         }
         catch { return null; }
+    }
+
+    /// <summary>
+    /// S21 PTR Bazaar.Sdk V2 登录/刷新回调入口：同步 AccessToken 与玩家名，并触发自建服 GUID AccountId 拉取、
+    /// AuthSucceededEvent 广播与 Mod/词典后台增量同步。
+    /// </summary>
+    internal static void SyncFromSdkV2(string accessToken, string username)
+    {
+        if (string.IsNullOrWhiteSpace(accessToken)) return;
+
+        _currentAccessToken = accessToken;
+        if (!string.IsNullOrWhiteSpace(username))
+        {
+            _currentUsername = username;
+        }
+        _ignoreGameCachedAuthUntilRelogin = false;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await EnsureAccountIdentityAsync(HttpClientHub.ShutdownToken).ConfigureAwait(false);
+                NotifyAuthSucceeded(_currentAccountId, _currentUsername);
+                ModContentSyncClient.Instance.TriggerFullSyncInBackground(forceDownload: false);
+            }
+            catch (Exception ex)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning("[NameAuth] SyncFromSdkV2 后台身份同步异常: " + ex.Message);
+            }
+        });
     }
 
     internal static void ResetAppliedFlag() => _applied = false;
@@ -575,15 +624,26 @@ internal static class NameAuth
         if (_applied || patcher == null) return;
         _applied = true;
 
-        var steamAuth = AccessTools.TypeByName("TheBazaar.Auth.SteamAuthService");
+        // 优先挂接 S21 PTR Bazaar.Sdk V2 协议桥接（旧正式服上自动跳过）
+        Modules.BazaarSdkV2Bridge.Apply(patcher);
+
+        // 旧版正式服 (v1.0.13269) 使用 TheBazaar.Auth.SteamAuthService；S21 PTR 已全面迁移至 Bazaar.Sdk + AccountSessionCoordinator
+        var steamAuth = GameInspector.FindTypeSafe("TheBazaar.Auth.SteamAuthService");
         if (steamAuth == null)
         {
-            BazaarLauncherPlugin.Log?.LogError("NameAuth: 未找到 SteamAuthService");
+            if (Modules.BazaarSdkV2Bridge.IsSdkV2Present)
+            {
+                BazaarLauncherPlugin.Log?.LogInfo("NameAuth: S21 PTR 环境已启用 Bazaar.Sdk V2 身份桥接");
+            }
+            else
+            {
+                BazaarLauncherPlugin.Log?.LogError("NameAuth: 未找到 SteamAuthService");
+            }
             return;
         }
 
-        _cachedAuthResultType = AccessTools.TypeByName("TheBazaar.Auth.AuthResult");
-        _cachedLoginResponseType = AccessTools.TypeByName("BazaarGameShared.TempoNet.Responses.LoginResponse");
+        _cachedAuthResultType = GameInspector.FindTypeSafe("TheBazaar.Auth.AuthResult");
+        _cachedLoginResponseType = GameInspector.FindTypeSafe("BazaarGameShared.TempoNet.Responses.LoginResponse");
 
         var authMethod = AccessTools.Method(steamAuth, "AuthenticateAsync");
         if (authMethod != null)
@@ -601,23 +661,26 @@ internal static class NameAuth
                 _cachedTypedDispatchMethod = open?.MakeGenericMethod(taskPayloadType);
             }
 
-            patcher.TryPatchMethod(
+            Modules.BazaarSdkV2Bridge.PatchConditionalMethodBase(
+                patcher,
                 authMethod,
                 prefix: AccessTools.Method(typeof(NameAuth), nameof(AuthenticatePrefix)),
                 label: "SteamAuthService.AuthenticateAsync");
         }
 
-        patcher.TryPatchPropertyGetter(
+        Modules.BazaarSdkV2Bridge.PatchConditionalPropertyGetter(
+            patcher,
             "TheBazaar.Auth.SteamAuthService",
             "RequiresEmailVerification",
             prefix: AccessTools.Method(typeof(NameAuth), nameof(ReturnFalse)),
-            optional: true);
+            label: "SteamAuthService.get_RequiresEmailVerification");
 
-        patcher.TryPatchPropertyGetter(
+        Modules.BazaarSdkV2Bridge.PatchConditionalPropertyGetter(
+            patcher,
             "TheBazaar.Auth.SteamAuthService",
             "IsAuthenticated",
             prefix: AccessTools.Method(typeof(NameAuth), nameof(ReturnTrue)),
-            optional: true);
+            label: "SteamAuthService.get_IsAuthenticated");
     }
 
     internal static void Apply(Harmony harmony)

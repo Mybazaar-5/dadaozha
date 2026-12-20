@@ -2878,14 +2878,14 @@ internal static partial class CompatAuditPatch
                         optional: true,
                         label: "Compat.GameSim.RunConfigurationCache.Update");
                 }
-                var rcHttpM = AccessTools.Method(runCfgCacheType, "UpdateFromHttpClient");
-                if (rcHttpM != null && !rcHttpM.IsAbstract)
-                {
-                    patcher.TryPatchMethod(rcHttpM,
-                        postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(OnRunConfigUpdateFromHttpClientPostfix)),
-                        optional: true,
-                        label: "Compat.GameSim.RunConfigurationCache.UpdateFromHttpClient");
-                }
+                // 旧版正式服存在 RunConfigurationCache.UpdateFromHttpClient；S21 PTR 已移除该方法，走跨版本条件补丁
+                Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                    patcher,
+                    runCfgCacheType,
+                    "UpdateFromHttpClient",
+                    parameterTypes: null,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(OnRunConfigUpdateFromHttpClientPostfix)),
+                    label: "Compat.GameSim.RunConfigurationCache.UpdateFromHttpClient");
             }
 
             var winCounterType = AccessTools.TypeByName("TheBazaar.UI.Tournaments.TournamentWinCounterController");

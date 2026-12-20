@@ -1801,6 +1801,8 @@ public sealed class AccountStore : IDisposable
             if (rewardChests > 0)
             {
                 stats.ChestsEarned += rewardChests;
+                // G-12（#5754）：完赛奖励宝箱同步入账到账号可开宝箱余额，确保 post-run / /api/Chests/unopened 计数实时一致
+                acc.UnopenedChestCount = Math.Max(0, acc.UnopenedChestCount + rewardChests);
             }
             if (wonRun)
             {

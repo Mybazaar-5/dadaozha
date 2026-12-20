@@ -3623,7 +3623,8 @@ internal sealed class HistoricalCompendiumView : IDisposable
 
             MethodInfo getSmallImgMethod = heroMgrType?.GetMethod("GetHeroSmallImage", new[] { typeof(EHero) });
             MethodInfo getHeroColorMethod = heroMgrType?.GetMethod("GetHeroColor", new[] { typeof(EHero) });
-            FieldInfo smallDictField = heroMgrType != null ? AccessTools.Field(heroMgrType, "_smallHeroSprites") : null;
+            // S20 旧版缓存字典（S21 PTR 中 HeroManager 已移除 _smallHeroSprites，改由 _heroDataObjects + GetHeroSmallImage 提供）
+            FieldInfo smallDictField = FindOptionalLegacyField(heroMgrType, "_smallHeroSprites");
             FieldInfo heroDataArrField = heroMgrType != null ? AccessTools.Field(heroMgrType, "_heroDataObjects") : null;
 
             if (heroMgr != null && smallDictField?.GetValue(heroMgr) is Dictionary<EHero, Sprite> cachedDict)
@@ -4126,5 +4127,19 @@ internal sealed class HistoricalCompendiumView : IDisposable
     {
         if (sprite != null) { try { UnityEngine.Object.Destroy(sprite); } catch { } sprite = null; }
         if (tex != null) { try { UnityEngine.Object.Destroy(tex); } catch { } tex = null; }
+    }
+
+    private static FieldInfo FindOptionalLegacyField(Type t, string fieldName)
+    {
+        if (t == null || string.IsNullOrEmpty(fieldName)) return null;
+        for (Type cur = t; cur != null; cur = cur.BaseType)
+        {
+            foreach (var fi in cur.GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                if (string.Equals(fi.Name, fieldName, StringComparison.Ordinal))
+                    return fi;
+            }
+        }
+        return null;
     }
 }

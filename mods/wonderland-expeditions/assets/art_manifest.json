@@ -1,0 +1,74 @@
+{
+  "assets/enc_yellow_fog_gate.png": {
+    "sha256": "17502debacd09e7881de23d641f3b56b8880a5cb500fd8f2778aba01daaccbd1",
+    "width": 512,
+    "height": 512,
+    "bytes": 414623
+  },
+  "assets/enc_time_archive.png": {
+    "sha256": "85ce132402fc88ec56172c3f6d790e4499d0847c03c8b32b7802ee0a69a39967",
+    "width": 512,
+    "height": 512,
+    "bytes": 489140
+  },
+  "assets/enc_graft_lab.png": {
+    "sha256": "bba43e7c774440105b3c86ab9bb6ac33ee46c8fd85f46b9f58b0a75cd0fa5964",
+    "width": 512,
+    "height": 512,
+    "bytes": 477666
+  },
+  "assets/enc_4d_stash.png": {
+    "sha256": "2c42b4272715595f470ef6adb341de8b63e73014cc85cd7b48488bd0c54021cb",
+    "width": 512,
+    "height": 512,
+    "bytes": 504748
+  },
+  "assets/item_ouroboros_ring.png": {
+    "sha256": "ec1135afccf950792f66e0009c880d7529a99f472fdbe7f8733810ae0820831f",
+    "width": 512,
+    "height": 1024,
+    "bytes": 843033
+  },
+  "assets/item_lag_burst_box.png": {
+    "sha256": "7cbe81389e340a2b7ba309003d144bca7e4e229aac823ed5408f4198a12ed64c",
+    "width": 512,
+    "height": 512,
+    "bytes": 412363
+  },
+  "assets/item_ghost_echo.png": {
+    "sha256": "acca919b8b72da27a553d2a7d84bf586e95bcc9bdd407aa938dfd8d7f8e184d4",
+    "width": 512,
+    "height": 1024,
+    "bytes": 726264
+  },
+  "assets/item_version_anchor.png": {
+    "sha256": "d3f97853fa72a6a32ef2fe68e0043f9ba4d2fc9a7e52b1af2cdf053e7ae1eef3",
+    "width": 512,
+    "height": 1024,
+    "bytes": 683513
+  },
+  "assets/item_time_hourglass.png": {
+    "sha256": "dc307d76c557438899d7f62db562611c3222c4599dcb9a09238a10ed83888a2f",
+    "width": 512,
+    "height": 1024,
+    "bytes": 766754
+  },
+  "assets/item_stash_nexus.png": {
+    "sha256": "82fe9f068102af86719684e0019d668a333d3dfffd997fb6e0e4d90e93c8d26f",
+    "width": 512,
+    "height": 1024,
+    "bytes": 800907
+  },
+  "assets/item_collapse_singularity.png": {
+    "sha256": "71e417d088942d8b1961d2360311e16db264fa39ee82fee8605cca5e3a891ded",
+    "width": 512,
+    "height": 512,
+    "bytes": 417192
+  },
+  "assets/item_stash_ammo_box.png": {
+    "sha256": "e781ea98de8d396f47379ebc18cdd2a3f7ed56c3fd1cb115ed6483ba9ade59db",
+    "width": 512,
+    "height": 512,
+    "bytes": 393196
+  }
+}

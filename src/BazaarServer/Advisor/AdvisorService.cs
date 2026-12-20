@@ -91,7 +91,13 @@ public sealed class AdvisorCardDto
     public double? FirstCastMs { get; init; }
     public double CastCount { get; init; }
     public double Damage { get; init; }
+    public double Damage15 { get; init; }
+    public double Damage30 { get; init; }
+    public double Damage45 { get; init; }
     public double Defense { get; init; }
+    public double Defense15 { get; init; }
+    public double Defense30 { get; init; }
+    public double Defense45 { get; init; }
     public string TooltipSummary { get; init; } = string.Empty;
 }
 
@@ -3928,7 +3934,7 @@ public sealed class AdvisorService
     // DTO 投影与中文本地化格式化
     // =========================================================================
 
-    private static AdvisorBoardDto BuildBoardDto(BoardAnalysisResult res, GameDataRepository repo, int tooltipHorizonMs)
+    public static AdvisorBoardDto BuildBoardDto(BoardAnalysisResult res, GameDataRepository repo, int tooltipHorizonMs)
     {
         // 建立实例 ID -> 中文化卡名映射，确保单卡名称、因果拓扑边与原生 Tooltip 触发链均为权威中文（兼容社区 Mod）
         var zhNameByInstanceId = new Dictionary<string, string>(res.Cards.Count, StringComparer.Ordinal);
@@ -3964,7 +3970,13 @@ public sealed class AdvisorService
                 FirstCastMs = c.AvgFirstCastMs,
                 CastCount = c.AvgCastCount,
                 Damage = c.AvgDirectDamage,
+                Damage15 = c.Damage15,
+                Damage30 = c.Damage30,
+                Damage45 = c.Damage45,
                 Defense = Math.Round(c.AvgDefenseTotal, 2),
+                Defense15 = c.Defense15,
+                Defense30 = c.Defense30,
+                Defense45 = c.Defense45,
                 TooltipSummary = FormatLocalizedTooltipSummary(c, tooltipHorizonMs, ResolveLocalizedInstanceName),
             });
         }
@@ -4472,7 +4484,18 @@ public sealed class AdvisorService
         return false;
     }
 
-    private static bool TryResolvePlayableMonster(
+    private const string JungleExpeditionGreenheartEncounterId = "d1dc075f-f5d4-4bb7-9655-55591e123941";
+    private const string JungleExpeditionGreenheartMonsterId = "5c185768-3f09-4b9a-87c8-9b8e95d43b5b";
+
+    /// <summary>
+    /// 仅对第 9 天神庙野怪（[Jungle Expedition] Greenheart Guardian）的已核对事件/怪物模板 ID 精确配对做军师识别例外放行，
+    /// 避免被 MonsterPool.IsExcludedDevOrTestMonsterName 中的 "Greenheart" 调试过滤误杀，且不扩大放行范围。
+    /// </summary>
+    private static bool IsAdvisorExemptedTempleGuardian(string? encounterTemplateId, string? monsterTemplateId)
+        => string.Equals(encounterTemplateId, JungleExpeditionGreenheartEncounterId, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(monsterTemplateId, JungleExpeditionGreenheartMonsterId, StringComparison.OrdinalIgnoreCase);
+
+    public static bool TryResolvePlayableMonster(
         string encTemplateId,
         CoreCardTemplate? coreTpl,
         GameDataRepository repo,
@@ -4490,7 +4513,8 @@ public sealed class AdvisorService
 
         if (!repo.MonstersById.TryGetValue(mtId, out var found) || found == null)
             return false;
-        if (MonsterPool.IsExcludedDevOrTestMonsterName(found.InternalName))
+        if (MonsterPool.IsExcludedDevOrTestMonsterName(found.InternalName) &&
+            !IsAdvisorExemptedTempleGuardian(encTemplateId, found.Id))
             return false;
 
         monsterId = found.Id;

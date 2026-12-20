@@ -115,6 +115,22 @@ public sealed class CardTemplate
     [JsonIgnore]
     public string? ModDifficultySlot { get; set; }
 
+    /// <summary>V4 领域舞台视觉效果白名单键列表（如 UpperYellowFog / BlindBoxCards / BoardLockedChains / OpeningLagOverlay / RetroSepiaFilter）。</summary>
+    [JsonPropertyName("stageEffects")]
+    public List<string>? StageEffects { get; set; }
+
+    /// <summary>V4 遭遇专属战斗规则覆写（如 1s 齐爆、Boss 战中换位、池镜像改造、环形棋盘试炼、3s 冷却过半连发）。</summary>
+    [JsonPropertyName("combatRules")]
+    public EncounterCombatRules? CombatRules { get; set; }
+
+    /// <summary>V4 遭遇专属商店规则覆写（如标签盲选、盲盒商店、免费刷新、折扣、直入背包、历史版本预掷、跨英雄比例）。</summary>
+    [JsonPropertyName("shopRules")]
+    public EncounterShopRules? ShopRules { get; set; }
+
+    /// <summary>V4 奇境事件/步骤专属特殊动作原语（12 种白名单之一）。</summary>
+    [JsonPropertyName("specialAction")]
+    public string? SpecialAction { get; set; }
+
     public string DisplayTitle => Localization?.Title?.Text ?? InternalName;
 
     public CardSize CardSize => TierHelper.ParseSize(Size);
@@ -226,6 +242,8 @@ public sealed class AbilityDefinition
     public string? InternalDescription { get; set; }
     public string? TranslationKey { get; set; }
     public VfxConfigData? VFXConfig { get; set; }
+    /// <summary>单场战斗触发次数上限（如历史版本 Clamera [v20.2]、Frozen Secrets、Hard Shell 等限次能力）。</summary>
+    public int? Limit { get; set; }
 }
 
 public sealed class AuraDefinition
@@ -457,4 +475,175 @@ public sealed class SelectionRequirementsRuleNodeConverter : JsonConverter<RuleN
         }
         JsonSerializer.Serialize(writer, value, options);
     }
+}
+
+/// <summary>
+/// V4 奇境探险遭遇专属战斗规则配置（数据驱动透传至 CombatModifiers / CombatSimulator）。
+/// </summary>
+public sealed class EncounterCombatRules
+{
+    /// <summary>开局延迟发包齐爆窗口时长（毫秒，合法范围 0..3000，如 1000）。</summary>
+    [JsonPropertyName("openingLagBurstMs")]
+    public int OpeningLagBurstMs { get; set; }
+
+    /// <summary>开局/周期齐爆窗口内玩家伤害/护盾/灼烧/剧毒增幅百分比（合法范围 0..200，如 45）。</summary>
+    [JsonPropertyName("openingLagPlayerBoostPct")]
+    public double OpeningLagPlayerBoostPct { get; set; }
+
+    /// <summary>Boss 战中每隔多少毫秒随机交换玩家场上 2 件激活物品槽位（合法范围 0..15000，0 表示关闭，如 2000）。</summary>
+    [JsonPropertyName("bossSwapPlayerIntervalMs")]
+    public int BossSwapPlayerIntervalMs { get; set; }
+
+    /// <summary>Boss 每次触发换位时为自身随机 1 件冷却中物品充能的毫秒数（合法范围 0..5000，如 1000）。</summary>
+    [JsonPropertyName("bossSwapChargeMs")]
+    public int BossSwapChargeMs { get; set; }
+
+    /// <summary>池镜像 Boss 拉取天数偏移量（合法范围 -2..3）。</summary>
+    [JsonPropertyName("poolGhostDayOffset")]
+    public int PoolGhostDayOffset { get; set; }
+
+    /// <summary>池镜像 Boss 是否将场上拥有历史版本的卡牌随机切换至历史版本。</summary>
+    [JsonPropertyName("poolGhostRandomizeHistorical")]
+    public bool PoolGhostRandomizeHistorical { get; set; }
+
+    /// <summary>池镜像 Boss 是否将所有上阵物品强制微缩为 Small（1 格）。</summary>
+    [JsonPropertyName("poolGhostShrinkAllToSmall")]
+    public bool PoolGhostShrinkAllToSmall { get; set; }
+
+    /// <summary>池镜像 Boss 是否在战前自动将前两件核心物品执行灵魂缝合。</summary>
+    [JsonPropertyName("poolGhostAutoGraftTopTwo")]
+    public bool PoolGhostAutoGraftTopTwo { get; set; }
+
+    /// <summary>本场战斗是否启用环形棋盘首尾相邻试炼规则。</summary>
+    [JsonPropertyName("circularBoardTrial")]
+    public bool CircularBoardTrial { get; set; }
+
+    /// <summary>每隔多少毫秒随机挑选己方 1 件冷却进度 >= 50% 的可用物品额外释放 ×2 多重触发（合法范围 0..15000，0 表示关闭，如 3000）。</summary>
+    [JsonPropertyName("halfChargedMulticastIntervalMs")]
+    public int HalfChargedMulticastIntervalMs { get; set; }
+
+    public EncounterCombatRules Clone() => new()
+    {
+        OpeningLagBurstMs = OpeningLagBurstMs,
+        OpeningLagPlayerBoostPct = OpeningLagPlayerBoostPct,
+        BossSwapPlayerIntervalMs = BossSwapPlayerIntervalMs,
+        BossSwapChargeMs = BossSwapChargeMs,
+        PoolGhostDayOffset = PoolGhostDayOffset,
+        PoolGhostRandomizeHistorical = PoolGhostRandomizeHistorical,
+        PoolGhostShrinkAllToSmall = PoolGhostShrinkAllToSmall,
+        PoolGhostAutoGraftTopTwo = PoolGhostAutoGraftTopTwo,
+        CircularBoardTrial = CircularBoardTrial,
+        HalfChargedMulticastIntervalMs = HalfChargedMulticastIntervalMs
+    };
+}
+
+/// <summary>
+/// V4 奇境探险遭遇专属商店规则配置（数据驱动透传至 ShopEngine / RunEngine）。
+/// </summary>
+public sealed class EncounterShopRules
+{
+    /// <summary>按标签盲选过滤的候选标签池（如 ["Weapon", "Aquatic", "Tool"]）。</summary>
+    [JsonPropertyName("filterTagChoicePool")]
+    public List<string>? FilterTagChoicePool { get; set; }
+
+    /// <summary>是否启用盲盒商店背面遮罩（仅暴露尺寸/品阶/价格，购入后揭晓）。</summary>
+    [JsonPropertyName("blindBoxCards")]
+    public bool BlindBoxCards { get; set; }
+
+    /// <summary>进店赠送的免费刷新次数（合法范围 0..20）。</summary>
+    [JsonPropertyName("freeRerolls")]
+    public int FreeRerolls { get; set; }
+
+    /// <summary>商店折扣百分比（合法范围 0..80，例如 30 表示 7 折）。</summary>
+    [JsonPropertyName("discountPct")]
+    public int DiscountPct { get; set; }
+
+    /// <summary>购入商品是否直接落入背包（Stash）而非手牌区。</summary>
+    [JsonPropertyName("purchaseDirectToStash")]
+    public bool PurchaseDirectToStash { get; set; }
+
+    /// <summary>货架卡牌是否在刷出时预掷历史版本。</summary>
+    [JsonPropertyName("preRollHistoricalRevisions")]
+    public bool PreRollHistoricalRevisions { get; set; }
+
+    /// <summary>跨英雄物品混入比例（合法范围 0.0..1.0）。</summary>
+    [JsonPropertyName("crossHeroRatio")]
+    public double CrossHeroRatio { get; set; }
+
+    public EncounterShopRules Clone() => new()
+    {
+        FilterTagChoicePool = FilterTagChoicePool != null ? new List<string>(FilterTagChoicePool) : null,
+        BlindBoxCards = BlindBoxCards,
+        FreeRerolls = FreeRerolls,
+        DiscountPct = DiscountPct,
+        PurchaseDirectToStash = PurchaseDirectToStash,
+        PreRollHistoricalRevisions = PreRollHistoricalRevisions,
+        CrossHeroRatio = CrossHeroRatio
+    };
+}
+
+/// <summary>
+/// V4 禁忌卡牌灵魂缝合持久化与运行时元数据：记录供体卡身份、缝合配方、继承标签/附魔/属性增量与能力/光环摘要。
+/// </summary>
+public sealed class GraftedCardData
+{
+    public const string RecipeCompactCarrier = "CompactCarrier";
+    public const string RecipeDualCore = "DualCore";
+    public const string RecipeMutantCatalyst = "MutantCatalyst";
+
+    public static readonly IReadOnlySet<string> ValidRecipes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        RecipeCompactCarrier,
+        RecipeDualCore,
+        RecipeMutantCatalyst
+    };
+
+    [JsonPropertyName("donorTemplateId")]
+    public string DonorTemplateId { get; set; } = string.Empty;
+
+    [JsonPropertyName("donorTitleZh")]
+    public string DonorTitleZh { get; set; } = string.Empty;
+
+    [JsonPropertyName("donorTitleEn")]
+    public string? DonorTitleEn { get; set; }
+
+    /// <summary>缝合配方：CompactCarrier | DualCore | MutantCatalyst。</summary>
+    [JsonPropertyName("recipeId")]
+    public string RecipeId { get; set; } = RecipeDualCore;
+
+    [JsonPropertyName("graftedTags")]
+    public List<string> GraftedTags { get; set; } = new();
+
+    [JsonPropertyName("graftedEnchantments")]
+    public List<string> GraftedEnchantments { get; set; } = new();
+
+    [JsonPropertyName("graftedAttrBonuses")]
+    public Dictionary<string, double> GraftedAttrBonuses { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    [JsonPropertyName("graftedActiveAbilityIds")]
+    public List<string> GraftedActiveAbilityIds { get; set; } = new();
+
+    [JsonPropertyName("graftedPassiveAbilityIds")]
+    public List<string> GraftedPassiveAbilityIds { get; set; } = new();
+
+    [JsonPropertyName("graftedAuraIds")]
+    public List<string> GraftedAuraIds { get; set; } = new();
+
+    [JsonPropertyName("graftedSummaryZh")]
+    public string GraftedSummaryZh { get; set; } = string.Empty;
+
+    public GraftedCardData Clone() => new()
+    {
+        DonorTemplateId = DonorTemplateId,
+        DonorTitleZh = DonorTitleZh,
+        DonorTitleEn = DonorTitleEn,
+        RecipeId = RecipeId,
+        GraftedTags = new List<string>(GraftedTags),
+        GraftedEnchantments = new List<string>(GraftedEnchantments),
+        GraftedAttrBonuses = new Dictionary<string, double>(GraftedAttrBonuses, StringComparer.OrdinalIgnoreCase),
+        GraftedActiveAbilityIds = new List<string>(GraftedActiveAbilityIds),
+        GraftedPassiveAbilityIds = new List<string>(GraftedPassiveAbilityIds),
+        GraftedAuraIds = new List<string>(GraftedAuraIds),
+        GraftedSummaryZh = GraftedSummaryZh
+    };
 }

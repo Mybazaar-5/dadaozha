@@ -1,0 +1,2133 @@
+{
+  "events": [
+    {
+      "eventId": "wonderland-expeditions:enc_fog_entrance",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "第 11 次修复：黄雾裂隙",
+      "titleEn": "Patch 11: Yellow Fog Rift",
+      "descZh": "金黄浓雾淹没集市上半区，规则正发生奇妙错位。免费踏入黄雾异界，盲选一条流派标签直入盲盒黑市，开启 5 小时异界探险。",
+      "descEn": "Golden fog shrouds the upper market. Enter for free, pick one of three blind-selected tags to head straight into the Blind Box Black Market, and begin a 5-hour expedition.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_yellow_fog_gate.png",
+      "stageEffects": [
+        "UpperYellowFog"
+      ],
+      "specialAction": "TagBlindChoice",
+      "shopRules": {
+        "filterTagChoicePool": [
+          "Weapon",
+          "Tool",
+          "Friend",
+          "Aquatic",
+          "Tech",
+          "Food",
+          "Property",
+          "Vehicle",
+          "Potion",
+          "Relic"
+        ]
+      },
+      "newSetIdOnExit": "wonderland-expeditions:set_yellow_fog",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_fog_tag_0",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "雾中标签通道·甲",
+          "titleEn": "Fog Tag Channel A",
+          "descZh": "锁定第一个迷雾流派标签并切入黄雾异界，立即直达对应标签的盲盒黑市。",
+          "descEn": "Lock in the first fog tag, enter the Yellow Fog expedition, and jump straight to the matching Blind Box Black Market.",
+          "customArtFile": "assets/enc_yellow_fog_gate.png",
+          "specialAction": "TagBlindChoice",
+          "newSetIdOnExit": "wonderland-expeditions:set_yellow_fog",
+          "abilities": {},
+          "nextEncounterOnSelection": [
+            {
+              "id": "wonderland-expeditions:enc_fog_blind_shop",
+              "weight": 1.0
+            }
+          ]
+        },
+        {
+          "customId": "wonderland-expeditions:step_fog_tag_1",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "雾中标签通道·乙",
+          "titleEn": "Fog Tag Channel B",
+          "descZh": "锁定第二个迷雾流派标签并切入黄雾异界，立即直达对应标签的盲盒黑市。",
+          "descEn": "Lock in the second fog tag, enter the Yellow Fog expedition, and jump straight to the matching Blind Box Black Market.",
+          "customArtFile": "assets/enc_yellow_fog_gate.png",
+          "specialAction": "TagBlindChoice",
+          "newSetIdOnExit": "wonderland-expeditions:set_yellow_fog",
+          "abilities": {},
+          "nextEncounterOnSelection": [
+            {
+              "id": "wonderland-expeditions:enc_fog_blind_shop",
+              "weight": 1.0
+            }
+          ]
+        },
+        {
+          "customId": "wonderland-expeditions:step_fog_tag_2",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "雾中标签通道·丙",
+          "titleEn": "Fog Tag Channel C",
+          "descZh": "锁定第三个迷雾流派标签并切入黄雾异界，立即直达对应标签的盲盒黑市。",
+          "descEn": "Lock in the third fog tag, enter the Yellow Fog expedition, and jump straight to the matching Blind Box Black Market.",
+          "customArtFile": "assets/enc_yellow_fog_gate.png",
+          "specialAction": "TagBlindChoice",
+          "newSetIdOnExit": "wonderland-expeditions:set_yellow_fog",
+          "abilities": {},
+          "nextEncounterOnSelection": [
+            {
+              "id": "wonderland-expeditions:enc_fog_blind_shop",
+              "weight": 1.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_fog_blind_shop",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "黄雾盲盒黑市",
+      "titleEn": "Yellow Fog Blind Box Market",
+      "descZh": "货架上全是贴合你所选标签的背面盲盒，仅能窥见尺寸、品阶与价格，买下瞬间翻正揭晓（赠 1 次免费刷新）。",
+      "descEn": "Shelves hold face-down blind boxes matching your chosen tag. Only size, tier, and price are visible until purchased (includes 1 free reroll).",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_yellow_fog_gate.png",
+      "stageEffects": [
+        "UpperYellowFog",
+        "BlindBoxCards"
+      ],
+      "shopRules": {
+        "blindBoxCards": true,
+        "freeRerolls": 1
+      },
+      "newSetIdOnExit": "wonderland-expeditions:set_yellow_fog",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_fog_blind_shop_leave",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "离开盲盒黑市",
+          "titleEn": "Leave Blind Box Market",
+          "descZh": "收起买到的盲盒，继续深入黄雾异界。",
+          "descEn": "Pack your blind boxes and continue deeper into the Yellow Fog.",
+          "customArtFile": "assets/enc_yellow_fog_gate.png",
+          "newSetIdOnExit": "wonderland-expeditions:set_yellow_fog",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_fog_swap_lock",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "错位回档装置",
+      "titleEn": "Desync Rollback Chamber",
+      "descZh": "从三套预先推演好的「三件物品错位轮换方案」中挑选最顺手的一套。确认换位后，手牌将被铁链焊死直至今日对决结束。",
+      "descEn": "Choose one of three previewed 3-item board shuffle plans. After swapping, your hand locks in place with chains until today's PvP fight concludes.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_yellow_fog_gate.png",
+      "stageEffects": [
+        "UpperYellowFog",
+        "BoardLockedChains"
+      ],
+      "specialAction": "PreviewAndSwapThreeItems",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_fog_swap_0",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "错位换位方案·一",
+          "titleEn": "Swap Plan Alpha",
+          "descZh": "按方案一执行三件物品换位，随后手牌焊死至今日对决结束。",
+          "descEn": "Execute swap plan 1 and lock your board until today's PvP ends.",
+          "customArtFile": "assets/enc_yellow_fog_gate.png",
+          "specialAction": "PreviewAndSwapThreeItems",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_fog_swap_1",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "错位换位方案·二",
+          "titleEn": "Swap Plan Beta",
+          "descZh": "按方案二执行三件物品换位，随后手牌焊死至今日对决结束。",
+          "descEn": "Execute swap plan 2 and lock your board until today's PvP ends.",
+          "customArtFile": "assets/enc_yellow_fog_gate.png",
+          "specialAction": "PreviewAndSwapThreeItems",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_fog_swap_2",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "错位换位方案·三",
+          "titleEn": "Swap Plan Gamma",
+          "descZh": "按方案三执行三件物品换位，随后手牌焊死至今日对决结束。",
+          "descEn": "Execute swap plan 3 and lock your board until today's PvP ends.",
+          "customArtFile": "assets/enc_yellow_fog_gate.png",
+          "specialAction": "PreviewAndSwapThreeItems",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_fog_intercept",
+      "eventType": "CombatEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "黄雾前哨拦截战",
+      "titleEn": "Yellow Fog Vanguard Intercept",
+      "descZh": "在金黄浓雾遮挡上半区与手牌焊死状态下迎战同天镜像拦截者！开战前 1.0 秒蓄压齐爆，我方伤害、护盾、灼烧与剧毒提升 45%。",
+      "descEn": "Face a same-day mirror interceptor under the Yellow Fog with locked hand! Opening 1.0s Lag Burst amplifies your outputs by +45%.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_yellow_fog_gate.png",
+      "stageEffects": [
+        "UpperYellowFog",
+        "BoardLockedChains",
+        "OpeningLagOverlay"
+      ],
+      "bossType": "PoolGhostBoss",
+      "bossHpMultiplier": 1.0,
+      "combatRules": {
+        "openingLagBurstMs": 1000,
+        "openingLagPlayerBoostPct": 45,
+        "poolGhostDayOffset": 0
+      },
+      "rewardCombatGold": 10,
+      "rewardCombatXp": 2,
+      "combatMonster": {
+        "id": "wonderland-expeditions:mon_fog_intercept",
+        "internalName": "黄雾前哨拦截者",
+        "player": {
+          "attributes": {
+            "HealthMax": 1600,
+            "Health": 1600,
+            "Level": 8
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "6f70e0cf-8349-4f14-a121-6c9065dc514c",
+                "tier": "Gold",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "68fac67c-8319-40be-a86b-8c2cda5559e5",
+                "tier": "Gold",
+                "socketId": "Socket_2"
+              },
+              {
+                "templateId": "a5fda359-ceb0-4b00-bcac-810c9cecef8e",
+                "tier": "Gold",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "1b955b8d-0ea6-4437-935c-d588be5898c1",
+                "tier": "Gold",
+                "socketId": "Socket_6"
+              }
+            ]
+          },
+          "skills": []
+        }
+      }
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_fog_trial",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "故障遗物试炼台",
+      "titleEn": "Fault Relic Trial Bench",
+      "descZh": "从三件异界故障遗物中任选一件在接下来的终局之战中免费试用，提前感受它的极限威力。",
+      "descEn": "Pick one of three anomaly relics to test-drive for free during the upcoming Yellow Fog Boss battle.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_yellow_fog_gate.png",
+      "stageEffects": [
+        "UpperYellowFog",
+        "BoardLockedChains"
+      ],
+      "specialAction": "TrialFaultModule",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_fog_trial_ouroboros",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "试用「衔尾之环」",
+          "titleEn": "Trial: Ouroboros Ring",
+          "descZh": "终局战期间棋盘首尾相连成环（最左↔最右互为相邻），每次首尾联动各充能 0.4 秒。",
+          "descEn": "During the boss fight, your board connects end-to-end as a ring and Charges both endpoints by 0.4s on wrap triggers.",
+          "customArtFile": "assets/item_ouroboros_ring.png",
+          "specialAction": "TrialFaultModule",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_fog_trial_lag_burst",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "试用「延迟发包盒」",
+          "titleEn": "Trial: Lag Burst Box",
+          "descZh": "终局战开局 1.0 秒蓄压齐爆（伤害/护盾/灼烧/剧毒 +45%），且每 8 秒再次蓄压 1.0 秒爆发。",
+          "descEn": "During the boss fight, gain a 1.0s opening Lag Burst (+45% Damage/Shield/Burn/Poison) repeating every 8s.",
+          "customArtFile": "assets/item_lag_burst_box.png",
+          "specialAction": "TrialFaultModule",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_fog_trial_ghost_echo",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "试用「幽灵重影仪」",
+          "titleEn": "Trial: Ghost Echo Projector",
+          "descZh": "终局战每 3 秒自动挑取 1 件冷却进度过半的己方物品，立即额外释放 ×2 多重触发。",
+          "descEn": "During the boss fight, every 3.0s fire a random ally item at 50%+ cooldown progress with ×2 Multicast.",
+          "customArtFile": "assets/item_ghost_echo.png",
+          "specialAction": "TrialFaultModule",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_fog_boss",
+      "eventType": "CombatEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "黄雾终局·错位回档镜像",
+      "titleEn": "Yellow Fog Boss: Desync Mirror",
+      "descZh": "黄雾异界的终局镜像首领！开战 1.0 秒蓄压齐爆，且首领每 2 秒随机互换你场上 2 件物品位置（仅限本场，不改原阵）并为自身充能 1.0 秒。击败它即可开启异界金库永久领取一件传说遗物！",
+      "descEn": "The Yellow Fog finale boss! Features 1.0s opening Lag Burst and swaps 2 of your items in-combat every 2.0s while Charging itself by 1.0s. Victory opens the Anomaly Vault.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_yellow_fog_gate.png",
+      "stageEffects": [
+        "UpperYellowFog",
+        "BoardLockedChains",
+        "OpeningLagOverlay"
+      ],
+      "bossType": "PoolGhostBoss",
+      "bossHpMultiplier": 1.15,
+      "combatRules": {
+        "openingLagBurstMs": 1000,
+        "openingLagPlayerBoostPct": 45,
+        "bossSwapPlayerIntervalMs": 2000,
+        "bossSwapChargeMs": 1000,
+        "poolGhostDayOffset": 0
+      },
+      "rewardCombatGold": 16,
+      "rewardCombatXp": 3,
+      "combatMonster": {
+        "id": "wonderland-expeditions:mon_fog_boss",
+        "internalName": "错位回档镜像",
+        "player": {
+          "attributes": {
+            "HealthMax": 2200,
+            "Health": 2200,
+            "Level": 9
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "6f70e0cf-8349-4f14-a121-6c9065dc514c",
+                "tier": "Diamond",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "68fac67c-8319-40be-a86b-8c2cda5559e5",
+                "tier": "Diamond",
+                "socketId": "Socket_2"
+              },
+              {
+                "templateId": "a5fda359-ceb0-4b00-bcac-810c9cecef8e",
+                "tier": "Diamond",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "1b955b8d-0ea6-4437-935c-d588be5898c1",
+                "tier": "Diamond",
+                "socketId": "Socket_6"
+              },
+              {
+                "templateId": "cfd94b43-c547-4dea-a977-658a388e75d4",
+                "tier": "Diamond",
+                "socketId": "Socket_8"
+              }
+            ]
+          },
+          "skills": []
+        }
+      },
+      "rewardVictory": {
+        "SpawnContext": {
+          "$type": "TSpawnContextQuery",
+          "SelectionMethod": "Sequential",
+          "Limit": {
+            "$type": "TFixedValue",
+            "Value": 1
+          },
+          "Groups": [
+            {
+              "$type": "TSpawnGroup",
+              "SelectionMethod": "Sequential",
+              "Filters": [
+                {
+                  "$type": "TSpawnFilterIdList",
+                  "Ids": [
+                    "wonderland-expeditions:step_fog_boss_victory"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_fog_boss_victory_bridge",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "黄雾消散·金库大门",
+      "titleEn": "Fog Cleared: Anomaly Vault Gate",
+      "descZh": "成功击破错位回档镜像！通往黄雾异界金库的大门已经洞开。",
+      "descEn": "You shattered the Desync Mirror! The gate to the Yellow Fog Vault now opens.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_yellow_fog_gate.png",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_fog_boss_victory",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "开启黄雾故障金库",
+          "titleEn": "Open the Yellow Fog Vault",
+          "descZh": "立即进入异界金库，从「衔尾之环」「延迟发包盒」「幽灵重影仪」中永久三选一。",
+          "descEn": "Enter the vault to permanently claim 1 of 3 Legendary relics: Ouroboros Ring, Lag Burst Box, or Ghost Echo Projector.",
+          "customArtFile": "assets/enc_yellow_fog_gate.png",
+          "abilities": {},
+          "nextEncounterOnSelection": [
+            {
+              "id": "wonderland-expeditions:enc_fog_vault",
+              "weight": 1.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_fog_vault",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "黄雾异界金库",
+      "titleEn": "Yellow Fog Anomaly Vault",
+      "descZh": "击败黄雾终局镜像的终极宝库。从三件异界传说遗物中永久挑选一件带走，并离开黄雾异界。",
+      "descEn": "Final reward vault for conquering the Yellow Fog. Permanently claim one Legendary relic and exit the expedition.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_yellow_fog_gate.png",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_fog_claim_ouroboros",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "领取「衔尾之环」",
+          "titleEn": "Claim Ouroboros Ring",
+          "descZh": "永久获得小型传说遗物「衔尾之环」（棋盘首尾成环，首尾相邻联动各充能 0.4 秒），并离开奇境。",
+          "descEn": "Permanently claim Ouroboros Ring (circular board wrap-around adjacency + 0.4s endpoint Charge) and exit.",
+          "customArtFile": "assets/item_ouroboros_ring.png",
+          "abilities": {
+            "ab_spawn_ouroboros": {
+              "Id": "ab_spawn_ouroboros",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "wonderland-expeditions:item_ouroboros_ring"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_fog_1": {
+              "Id": "ab_exit_fog_1",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        },
+        {
+          "customId": "wonderland-expeditions:step_fog_claim_lag_burst",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "领取「延迟发包盒」",
+          "titleEn": "Claim Lag Burst Box",
+          "descZh": "永久获得中型传说遗物「延迟发包盒」（开战 1.0 秒蓄压齐爆 +45% 增幅，每 8 秒再蓄压爆发），并离开奇境。",
+          "descEn": "Permanently claim Lag Burst Box (1.0s opening burst +45% boost, repeating every 8s) and exit.",
+          "customArtFile": "assets/item_lag_burst_box.png",
+          "abilities": {
+            "ab_spawn_lag_burst": {
+              "Id": "ab_spawn_lag_burst",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "wonderland-expeditions:item_lag_burst_box"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_fog_2": {
+              "Id": "ab_exit_fog_2",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        },
+        {
+          "customId": "wonderland-expeditions:step_fog_claim_ghost_echo",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "领取「幽灵重影仪」",
+          "titleEn": "Claim Ghost Echo Projector",
+          "descZh": "永久获得小型传说遗物「幽灵重影仪」（3 秒冷却，令己方冷却过半物品立即执行 ×2 多重触发），并离开奇境。",
+          "descEn": "Permanently claim Ghost Echo Projector (3.0s CD: fire a half-charged ally item with ×2 Multicast) and exit.",
+          "customArtFile": "assets/item_ghost_echo.png",
+          "abilities": {
+            "ab_spawn_ghost_echo": {
+              "Id": "ab_spawn_ghost_echo",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "wonderland-expeditions:item_ghost_echo"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_fog_3": {
+              "Id": "ab_exit_fog_3",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_archive_entrance",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "时空回溯档案馆",
+      "titleEn": "Chrono Revision Archive",
+      "descZh": "泛黄的羊皮纸封存着历代经典版本的老卡记忆。免费踏入档案馆，择翼进入怀旧集市、版本摇号机与古董镜像守卫战。",
+      "descEn": "Yellowed ledgers preserve classic historical card revisions. Enter for free to visit the vintage market, version reroll machine, and archive guardian.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_time_archive.png",
+      "stageEffects": [
+        "RetroSepiaFilter"
+      ],
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_archive_armory_wing",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "古董武装翼",
+          "titleEn": "Antique Armory Wing",
+          "descZh": "领取 6 金币考古经费，进入时空回溯档案馆。",
+          "descEn": "Receive 6 Gold in archival funding and enter the Chrono Revision Archive.",
+          "customArtFile": "assets/enc_time_archive.png",
+          "newSetIdOnExit": "wonderland-expeditions:set_time_archive",
+          "abilities": {
+            "ab_armory_gold": {
+              "Id": "ab_armory_gold",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 6
+                }
+              }
+            }
+          }
+        },
+        {
+          "customId": "wonderland-expeditions:step_archive_arcane_wing",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "失落秘法翼",
+          "titleEn": "Lost Arcana Wing",
+          "descZh": "研读秘法典籍获得 +120 最大生命值与 2 点经验，进入时空回溯档案馆。",
+          "descEn": "Study lost tomes for +120 Max Health and 2 Experience, then enter the Chrono Revision Archive.",
+          "customArtFile": "assets/enc_time_archive.png",
+          "newSetIdOnExit": "wonderland-expeditions:set_time_archive",
+          "abilities": {
+            "ab_arcane_hp": {
+              "Id": "ab_arcane_hp",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "HealthMax",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 120
+                }
+              }
+            },
+            "ab_arcane_xp": {
+              "Id": "ab_arcane_xp",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Experience",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 2
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_archive_market",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "旧版珍藏集市",
+      "titleEn": "Vintage Revision Market",
+      "descZh": "货架上的怀旧珍品已预先掷出经典历史版本，买回即可体验往昔巅峰形态（赠 1 次免费刷新）。",
+      "descEn": "Shelves feature cards pre-rolled into classic historical versions (includes 1 free reroll).",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_time_archive.png",
+      "stageEffects": [
+        "RetroSepiaFilter"
+      ],
+      "shopRules": {
+        "preRollHistoricalRevisions": true,
+        "freeRerolls": 1
+      },
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_archive_market_leave",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "离开旧版集市",
+          "titleEn": "Leave Vintage Market",
+          "descZh": "结束怀旧采购，前往下一座档案展厅。",
+          "descEn": "Finish browsing and proceed to the next archive hall.",
+          "customArtFile": "assets/enc_time_archive.png",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_archive_slot_machine",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "时空版本摇号机",
+      "titleEn": "Chrono Revision Slot Machine",
+      "descZh": "花费金币重摇你场上最右侧物品的历史版本（费用逐次翻倍：2 → 4 → 8 → 16…），抽到满意的巅峰旧版即可随时收手！",
+      "descEn": "Spend Gold to reroll your rightmost board item into another historical revision (cost doubles each pull: 2, 4, 8, 16...). Stop whenever you like.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_time_archive.png",
+      "stageEffects": [
+        "RetroSepiaFilter"
+      ],
+      "specialAction": "VersionRerollRightmost",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_archive_reroll_rightmost",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "重摇最右侧物品历史版本",
+          "titleEn": "Reroll Rightmost Item Revision",
+          "descZh": "花费当前摇号费用（起始 2 金，每次翻倍），将最右侧拥有历史版本的物品切换至另一个经典版本。",
+          "descEn": "Pay the current escalating fee (starting at 2 Gold, doubling each pull) to switch your rightmost eligible item to a different historical version.",
+          "customArtFile": "assets/enc_time_archive.png",
+          "specialAction": "VersionRerollRightmost",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_archive_leave_slot",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "收手离开摇号机",
+          "titleEn": "Step Away from Slot Machine",
+          "descZh": "保留当前版本配置，带着 2 金币找零继续前进。",
+          "descEn": "Keep your current version and move on with 2 Gold.",
+          "customArtFile": "assets/enc_time_archive.png",
+          "abilities": {
+            "ab_slot_leave_gold": {
+              "Id": "ab_slot_leave_gold",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 2
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_archive_guardian",
+      "eventType": "CombatEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "档案馆守卫·古董典藏镜像",
+      "titleEn": "Archive Guardian: Vintage Mirror",
+      "descZh": "全盘随机套用历代历史老版本的同天池守卫镜像！击败即可步入档案馆终极密库。",
+      "descEn": "A same-day mirror guardian whose entire board has been shifted into random historical revisions!",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_time_archive.png",
+      "stageEffects": [
+        "RetroSepiaFilter"
+      ],
+      "bossType": "PoolGhostBoss",
+      "bossHpMultiplier": 1.1,
+      "combatRules": {
+        "poolGhostDayOffset": 0,
+        "poolGhostRandomizeHistorical": true
+      },
+      "rewardCombatGold": 14,
+      "rewardCombatXp": 3,
+      "combatMonster": {
+        "id": "wonderland-expeditions:mon_archive_guardian",
+        "internalName": "古董典藏镜像",
+        "player": {
+          "attributes": {
+            "HealthMax": 2000,
+            "Health": 2000,
+            "Level": 9
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "6f70e0cf-8349-4f14-a121-6c9065dc514c",
+                "tier": "Gold",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "68fac67c-8319-40be-a86b-8c2cda5559e5",
+                "tier": "Gold",
+                "socketId": "Socket_2"
+              },
+              {
+                "templateId": "a5fda359-ceb0-4b00-bcac-810c9cecef8e",
+                "tier": "Gold",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "1b955b8d-0ea6-4437-935c-d588be5898c1",
+                "tier": "Gold",
+                "socketId": "Socket_6"
+              },
+              {
+                "templateId": "cfd94b43-c547-4dea-a977-658a388e75d4",
+                "tier": "Gold",
+                "socketId": "Socket_8"
+              }
+            ]
+          },
+          "skills": []
+        }
+      }
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_archive_vault",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "时空密库·永恒抉择",
+      "titleEn": "Chrono Vault: Eternal Choice",
+      "descZh": "档案馆最深处的珍藏：用永恒时空钉将最右侧物品当前版本永久锁死并赋予远古觉醒，或直接带走传说遗物「时光回溯沙漏」。",
+      "descEn": "The archive's deepest treasure: permanently pin and awaken your rightmost item's current version, or claim the Legendary Chrono Hourglass.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_time_archive.png",
+      "stageEffects": [
+        "RetroSepiaFilter"
+      ],
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_archive_pin_forever",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "钉入「永恒时空钉」",
+          "titleEn": "Drive the Eternal Chrono Pin",
+          "descZh": "永久锁死你最右侧物品的当前历史版本（从此免疫版本乱战切换），并赋予其核心属性 +25% 远古觉醒加成，随后离开档案馆。",
+          "descEn": "Permanently lock your rightmost item's current version (immune to Version Chaos) and grant +25% core attributes, then exit.",
+          "customArtFile": "assets/item_version_anchor.png",
+          "specialAction": "PinRightmostHistoricalForever",
+          "abilities": {
+            "ab_exit_archive_1": {
+              "Id": "ab_exit_archive_1",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        },
+        {
+          "customId": "wonderland-expeditions:step_archive_claim_hourglass",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "领取「时光回溯沙漏」",
+          "titleEn": "Claim Chrono Hourglass",
+          "descZh": "永久获得小型传说遗物「时光回溯沙漏」（开战将敌方最左打回历史旧版，4 秒 CD 减速敌方并为最右侧友方加速与充能），并离开档案馆。",
+          "descEn": "Permanently claim Chrono Hourglass (4.0s CD Slow enemy & Haste/Charge rightmost ally; reverts enemy leftmost item at combat start) and exit.",
+          "customArtFile": "assets/item_time_hourglass.png",
+          "abilities": {
+            "ab_spawn_hourglass": {
+              "Id": "ab_spawn_hourglass",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "wonderland-expeditions:item_time_hourglass"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_archive_2": {
+              "Id": "ab_exit_archive_2",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_graft_entrance",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "禁忌缝合工坊",
+      "titleEn": "Forbidden Graft Workshop",
+      "descZh": "将两件物品的标签、附魔与效果融为一体的禁忌工坊。免费进入并挑选素材采集路线，最终在灵魂祭坛铸造专属缝合神器！",
+      "descEn": "A forbidden workshop that fuses two items' tags, enchantments, and effects into one. Enter for free and choose your material sourcing wing.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_graft_lab.png",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_graft_enter_chaos",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "混沌杂交路线（3 次免刷）",
+          "titleEn": "Chaos Hybridization Wing (3 Free Rerolls)",
+          "descZh": "进入 100% 全英雄跨界素材黑市并获赠 3 次免费刷新，放手寻找最狂野的跨职业缝合供体。",
+          "descEn": "Enter a 100% cross-hero material black market with 3 free rerolls to hunt for wild graft donors.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "newSetIdOnExit": "wonderland-expeditions:set_graft_chaos",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_graft_enter_focused",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "同源精炼路线（2 次免刷 + 4 金）",
+          "titleEn": "Focused Refinement Wing (2 Free Rerolls + 4 Gold)",
+          "descZh": "获得 4 金币并进入半跨界精炼黑市（2 次免费刷新），更稳妥地补齐本职业核心缝合胚子。",
+          "descEn": "Gain 4 Gold and enter a 50% cross-hero refinement market with 2 free rerolls.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "newSetIdOnExit": "wonderland-expeditions:set_graft_focused",
+          "abilities": {
+            "ab_graft_focused_gold": {
+              "Id": "ab_graft_focused_gold",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 4
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_graft_market_chaos",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "混沌跨界素材黑市",
+      "titleEn": "Chaos Cross-Hero Material Market",
+      "descZh": "100% 跨英雄全随机素材货架，自带 3 次免费刷新。挑一件心仪的副卡供体放至最右侧准备缝合吧！",
+      "descEn": "100% cross-hero material shelves with 3 free rerolls. Grab a donor item to place on the right for soul grafting!",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_graft_lab.png",
+      "shopRules": {
+        "freeRerolls": 3,
+        "crossHeroRatio": 1.0
+      },
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_graft_market_chaos_leave",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "离开混沌黑市",
+          "titleEn": "Leave Chaos Market",
+          "descZh": "带齐缝合素材，前往配方抉择台。",
+          "descEn": "Head to the graft recipe bench with your materials.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_graft_market_focused",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "同源精炼素材黑市",
+      "titleEn": "Focused Refinement Market",
+      "descZh": "兼顾本职业与跨界素材的精炼货架，自带 2 次免费刷新。选好主副卡胚子即可前往配方台。",
+      "descEn": "Balanced 50% cross-hero material market with 2 free rerolls.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_graft_lab.png",
+      "shopRules": {
+        "freeRerolls": 2,
+        "crossHeroRatio": 0.5
+      },
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_graft_market_focused_leave",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "离开精炼黑市",
+          "titleEn": "Leave Refinement Market",
+          "descZh": "带齐缝合素材，前往配方抉择台。",
+          "descEn": "Head to the graft recipe bench with your materials.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_graft_recipe",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "灵魂缝合配方台",
+      "titleEn": "Soul Graft Recipe Bench",
+      "descZh": "从三套禁忌缝合配方中择一锁定，决定最终在祭坛将最左物品 A 与最右物品 B 融合时的形态与加成。",
+      "descEn": "Pick one of three forbidden graft recipes to determine how your leftmost (A) and rightmost (B) items fuse at the altar.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_graft_lab.png",
+      "specialAction": "ChooseGraftRecipe",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_graft_recipe_compact",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "配方·极致压缩载具",
+          "titleEn": "Recipe: Compact Carrier",
+          "descZh": "取两件物品中的较小尺寸作为成品占格，并以较短冷却为基准（击败守卫可免除冷却惩罚），最适合把大件巨炮塞进 1 格小卡！",
+          "descEn": "Adopts the smaller size of the two items and scales off the shorter cooldown — ideal for compressing Large items into Small slots.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "specialAction": "ChooseGraftRecipe",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_graft_recipe_dual",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "配方·双核完全体",
+          "titleEn": "Recipe: Dual Core",
+          "descZh": "将副卡核心数值 100% 叠加至主卡，并完整继承副卡标签、附魔、主动效果与光环，打造面板拉满的超级双核。",
+          "descEn": "Stacks 100% of the donor's core stats onto the host alongside its tags, enchantments, actives, and auras.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "specialAction": "ChooseGraftRecipe",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_graft_recipe_mutant",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "配方·变异催化剂",
+          "titleEn": "Recipe: Mutant Catalyst",
+          "descZh": "令缝合成品额外获得 +1 多重触发，让主卡与供体的合并效果在一瞬间成倍倾泻！",
+          "descEn": "Grants the grafted result +1 Multicast, unleashing both host and donor effects in rapid bursts.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "specialAction": "ChooseGraftRecipe",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_graft_boss",
+      "eventType": "CombatEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "失控缝合体 #09",
+      "titleEn": "Runaway Amalgam #09",
+      "descZh": "工坊内的失控实验体！敌方同天池镜像会在战前把最强的两件核心物品现场缝合为一张超级缝合怪。击败它可获得缝合稳定剂（祭坛免疫冷却负面惩罚）！",
+      "descEn": "A runaway lab experiment! This same-day mirror boss automatically soul-grafts its top two items before combat. Victory grants a Graft Stabilizer.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_graft_lab.png",
+      "bossType": "PoolGhostBoss",
+      "bossHpMultiplier": 1.15,
+      "combatRules": {
+        "poolGhostDayOffset": 0,
+        "poolGhostAutoGraftTopTwo": true
+      },
+      "rewardCombatGold": 15,
+      "rewardCombatXp": 3,
+      "combatMonster": {
+        "id": "wonderland-expeditions:mon_graft_boss",
+        "internalName": "失控缝合体 #09",
+        "player": {
+          "attributes": {
+            "HealthMax": 2200,
+            "Health": 2200,
+            "Level": 9
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "6f70e0cf-8349-4f14-a121-6c9065dc514c",
+                "tier": "Diamond",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "68fac67c-8319-40be-a86b-8c2cda5559e5",
+                "tier": "Diamond",
+                "socketId": "Socket_2"
+              },
+              {
+                "templateId": "a5fda359-ceb0-4b00-bcac-810c9cecef8e",
+                "tier": "Diamond",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "1b955b8d-0ea6-4437-935c-d588be5898c1",
+                "tier": "Diamond",
+                "socketId": "Socket_6"
+              },
+              {
+                "templateId": "cfd94b43-c547-4dea-a977-658a388e75d4",
+                "tier": "Diamond",
+                "socketId": "Socket_8"
+              }
+            ]
+          },
+          "skills": []
+        }
+      }
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_graft_altar",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "禁忌灵魂缝合祭坛",
+      "titleEn": "Forbidden Soul Graft Altar",
+      "descZh": "请先摆好阵型：最左侧物品将作为主卡保留，最右侧物品将作为副卡献祭并把灵魂、标签、附魔与效果融进主卡！",
+      "descEn": "Arrange your board first: your leftmost item becomes the host, absorbing the soul, tags, enchantments, and effects of your rightmost donor item!",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_graft_lab.png",
+      "specialAction": "ExecuteSoulGraft",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_graft_execute_soul",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "执行灵魂缝合（最左 × 最右）",
+          "titleEn": "Execute Soul Graft (Leftmost × Rightmost)",
+          "descZh": "按已选配方将最左侧主卡与最右侧副卡融二为一（若场上不足 2 件物品则安全返还 15 金币），完成后离开工坊。",
+          "descEn": "Fuse your leftmost host with your rightmost donor using your chosen recipe (safely grants 15 Gold if fewer than 2 items on board), then exit.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "specialAction": "ExecuteSoulGraft",
+          "abilities": {
+            "ab_exit_graft_1": {
+              "Id": "ab_exit_graft_1",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        },
+        {
+          "customId": "wonderland-expeditions:step_graft_skip_altar",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "保留原阵并领取 12 金币",
+          "titleEn": "Keep Board & Take 12 Gold",
+          "descZh": "暂不执行缝合，直接领取 12 金币补偿并离开禁忌缝合工坊。",
+          "descEn": "Skip the graft, claim 12 Gold compensation, and exit the workshop.",
+          "customArtFile": "assets/enc_graft_lab.png",
+          "abilities": {
+            "ab_graft_skip_gold": {
+              "Id": "ab_graft_skip_gold",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 12
+                }
+              }
+            },
+            "ab_exit_graft_2": {
+              "Id": "ab_exit_graft_2",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_4d_entrance",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "四维背包：次元仓库危机",
+      "titleEn": "4D Stash: Dimensional Warehouse Crisis",
+      "descZh": "折叠的次元货舱正在泄漏空间能量！免费踏入四维仓库，畅享七折清仓直入背包、空间压缩锻炉与三件四维传说遗物。",
+      "descEn": "A folded dimensional cargo bay is leaking spatial energy! Enter for free for a 30%-off direct-to-stash market, compression forge, and 4D relics.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_4d_stash.png",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_4d_compress_wing",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "空间压缩翼（+6 金币）",
+          "titleEn": "Spatial Compression Wing (+6 Gold)",
+          "descZh": "领取 6 金币仓储补贴，步入四维背包仓库。",
+          "descEn": "Claim 6 Gold in warehouse credits and enter the 4D Stash expedition.",
+          "customArtFile": "assets/enc_4d_stash.png",
+          "newSetIdOnExit": "wonderland-expeditions:set_4d_stash",
+          "abilities": {
+            "ab_4d_compress_gold": {
+              "Id": "ab_4d_compress_gold",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionPlayerModifyAttribute",
+                "AttributeType": "Gold",
+                "Operation": "Add",
+                "Target": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "Value": {
+                  "$type": "TFixedValue",
+                  "Value": 6
+                }
+              }
+            }
+          }
+        },
+        {
+          "customId": "wonderland-expeditions:step_4d_resonance_wing",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "满仓共振翼（赠 2 件流派卡入背包）",
+          "titleEn": "Full-Stash Resonance Wing (+2 Items to Stash)",
+          "descZh": "立刻往你的背包塞入 2 件适配流派的物品防止空仓，随后步入四维背包仓库。",
+          "descEn": "Immediately receive 2 hero-pool items straight into your Stash, then enter the 4D Stash expedition.",
+          "customArtFile": "assets/enc_4d_stash.png",
+          "specialAction": "GrantHeroItemsToStash",
+          "newSetIdOnExit": "wonderland-expeditions:set_4d_stash",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_4d_wholesale",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "七折清仓直入背包仓",
+      "titleEn": "30%-Off Direct-to-Stash Wholesale",
+      "descZh": "全场商品七折特惠（赠 1 次免费刷新），购入的一切商品全部直接送入你的背包，哪怕手牌已满也能肆意扫货！",
+      "descEn": "Everything is 30% off (with 1 free reroll) and purchases go straight into your Stash even if your board is full!",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_4d_stash.png",
+      "shopRules": {
+        "discountPct": 30,
+        "purchaseDirectToStash": true,
+        "freeRerolls": 1
+      },
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_4d_wholesale_leave",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "离开清仓仓库",
+          "titleEn": "Leave Wholesale Bay",
+          "descZh": "装满背包，前往次元锻炉。",
+          "descEn": "Head to the Dimensional Forge with your loaded Stash.",
+          "customArtFile": "assets/enc_4d_stash.png",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_4d_forge",
+      "eventType": "EventEncounter",
+      "startingTier": "Diamond",
+      "titleZh": "次元压缩锻炉",
+      "titleEn": "Dimensional Compression Forge",
+      "descZh": "三选一仓库黑科技改造：把最左侧大卡永久缩 1 档、免费批量升级背包存货，或让背包全部物品卖价永久翻倍。",
+      "descEn": "Choose 1 of 3 spatial upgrades: permanently shrink your leftmost big item, upgrade up to 3 Stash items, or double all Stash sell values.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_4d_stash.png",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_4d_shrink_leftmost",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "压缩最左侧大件物品",
+          "titleEn": "Shrink Leftmost Big Item",
+          "descZh": "使场上最左侧的 2/3 格物品永久缩小 1 档尺寸；若场上已全为 1 格小卡，则自动改为使最左物品升 1 阶且冷却 -10%。",
+          "descEn": "Permanently shrink your leftmost Medium/Large board item by 1 size tier (if all Small, upgrades leftmost + reduces its CD by 10%).",
+          "customArtFile": "assets/item_collapse_singularity.png",
+          "specialAction": "ShrinkLeftmostBigItem",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_4d_upgrade_stash",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "批量升阶背包藏品",
+          "titleEn": "Batch Upgrade Stash Items",
+          "descZh": "随机挑选背包中至多 3 件物品免费提升 1 阶；若背包为空则自动赠送 1 件黄金流派卡与 10 金币。",
+          "descEn": "Randomly upgrade up to 3 items in your Stash for free (empty Stash grants a Gold hero item + 10 Gold).",
+          "customArtFile": "assets/enc_4d_stash.png",
+          "specialAction": "UpgradeStashItems",
+          "abilities": {}
+        },
+        {
+          "customId": "wonderland-expeditions:step_4d_double_stash_sell",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Diamond",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "背包估价永久翻倍",
+          "titleEn": "Double Stash Sell Prices",
+          "descZh": "使你背包内所有物品的出售价格永久翻倍，瞬间把仓库变成移动金库。",
+          "descEn": "Permanently double the sell value of every item currently in your Stash.",
+          "customArtFile": "assets/enc_4d_stash.png",
+          "specialAction": "DoubleStashSellPrice",
+          "abilities": {}
+        }
+      ]
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_4d_boss",
+      "eventType": "CombatEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "次元仓库管理员",
+      "titleEn": "Dimensional Quartermaster",
+      "descZh": "把整盘大件与中件全压缩成 1 格小卡塞满棋盘的十格微缩怪胎镜像！击败即可开启四维终极金库。",
+      "descEn": "A mirror quartermaster who shrunk every single board item down to Small size to cram the board full! Victory unlocks the 4D Vault.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_4d_stash.png",
+      "bossType": "PoolGhostBoss",
+      "bossHpMultiplier": 1.15,
+      "combatRules": {
+        "poolGhostDayOffset": 0,
+        "poolGhostShrinkAllToSmall": true
+      },
+      "rewardCombatGold": 15,
+      "rewardCombatXp": 3,
+      "combatMonster": {
+        "id": "wonderland-expeditions:mon_4d_boss",
+        "internalName": "次元仓库管理员",
+        "player": {
+          "attributes": {
+            "HealthMax": 2200,
+            "Health": 2200,
+            "Level": 9
+          },
+          "hand": {
+            "unlockedSlots": 1023,
+            "items": [
+              {
+                "templateId": "6f70e0cf-8349-4f14-a121-6c9065dc514c",
+                "tier": "Diamond",
+                "socketId": "Socket_0"
+              },
+              {
+                "templateId": "68fac67c-8319-40be-a86b-8c2cda5559e5",
+                "tier": "Diamond",
+                "socketId": "Socket_2"
+              },
+              {
+                "templateId": "a5fda359-ceb0-4b00-bcac-810c9cecef8e",
+                "tier": "Diamond",
+                "socketId": "Socket_4"
+              },
+              {
+                "templateId": "1b955b8d-0ea6-4437-935c-d588be5898c1",
+                "tier": "Diamond",
+                "socketId": "Socket_6"
+              },
+              {
+                "templateId": "cfd94b43-c547-4dea-a977-658a388e75d4",
+                "tier": "Diamond",
+                "socketId": "Socket_8"
+              }
+            ]
+          },
+          "skills": []
+        }
+      }
+    },
+    {
+      "eventId": "wonderland-expeditions:enc_4d_vault",
+      "eventType": "EventEncounter",
+      "startingTier": "Legendary",
+      "titleZh": "四维次元终极金库",
+      "titleEn": "4D Dimensional Vault",
+      "descZh": "货舱最深处的三件四维传说遗物正等待认主：选择其一永久收入囊中，并离开四维仓库。",
+      "descEn": "Three Legendary 4D relics await at the heart of the cargo bay. Claim one permanently and exit the expedition.",
+      "heroes": [
+        "Common"
+      ],
+      "chainOnly": true,
+      "weight": 0.0,
+      "customArtFile": "assets/enc_4d_stash.png",
+      "steps": [
+        {
+          "customId": "wonderland-expeditions:step_4d_claim_nexus",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "领取「次元链接枢纽」",
+          "titleEn": "Claim Dimensional Stash Nexus",
+          "descZh": "永久获得小型传说遗物「次元链接枢纽」（开战把背包全部标签并集与最高攻/盾/火/毒 50% 投影共享给自身与左右相邻物品），并离开奇境。",
+          "descEn": "Permanently claim Dimensional Stash Nexus (projects Stash tags & 50% top stats to self and neighbors) and exit.",
+          "customArtFile": "assets/item_stash_nexus.png",
+          "abilities": {
+            "ab_spawn_nexus": {
+              "Id": "ab_spawn_nexus",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "wonderland-expeditions:item_stash_nexus"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_4d_1": {
+              "Id": "ab_exit_4d_1",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        },
+        {
+          "customId": "wonderland-expeditions:step_4d_claim_singularity",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "领取「坍缩奇点」",
+          "titleEn": "Claim Collapse Singularity",
+          "descZh": "永久获得中型传说遗物「坍缩奇点」（卖出令场上所有 2/3 格物品永久缩小 1 档，全 1 格则全队核心属性永久 +25%），并离开奇境。",
+          "descEn": "Permanently claim Collapse Singularity (sell to permanently shrink all Medium/Large board items, or +25% core stats if all Small) and exit.",
+          "customArtFile": "assets/item_collapse_singularity.png",
+          "abilities": {
+            "ab_spawn_singularity": {
+              "Id": "ab_spawn_singularity",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "wonderland-expeditions:item_collapse_singularity"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_4d_2": {
+              "Id": "ab_exit_4d_2",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        },
+        {
+          "customId": "wonderland-expeditions:step_4d_claim_ammo_box",
+          "type": "EncounterStep",
+          "size": "Medium",
+          "startingTier": "Legendary",
+          "spawningEligibility": "GuidOnly",
+          "heroes": [
+            "Common"
+          ],
+          "titleZh": "领取「超时空弹药箱」",
+          "titleEn": "Claim Hyper-Space Ammo Box",
+          "descZh": "永久获得中型传说遗物「超时空弹药箱」（每 4 秒从背包随机挑 1 件主动物品隔空投影释放 1 次主动效果），并离开奇境。",
+          "descEn": "Permanently claim Hyper-Space Ammo Box (every 4.0s remotely fire a random active item from your Stash) and exit.",
+          "customArtFile": "assets/item_stash_ammo_box.png",
+          "abilities": {
+            "ab_spawn_ammo_box": {
+              "Id": "ab_spawn_ammo_box",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionGameSpawnCards",
+                "TargetPlayer": {
+                  "$type": "TTargetPlayerAbsolute",
+                  "TargetMode": "Player"
+                },
+                "SpawnContext": {
+                  "$type": "TSpawnContextQuery",
+                  "Limit": {
+                    "$type": "TFixedValue",
+                    "Value": 1
+                  },
+                  "Groups": [
+                    {
+                      "$type": "TSpawnGroup",
+                      "SelectionMethod": "Sequential",
+                      "Filters": [
+                        {
+                          "$type": "TSpawnFilterIdList",
+                          "Ids": [
+                            "wonderland-expeditions:item_stash_ammo_box"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "ab_exit_4d_3": {
+              "Id": "ab_exit_4d_3",
+              "Trigger": {
+                "$type": "TTriggerOnCardSelected"
+              },
+              "Action": {
+                "$type": "TActionExitReplacementSet"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "replacementSets": [
+    {
+      "setId": "wonderland-expeditions:set_yellow_fog",
+      "entranceEncounterId": "wonderland-expeditions:enc_fog_entrance",
+      "scheduleMode": "RotatingExpeditionPool",
+      "forcedDay": 0,
+      "dayPool": [
+        7,
+        8,
+        11,
+        13
+      ],
+      "weight": 1.0,
+      "oncePerRun": true,
+      "forcedHour": 1,
+      "slot": 4,
+      "endlessRepeatIntervalDays": 6,
+      "freeEntrance": true,
+      "stageEffects": [
+        "UpperYellowFog"
+      ],
+      "hours": {
+        "2": [
+          {
+            "templateId": "wonderland-expeditions:enc_fog_swap_lock",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "3": [
+          {
+            "templateId": "wonderland-expeditions:enc_fog_intercept",
+            "expectedType": "CombatEncounter"
+          }
+        ],
+        "4": [
+          {
+            "templateId": "wonderland-expeditions:enc_fog_trial",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "5": [
+          {
+            "templateId": "wonderland-expeditions:enc_fog_boss",
+            "expectedType": "CombatEncounter"
+          }
+        ]
+      }
+    },
+    {
+      "setId": "wonderland-expeditions:set_time_archive",
+      "entranceEncounterId": "wonderland-expeditions:enc_archive_entrance",
+      "scheduleMode": "RotatingExpeditionPool",
+      "forcedDay": 0,
+      "dayPool": [
+        7,
+        8,
+        11,
+        13
+      ],
+      "weight": 1.0,
+      "oncePerRun": true,
+      "forcedHour": 1,
+      "slot": 4,
+      "endlessRepeatIntervalDays": 6,
+      "freeEntrance": true,
+      "stageEffects": [
+        "RetroSepiaFilter"
+      ],
+      "hours": {
+        "2": [
+          {
+            "templateId": "wonderland-expeditions:enc_archive_market",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "3": [
+          {
+            "templateId": "wonderland-expeditions:enc_archive_slot_machine",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "4": [
+          {
+            "templateId": "wonderland-expeditions:enc_archive_guardian",
+            "expectedType": "CombatEncounter"
+          }
+        ],
+        "5": [
+          {
+            "templateId": "wonderland-expeditions:enc_archive_vault",
+            "expectedType": "EventEncounter"
+          }
+        ]
+      }
+    },
+    {
+      "setId": "wonderland-expeditions:set_graft_chaos",
+      "entranceEncounterId": "wonderland-expeditions:enc_graft_entrance",
+      "scheduleMode": "RotatingExpeditionPool",
+      "forcedDay": 0,
+      "dayPool": [
+        7,
+        8,
+        11,
+        13
+      ],
+      "weight": 1.0,
+      "oncePerRun": true,
+      "forcedHour": 1,
+      "slot": 4,
+      "endlessRepeatIntervalDays": 6,
+      "freeEntrance": true,
+      "hours": {
+        "2": [
+          {
+            "templateId": "wonderland-expeditions:enc_graft_market_chaos",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "3": [
+          {
+            "templateId": "wonderland-expeditions:enc_graft_recipe",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "4": [
+          {
+            "templateId": "wonderland-expeditions:enc_graft_boss",
+            "expectedType": "CombatEncounter"
+          }
+        ],
+        "5": [
+          {
+            "templateId": "wonderland-expeditions:enc_graft_altar",
+            "expectedType": "EventEncounter"
+          }
+        ]
+      }
+    },
+    {
+      "setId": "wonderland-expeditions:set_graft_focused",
+      "entranceEncounterId": "",
+      "scheduleMode": "FixedDay",
+      "forcedDay": 0,
+      "weight": 1.0,
+      "oncePerRun": true,
+      "forcedHour": 1,
+      "slot": 4,
+      "endlessRepeatIntervalDays": 0,
+      "freeEntrance": true,
+      "hours": {
+        "2": [
+          {
+            "templateId": "wonderland-expeditions:enc_graft_market_focused",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "3": [
+          {
+            "templateId": "wonderland-expeditions:enc_graft_recipe",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "4": [
+          {
+            "templateId": "wonderland-expeditions:enc_graft_boss",
+            "expectedType": "CombatEncounter"
+          }
+        ],
+        "5": [
+          {
+            "templateId": "wonderland-expeditions:enc_graft_altar",
+            "expectedType": "EventEncounter"
+          }
+        ]
+      }
+    },
+    {
+      "setId": "wonderland-expeditions:set_4d_stash",
+      "entranceEncounterId": "wonderland-expeditions:enc_4d_entrance",
+      "scheduleMode": "RotatingExpeditionPool",
+      "forcedDay": 0,
+      "dayPool": [
+        7,
+        8,
+        11,
+        13
+      ],
+      "weight": 1.0,
+      "oncePerRun": true,
+      "forcedHour": 1,
+      "slot": 4,
+      "endlessRepeatIntervalDays": 6,
+      "freeEntrance": true,
+      "hours": {
+        "2": [
+          {
+            "templateId": "wonderland-expeditions:enc_4d_wholesale",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "3": [
+          {
+            "templateId": "wonderland-expeditions:enc_4d_forge",
+            "expectedType": "EventEncounter"
+          }
+        ],
+        "4": [
+          {
+            "templateId": "wonderland-expeditions:enc_4d_boss",
+            "expectedType": "CombatEncounter"
+          }
+        ],
+        "5": [
+          {
+            "templateId": "wonderland-expeditions:enc_4d_vault",
+            "expectedType": "EventEncounter"
+          }
+        ]
+      }
+    }
+  ]
+}

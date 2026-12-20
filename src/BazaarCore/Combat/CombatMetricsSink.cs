@@ -270,12 +270,18 @@ public sealed class CombatMetricsSink : ICombatMetricsSink
         public ushort[] CastBuckets;
 
         public double DirectDamage;
+        public double Damage15;
+        public double Damage30;
+        public double Damage45;
         public double ShieldAbsorbedDamage;
         public double HpDamage;
         public double ShieldGained;
         public double HealthMaxGain;
         public double EffectiveHeal;
         public double EffectiveLifesteal;
+        public double Defense15;
+        public double Defense30;
+        public double Defense45;
         public double RawHeal;
         public double RawLifesteal;
         public double BurnApplied;
@@ -526,7 +532,19 @@ public sealed class CombatMetricsSink : ICombatMetricsSink
         int cardIdx = GetOrAddCardSlot(sourceCardId, safeAttacker);
         ref var card = ref _cards[cardIdx];
         if (kind == CombatDamageKind.Direct)
+        {
             card.DirectDamage += totalDamage;
+            if ((uint)timeMs < 45_000u)
+            {
+                card.Damage45 += totalDamage;
+                if ((uint)timeMs < 30_000u)
+                {
+                    card.Damage30 += totalDamage;
+                    if ((uint)timeMs < 15_000u)
+                        card.Damage15 += totalDamage;
+                }
+            }
+        }
         card.ShieldAbsorbedDamage += shieldAbsorbed;
         card.HpDamage += hpDamage;
 
@@ -589,22 +607,37 @@ public sealed class CombatMetricsSink : ICombatMetricsSink
 
         int cardIdx = GetOrAddCardSlot(sourceCardId, safeSide);
         ref var card = ref _cards[cardIdx];
+        int defenseEff = 0;
         switch (kind)
         {
             case CombatDefenseKind.Shield:
                 card.ShieldGained += safeEff;
+                defenseEff = safeEff;
                 break;
             case CombatDefenseKind.HealthMaxGain:
                 card.HealthMaxGain += safeEff;
+                defenseEff = safeEff;
                 break;
             case CombatDefenseKind.EffectiveHeal:
                 card.RawHeal += safeRaw;
                 card.EffectiveHeal += safeEff;
+                defenseEff = safeEff;
                 break;
             case CombatDefenseKind.EffectiveLifesteal:
                 card.RawLifesteal += safeRaw;
                 card.EffectiveLifesteal += safeEff;
+                defenseEff = safeEff;
                 break;
+        }
+        if (defenseEff > 0 && (uint)timeMs < 45_000u)
+        {
+            card.Defense45 += defenseEff;
+            if ((uint)timeMs < 30_000u)
+            {
+                card.Defense30 += defenseEff;
+                if ((uint)timeMs < 15_000u)
+                    card.Defense15 += defenseEff;
+            }
         }
 
         if (!string.IsNullOrEmpty(triggerSourceCardId)

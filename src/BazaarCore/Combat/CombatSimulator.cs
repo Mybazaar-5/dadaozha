@@ -683,6 +683,8 @@ public static class CombatSimulator
         EnsureCombatBasePlayerEffect(repo, p2);
 
         var mod = modifiers ?? CombatModifiers.None;
+        if (mod.P1CircularBoard) p1.Hand.IsCircular = true;
+        if (mod.P2CircularBoard) p2.Hand.IsCircular = true;
         bool effectiveSandstormEnabled = sandstormEnabled && mod.SandstormEnabled;
         int effectiveSampleInterval = Math.Max(TickMs, mod.TimelineSampleIntervalMs ?? timelineSampleIntervalMs);
 
@@ -727,7 +729,27 @@ public static class CombatSimulator
 
         var icdReadyTime = new Dictionary<TriggerQueueKey, int>();
         var triggerQueues = new Dictionary<TriggerQueueKey, Queue<QueuedTrigger>>();
+        var abilityLimitUsage = new Dictionary<(string CardId, AbilityDefinition Ability), int>();
         int queuedTriggerTotal = 0;
+
+        bool TryReserveAbilityLimit(CardInstance limitCard, AbilityDefinition limitAb)
+        {
+            int? maxTriggers = AbilityExecutor.ResolveEffectiveAbilityLimit(limitCard, limitAb);
+            if (!maxTriggers.HasValue) return true;
+            var lKey = (limitCard.InstanceId, limitAb);
+            int used = abilityLimitUsage.GetValueOrDefault(lKey, 0);
+            if (used >= maxTriggers.Value) return false;
+            abilityLimitUsage[lKey] = used + 1;
+            return true;
+        }
+
+        void ReleaseAbilityLimit(CardInstance limitCard, AbilityDefinition limitAb)
+        {
+            if (limitAb.Limit is not > 0) return;
+            var lKey = (limitCard.InstanceId, limitAb);
+            if (abilityLimitUsage.TryGetValue(lKey, out int used) && used > 0)
+                abilityLimitUsage[lKey] = used - 1;
+        }
         long triggerEnqueueSeq = 0;
         bool readyBatchP1First = true;
         var readyBatch = new List<(TriggerQueueKey Key, QueuedTrigger Item, int PrevReadyAt)>();
@@ -893,6 +915,49 @@ public static class CombatSimulator
             for (int pi = 0; pi < mod.PeriodicEffects.Count; pi++)
                 nextPeriodicMutatorMs[pi] = Math.Max(0, mod.PeriodicEffects[pi].TriggerAfterMs);
         }
+
+        // V4 奇境探险核心机制运行态（环形棋盘首尾充能、开局/周期延迟齐爆、3s 冷却过半×2、Boss 换位充能、四维背包隔空代打）
+        int p1CircularAdjacentChargeMs = Math.Clamp(mod.P1CircularAdjacentChargeMs, 0, 3000);
+        int p2CircularAdjacentChargeMs = Math.Clamp(mod.P2CircularAdjacentChargeMs, 0, 3000);
+        int p1CircularChargeNextAllowedMs = 0;
+        int p2CircularChargeNextAllowedMs = 0;
+        int p1CircularChargeTriggers = 0;
+        int p2CircularChargeTriggers = 0;
+        const int MaxCircularChargeTriggersPerSide = 30;
+
+        int p1LagBurstMs = Math.Clamp(mod.P1OpeningLagBurstMs, 0, 3000);
+        double p1LagBoostPct = double.IsFinite(mod.P1OpeningLagBoostPct) ? Math.Clamp(mod.P1OpeningLagBoostPct, 0.0, 200.0) : 0.0;
+        int p1LagPeriodicMs = mod.P1PeriodicLagBurstIntervalMs > 0 ? Math.Clamp(mod.P1PeriodicLagBurstIntervalMs, 1000, 30000) : 0;
+
+        int p2LagBurstMs = Math.Clamp(mod.P2OpeningLagBurstMs, 0, 3000);
+        double p2LagBoostPct = double.IsFinite(mod.P2OpeningLagBoostPct) ? Math.Clamp(mod.P2OpeningLagBoostPct, 0.0, 200.0) : 0.0;
+        int p2LagPeriodicMs = mod.P2PeriodicLagBurstIntervalMs > 0 ? Math.Clamp(mod.P2PeriodicLagBurstIntervalMs, 1000, 30000) : 0;
+
+        int p1HalfChargedIntervalMs = mod.P1HalfChargedMulticastIntervalMs > 0 ? Math.Clamp(mod.P1HalfChargedMulticastIntervalMs, 1000, 15000) : 0;
+        int p2HalfChargedIntervalMs = mod.P2HalfChargedMulticastIntervalMs > 0 ? Math.Clamp(mod.P2HalfChargedMulticastIntervalMs, 1000, 15000) : 0;
+        int nextP1HalfChargedMs = p1HalfChargedIntervalMs > 0 ? p1HalfChargedIntervalMs : int.MaxValue;
+        int nextP2HalfChargedMs = p2HalfChargedIntervalMs > 0 ? p2HalfChargedIntervalMs : int.MaxValue;
+        int p1HalfChargedTriggers = 0;
+        int p2HalfChargedTriggers = 0;
+        const int MaxHalfChargedTriggersPerSide = 25;
+
+        int bossSwapIntervalMs = mod.BossSwapPlayerIntervalMs > 0 ? Math.Clamp(mod.BossSwapPlayerIntervalMs, 500, 15000) : 0;
+        int bossSwapChargeMs = Math.Clamp(mod.BossSwapChargeMs, 0, 5000);
+        int nextBossSwapMs = bossSwapIntervalMs > 0 ? bossSwapIntervalMs : int.MaxValue;
+        int bossSwapTriggerCount = 0;
+        const int MaxBossSwapTriggersPerCombat = 60;
+
+        int p1ProxyStashIntervalMs = 0;
+        int p2ProxyStashIntervalMs = 0;
+        int nextP1ProxyStashMs = int.MaxValue;
+        int nextP2ProxyStashMs = int.MaxValue;
+        CardInstance? p1ProxyStashSourceCard = null;
+        CardInstance? p2ProxyStashSourceCard = null;
+        int p1ProxyStashTriggers = 0;
+        int p2ProxyStashTriggers = 0;
+        const int MaxProxyStashTriggersPerSide = 25;
+        IReadOnlyList<CardInstance>? cachedClonedModP1Stash = null;
+
         int nextSnapshotWindowEndMs = effectiveSampleInterval;
         int p1TempoElapsedMs = 0;
         int p2TempoElapsedMs = 0;
@@ -939,6 +1004,16 @@ public static class CombatSimulator
                 var pe = side.PlayerEffects;
                 for (int i = 0; i < pe.Count; i++)
                     map[pe[i]] = new RuleExecutionContext.CardOwnerLocation(side, 4);
+                var snap = side.CombatStashSnapshot;
+                if (snap != null)
+                {
+                    for (int i = 0; i < snap.Count; i++)
+                    {
+                        var sc = snap[i];
+                        if (sc != null)
+                            map[sc] = new RuleExecutionContext.CardOwnerLocation(side, 1);
+                    }
+                }
             }
             IndexSide(p1, cardOwnerMap, skillInstanceIds);
             IndexSide(p2, cardOwnerMap, skillInstanceIds);
@@ -1827,10 +1902,25 @@ public static class CombatSimulator
             return SafeMath.ToSafeInt(afterFlat * (1.0 - red / 100.0), 0, SafeMath.DefaultCombatMax);
         }
 
+        double GetLagBurstMultiplier(PlayerState actor)
+        {
+            bool isP2Actor = ReferenceEquals(actor, p2);
+            int burstMs = isP2Actor ? p2LagBurstMs : p1LagBurstMs;
+            double boostPct = isP2Actor ? p2LagBoostPct : p1LagBoostPct;
+            if (burstMs <= 0 || boostPct <= 0.0) return 1.0;
+            if (timeMs <= burstMs)
+                return 1.0 + boostPct / 100.0;
+            int periodicMs = isP2Actor ? p2LagPeriodicMs : p1LagPeriodicMs;
+            if (periodicMs > 0 && timeMs >= periodicMs && (timeMs % periodicMs) <= burstMs)
+                return 1.0 + boostPct / 100.0;
+            return 1.0;
+        }
+
         void HandleShieldApplied(PlayerState targetPlayer, int amt, bool isCrit, CardInstance? srcCard)
         {
             if (amt <= 0) return;
             double mult = mod.GetEffectiveShieldAndRegenMultiplier(targetPlayer == p2);
+            mult *= GetLagBurstMultiplier(targetPlayer);
             if (hexRuntime != null && hexRuntime.HasSandstormBoost(targetPlayer, sandstormActive))
                 mult *= 1.40;
             if (currentCastIsFinalBullet && srcCard != null && ReferenceEquals(srcCard, activeExec.CurrentCastCard))
@@ -1859,6 +1949,7 @@ public static class CombatSimulator
             if (amt <= 0) return;
             var actor = targetPlayer == p1 ? p2 : p1;
             double mult = mod.GetEffectiveDamageAndDotMultiplier(actor == p2);
+            mult *= GetLagBurstMultiplier(actor);
             if (currentCastIsFinalBullet && srcCard != null && ReferenceEquals(srcCard, activeExec.CurrentCastCard))
                 mult *= 1.50;
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
@@ -1884,6 +1975,7 @@ public static class CombatSimulator
             if (amt <= 0) return;
             var actor = targetPlayer == p1 ? p2 : p1;
             double mult = mod.GetEffectiveDamageAndDotMultiplier(actor == p2);
+            mult *= GetLagBurstMultiplier(actor);
             if (currentCastIsFinalBullet && srcCard != null && ReferenceEquals(srcCard, activeExec.CurrentCastCard))
                 mult *= 1.50;
             int finalAmt = SafeMath.ToSafeInt(amt * mult, 0, SafeMath.DefaultCombatMax);
@@ -2110,6 +2202,7 @@ public static class CombatSimulator
                     var attacker = targetPlayer == p1 ? p2 : p1;
                     bool excludeEnemyOffenseScaling = attacker == p2 && IsHealthMaxPercentDamageCard(srcCard);
                     double scaledDmg = dmg * mod.GetEffectiveDamageAndDotMultiplier(attacker == p2, excludeEnemyScaling: excludeEnemyOffenseScaling);
+                    scaledDmg *= GetLagBurstMultiplier(attacker);
                     if (hexRuntime != null)
                         scaledDmg *= hexRuntime.GetDirectDamageMultiplier(attacker, targetPlayer, sandstormActive);
                     if (currentCastIsFinalBullet && srcCard != null && ReferenceEquals(srcCard, activeExec.CurrentCastCard))
@@ -2242,6 +2335,36 @@ public static class CombatSimulator
                     finally
                     {
                         forceUseDepth--;
+                    }
+                },
+                OnForceTriggerRequested = (targetPlayer, trigNode, srcCard) =>
+                {
+                    if (trigNode == null || string.IsNullOrEmpty(trigNode.Type))
+                        return;
+                    if (dispatchDepth >= MaxDispatchDepth || tickTotalActions >= MaxTickTotalActions || combatTotalActions >= MaxCombatTotalActions)
+                        return;
+                    dispatchDepth++;
+                    try
+                    {
+                        EnsureTriggerIndex();
+                        string evType = trigNode.Type;
+                        string? attrName = trigNode.AttributeType ?? trigNode.AttributeChanged;
+                        if (ReferenceEquals(targetPlayer, p1))
+                        {
+                            p1TriggerIndex.TryGetValue(evType, out var targetList);
+                            if (targetList != null && targetList.Count > 0)
+                                DispatchMerged(targetList, null, evType, srcCard, null, targetPlayer, attrName, 0, 0);
+                        }
+                        else if (ReferenceEquals(targetPlayer, p2))
+                        {
+                            p2TriggerIndex.TryGetValue(evType, out var targetList);
+                            if (targetList != null && targetList.Count > 0)
+                                DispatchMerged(null, targetList, evType, srcCard, null, targetPlayer, attrName, 0, 0);
+                        }
+                    }
+                    finally
+                    {
+                        dispatchDepth--;
                     }
                 },
                 OnBeginSandstormRequested = () =>
@@ -2472,6 +2595,399 @@ public static class CombatSimulator
             };
         }
 
+        // ── V4 奇境探险五大战斗原语实现 ──────────────────────────────────────────
+        IReadOnlyList<CardInstance> GetCombatStashSource(PlayerState owner)
+        {
+            if (owner.CombatStashSnapshot is { Count: > 0 })
+                return owner.CombatStashSnapshot;
+            if (ReferenceEquals(owner, p1) && mod.P1StashCards is { Count: > 0 })
+            {
+                if (cachedClonedModP1Stash == null)
+                {
+                    var clonedList = new List<CardInstance>(mod.P1StashCards.Count);
+                    for (int i = 0; i < mod.P1StashCards.Count; i++)
+                    {
+                        var raw = mod.P1StashCards[i];
+                        if (raw != null)
+                            clonedList.Add(raw.CloneForCombatInternal(resetImmediately: true));
+                    }
+                    cachedClonedModP1Stash = clonedList;
+                    p1.CombatStashSnapshot = clonedList;
+                    InvalidateCardOwnerMap();
+                }
+                return cachedClonedModP1Stash;
+            }
+            return owner.Stash.Cards;
+        }
+
+        void ExecuteProjectStashToHand(PlayerState owner, CardInstance selfCard, IReadOnlyList<CardInstance>? explicitTargets, double ratio)
+        {
+            var stashItems = GetCombatStashSource(owner);
+            if (stashItems == null || stashItems.Count == 0) return;
+
+            var legalTagUnion = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            double maxDamage = 0, maxShield = 0, maxBurn = 0, maxPoison = 0;
+            for (int i = 0; i < stashItems.Count; i++)
+            {
+                var sc = stashItems[i];
+                if (sc == null || sc.IsDestroyed || sc.IsDisabled) continue;
+                foreach (var tag in sc.GetOfficialVisibleTags())
+                {
+                    if (CardTagContract.IsOfficialVisibleCardTag(tag))
+                        legalTagUnion.Add(tag.Trim());
+                }
+                maxDamage = Math.Max(maxDamage, Math.Max(0, sc.GetAttribute("DamageAmount")));
+                maxShield = Math.Max(maxShield, Math.Max(0, sc.GetAttribute("ShieldApplyAmount")));
+                maxBurn = Math.Max(maxBurn, Math.Max(0, sc.GetAttribute("BurnApplyAmount")));
+                maxPoison = Math.Max(maxPoison, Math.Max(0, sc.GetAttribute("PoisonApplyAmount")));
+            }
+
+            var recipients = new List<CardInstance>(4);
+            if (explicitTargets != null && explicitTargets.Count > 0)
+            {
+                for (int i = 0; i < explicitTargets.Count; i++)
+                {
+                    var t = explicitTargets[i];
+                    if (t != null && !recipients.Contains(t))
+                        recipients.Add(t);
+                }
+            }
+            else
+            {
+                if (selfCard != null) recipients.Add(selfCard);
+                if (selfCard != null && owner.Hand.Cards.Contains(selfCard))
+                {
+                    foreach (var nb in owner.Hand.GetNeighbors(selfCard, includeDestroyed: false))
+                    {
+                        if (!recipients.Contains(nb))
+                            recipients.Add(nb);
+                    }
+                }
+            }
+
+            double bonusDmg = Math.Round(maxDamage * ratio);
+            double bonusShield = Math.Round(maxShield * ratio);
+            double bonusBurn = Math.Round(maxBurn * ratio);
+            double bonusPoison = Math.Round(maxPoison * ratio);
+
+            for (int i = 0; i < recipients.Count; i++)
+            {
+                var target = recipients[i];
+                if (target.IsDestroyed || target.IsDisabled) continue;
+                foreach (var tag in legalTagUnion)
+                {
+                    if (!target.HasTag(tag))
+                        target.AddTag(tag, DurationTarget.Combat);
+                }
+                if (bonusDmg > 0) { target.ModifyAttribute("DamageAmount", "Add", bonusDmg, DurationTarget.Combat); MarkCardAttrDirty(target, "DamageAmount"); }
+                if (bonusShield > 0) { target.ModifyAttribute("ShieldApplyAmount", "Add", bonusShield, DurationTarget.Combat); MarkCardAttrDirty(target, "ShieldApplyAmount"); }
+                if (bonusBurn > 0) { target.ModifyAttribute("BurnApplyAmount", "Add", bonusBurn, DurationTarget.Combat); MarkCardAttrDirty(target, "BurnApplyAmount"); }
+                if (bonusPoison > 0) { target.ModifyAttribute("PoisonApplyAmount", "Add", bonusPoison, DurationTarget.Combat); MarkCardAttrDirty(target, "PoisonApplyAmount"); }
+            }
+
+            RefreshCombatAuraDependencyMask();
+            RecalculateCombatAuras();
+        }
+
+        bool ExecuteProxyFireStashCard(PlayerState owner, CardInstance? sourceCard)
+        {
+            bool isP2Owner = ReferenceEquals(owner, p2);
+            if (isP2Owner)
+            {
+                if (p2ProxyStashTriggers >= MaxProxyStashTriggersPerSide) return false;
+            }
+            else
+            {
+                if (p1ProxyStashTriggers >= MaxProxyStashTriggersPerSide) return false;
+            }
+
+            var stashItems = GetCombatStashSource(owner);
+            if (stashItems == null || stashItems.Count == 0) return false;
+
+            var candidates = new List<CardInstance>(stashItems.Count);
+            for (int i = 0; i < stashItems.Count; i++)
+            {
+                var sc = stashItems[i];
+                if (sc == null || sc.IsDestroyed || sc.IsDisabled) continue;
+                bool hasFiredAb = false;
+                for (int ai = 0; ai < sc.ActiveAbilities.Count; ai++)
+                {
+                    if (string.Equals(sc.ActiveAbilities[ai].Trigger?.Type, "TTriggerOnCardFired", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasFiredAb = true;
+                        break;
+                    }
+                }
+                if (hasFiredAb)
+                    candidates.Add(sc);
+            }
+            if (candidates.Count == 0) return false;
+
+            var picked = candidates[rng.Next(candidates.Count)];
+            if (isP2Owner) p2ProxyStashTriggers++; else p1ProxyStashTriggers++;
+
+            EnsureCardOwnerMap();
+            cardOwnerMap[picked] = new RuleExecutionContext.CardOwnerLocation(owner, 1);
+
+            var opp = isP2Owner ? p1 : p2;
+            var baseCtx = isP2Owner ? p2BaseCtx : p1BaseCtx;
+            var abCtx = baseCtx.WithCards(picked, picked, picked);
+            ValueAndConditionEvaluator.SetSandstormActive(abCtx, sandstormActive);
+            abCtx.TimeMs = timeMs;
+
+            if (recordEvents)
+            {
+                Emit(new CombatEvent
+                {
+                    TimeMs = timeMs,
+                    Type = CombatEventType.CardFired,
+                    SourcePlayerId = owner.PlayerId,
+                    TargetPlayerId = opp.PlayerId,
+                    SourceCardInstanceId = picked.InstanceId,
+                    Value = 1,
+                    Detail = "ProxyFireStash"
+                });
+            }
+
+            var prevCastCard = activeExec.CurrentCastCard;
+            var prevInCardFired = activeExec.InCardFiredExecution;
+            var prevAb = activeExec.AbilityId;
+            var prevAbObj = activeExec.Ability;
+            var prevTrigSrc = activeExec.TriggerSourceCardInstanceId;
+            activeExec.CurrentCastCard = picked;
+            activeExec.InCardFiredExecution = true;
+            activeExec.TriggerSourceCardInstanceId = sourceCard?.InstanceId ?? picked.InstanceId;
+            try
+            {
+                for (int ai = 0; ai < picked.ActiveAbilities.Count; ai++)
+                {
+                    var ab = picked.ActiveAbilities[ai];
+                    if (!string.Equals(ab.Trigger?.Type, "TTriggerOnCardFired", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                        continue;
+                    if (!TryReserveAbilityLimit(picked, ab))
+                        continue;
+                    activeExec.AbilityId = ab.Id;
+                    activeExec.Ability = ab;
+                    AbilityExecutor.ExecuteAction(ab.Action, picked, abCtx);
+                }
+            }
+            finally
+            {
+                activeExec.CurrentCastCard = prevCastCard;
+                activeExec.InCardFiredExecution = prevInCardFired;
+                activeExec.AbilityId = prevAb;
+                activeExec.Ability = prevAbObj;
+                activeExec.TriggerSourceCardInstanceId = prevTrigSrc;
+            }
+
+            SyncEnragedState(p1);
+            SyncEnragedState(p2);
+            RecalculateCombatAurasIfDynamic();
+            return true;
+        }
+
+        bool ExecuteHalfChargedMulticast(PlayerState owner, CardInstance? sourceCard)
+        {
+            bool isP2Owner = ReferenceEquals(owner, p2);
+            if (isP2Owner)
+            {
+                if (p2HalfChargedTriggers >= MaxHalfChargedTriggersPerSide) return false;
+            }
+            else
+            {
+                if (p1HalfChargedTriggers >= MaxHalfChargedTriggersPerSide) return false;
+            }
+
+            var candidates = new List<CardInstance>(owner.Hand.Cards.Count);
+            for (int i = 0; i < owner.Hand.Cards.Count; i++)
+            {
+                var c = owner.Hand.Cards[i];
+                if (c.IsDestroyed || c.IsDisabled || c.IsTransformed || c.FreezeMs > 0 || !c.HasActiveCooldown)
+                    continue;
+                int ammoMax = c.EffectiveAmmoMax;
+                if (ammoMax > 0 && c.CurrentAmmo <= 0)
+                    continue;
+                int cdMax = GetEffectiveCardCooldownMaxMs(c, owner);
+                if (cdMax > 0 && c.CooldownProgressMs * 2 >= cdMax)
+                    candidates.Add(c);
+            }
+            if (candidates.Count == 0) return false;
+
+            var picked = candidates[rng.Next(candidates.Count)];
+            if (isP2Owner) p2HalfChargedTriggers++; else p1HalfChargedTriggers++;
+
+            var opp = isP2Owner ? p1 : p2;
+            var prevTrigSrc = activeExec.TriggerSourceCardInstanceId;
+            if (sourceCard != null)
+                activeExec.TriggerSourceCardInstanceId = sourceCard.InstanceId;
+            try
+            {
+                FireCard(owner, opp, picked, isForced: true, minMulticastOverride: 2);
+            }
+            finally
+            {
+                activeExec.TriggerSourceCardInstanceId = prevTrigSrc;
+            }
+            return true;
+        }
+
+        void TryTriggerCircularAdjacentCharge(PlayerState owner, CardInstance firedCard)
+        {
+            if (!owner.Hand.IsCircular || firedCard == null || !owner.Hand.Cards.Contains(firedCard))
+                return;
+            bool isP2Owner = ReferenceEquals(owner, p2);
+            int chargeMs = isP2Owner ? p2CircularAdjacentChargeMs : p1CircularAdjacentChargeMs;
+            if (chargeMs <= 0) return;
+
+            if (isP2Owner)
+            {
+                if (p2CircularChargeTriggers >= MaxCircularChargeTriggersPerSide || timeMs < p2CircularChargeNextAllowedMs)
+                    return;
+            }
+            else
+            {
+                if (p1CircularChargeTriggers >= MaxCircularChargeTriggersPerSide || timeMs < p1CircularChargeNextAllowedMs)
+                    return;
+            }
+
+            var (leftmost, rightmost) = owner.Hand.GetActiveEndpoints();
+            if (leftmost == null || rightmost == null) return;
+
+            // 先记账再充能，严格阻断同帧链式重入死循环
+            if (isP2Owner)
+            {
+                p2CircularChargeTriggers++;
+                p2CircularChargeNextAllowedMs = timeMs + 250;
+            }
+            else
+            {
+                p1CircularChargeTriggers++;
+                p1CircularChargeNextAllowedMs = timeMs + 250;
+            }
+
+            var ownerCtx = isP2Owner ? p2BaseCtx : p1BaseCtx;
+            if (!leftmost.IsDestroyed && !leftmost.IsDisabled && leftmost.HasActiveCooldown)
+                ownerCtx.OnChargeApplied?.Invoke(leftmost, chargeMs, firedCard);
+            if (!rightmost.IsDestroyed && !rightmost.IsDisabled && rightmost.HasActiveCooldown)
+                ownerCtx.OnChargeApplied?.Invoke(rightmost, chargeMs, firedCard);
+        }
+
+        void ExecuteBossSwapAndCharge()
+        {
+            if (bossSwapTriggerCount >= MaxBossSwapTriggersPerCombat) return;
+            bossSwapTriggerCount++;
+
+            // 1. 仅在战中克隆态 p1.Hand 随机交换 2 件激活物品槽位（绝不改 originalP1 局外存档）
+            var activeP1 = new List<CardInstance>(p1.Hand.Cards.Count);
+            for (int i = 0; i < p1.Hand.Cards.Count; i++)
+            {
+                var c = p1.Hand.Cards[i];
+                if (!c.IsDestroyed && !c.IsDisabled && !c.IsTransformed && c.StartSlot >= 0)
+                    activeP1.Add(c);
+            }
+
+            if (activeP1.Count >= 2)
+            {
+                int idxA = rng.Next(activeP1.Count);
+                int idxB = rng.Next(activeP1.Count - 1);
+                if (idxB >= idxA) idxB++;
+                var cardA = activeP1[idxA];
+                var cardB = activeP1[idxB];
+
+                var snapshot = new List<(CardInstance Card, int Slot)>(p1.Hand.Cards.Count);
+                for (int i = 0; i < p1.Hand.Cards.Count; i++)
+                    snapshot.Add((p1.Hand.Cards[i], p1.Hand.Cards[i].StartSlot));
+
+                bool swapped = false;
+                if (cardA.SlotWidth == cardB.SlotWidth)
+                {
+                    (cardA.StartSlot, cardB.StartSlot) = (cardB.StartSlot, cardA.StartSlot);
+                    swapped = p1.Hand.ValidateInvariants(out _);
+                }
+                else
+                {
+                    var ordered = p1.Hand.Cards.Where(c => c.StartSlot >= 0).OrderBy(c => c.StartSlot).ToList();
+                    int posA = ordered.IndexOf(cardA);
+                    int posB = ordered.IndexOf(cardB);
+                    if (posA >= 0 && posB >= 0)
+                    {
+                        (ordered[posA], ordered[posB]) = (ordered[posB], ordered[posA]);
+                        int cursor = 0;
+                        bool packedOk = true;
+                        for (int oi = 0; oi < ordered.Count; oi++)
+                        {
+                            var oc = ordered[oi];
+                            int w = oc.SlotWidth;
+                            bool placed = false;
+                            while (cursor + w <= BoardGrid.Capacity)
+                            {
+                                bool fit = true;
+                                for (int s = cursor; s < cursor + w; s++)
+                                {
+                                    if (!p1.Hand.IsSlotUnlocked(s)) { fit = false; cursor = s + 1; break; }
+                                }
+                                if (fit)
+                                {
+                                    oc.StartSlot = cursor;
+                                    cursor += w;
+                                    placed = true;
+                                    break;
+                                }
+                            }
+                            if (!placed) { packedOk = false; break; }
+                        }
+                        swapped = packedOk && p1.Hand.ValidateInvariants(out _);
+                    }
+                }
+
+                if (!swapped)
+                {
+                    for (int i = 0; i < snapshot.Count; i++)
+                        snapshot[i].Card.StartSlot = snapshot[i].Slot;
+                }
+                else
+                {
+                    p1.Hand.Cards.Sort((x, y) => x.StartSlot.CompareTo(y.StartSlot));
+                    InvalidateCardOwnerMap();
+                    triggerIndexDirty = true;
+                    RefreshCombatAuraDependencyMask();
+                    RecalculateCombatAuras();
+                    if (recordEvents)
+                    {
+                        Emit(new CombatEvent
+                        {
+                            TimeMs = timeMs,
+                            Type = CombatEventType.CardAttributeModified,
+                            SourcePlayerId = p2.PlayerId,
+                            TargetPlayerId = p1.PlayerId,
+                            SourceCardInstanceId = cardA.InstanceId,
+                            TargetCardInstanceId = cardB.InstanceId,
+                            Detail = "BossSwapPlayerItems"
+                        });
+                    }
+                }
+            }
+
+            // 2. 给 Boss（P2）随机 1 件冷却中激活物品充能 BossSwapChargeMs
+            if (bossSwapChargeMs > 0)
+            {
+                var p2Candidates = new List<CardInstance>(p2.Hand.Cards.Count);
+                for (int i = 0; i < p2.Hand.Cards.Count; i++)
+                {
+                    var c = p2.Hand.Cards[i];
+                    if (!c.IsDestroyed && !c.IsDisabled && !c.IsTransformed && c.HasActiveCooldown)
+                        p2Candidates.Add(c);
+                }
+                if (p2Candidates.Count > 0)
+                {
+                    var pickedBoss = p2Candidates[rng.Next(p2Candidates.Count)];
+                    p2BaseCtx.OnChargeApplied?.Invoke(pickedBoss, bossSwapChargeMs, null);
+                }
+            }
+        }
+
         void EnsureMechanicRuntime()
         {
             if (mechanicRuntime != null) return;
@@ -2488,7 +3004,8 @@ public static class CombatSimulator
                     {
                         if (dmg <= 0) return;
                         var attacker = targetPlayer == p1 ? p2 : p1;
-                        int actual = ApplyPlayerDamageReduction(targetPlayer, dmg);
+                        double boostedDmg = dmg * GetLagBurstMultiplier(attacker);
+                        int actual = ApplyPlayerDamageReduction(targetPlayer, boostedDmg);
                         if (!RunBeforeDamageHook(attacker, targetPlayer, srcCard, "Direct", ref actual)) return;
                         var dmgSplit = ApplyDirectDamage(targetPlayer, actual, bypassShield);
                         if (targetPlayer == p2) p1DmgTotal += actual; else p2DmgTotal += actual;
@@ -2623,6 +3140,86 @@ public static class CombatSimulator
                             Detail = syncAttr,
                             Value = newVal
                         });
+                    },
+                    ProjectStashToHand = (owner, selfCard, explicitTargets, ratio) =>
+                    {
+                        ExecuteProjectStashToHand(owner, selfCard, explicitTargets, ratio);
+                    },
+                    ProxyFireStashCard = (owner, selfCard, intervalMs) =>
+                    {
+                        if (intervalMs is > 0)
+                        {
+                            int safeInterval = Math.Clamp(intervalMs.Value, 1000, 30000);
+                            if (ReferenceEquals(owner, p2))
+                            {
+                                p2ProxyStashIntervalMs = p2ProxyStashIntervalMs > 0 ? Math.Min(p2ProxyStashIntervalMs, safeInterval) : safeInterval;
+                                p2ProxyStashSourceCard = selfCard;
+                                nextP2ProxyStashMs = Math.Min(nextP2ProxyStashMs, timeMs + p2ProxyStashIntervalMs);
+                            }
+                            else
+                            {
+                                p1ProxyStashIntervalMs = p1ProxyStashIntervalMs > 0 ? Math.Min(p1ProxyStashIntervalMs, safeInterval) : safeInterval;
+                                p1ProxyStashSourceCard = selfCard;
+                                nextP1ProxyStashMs = Math.Min(nextP1ProxyStashMs, timeMs + p1ProxyStashIntervalMs);
+                            }
+                        }
+                        else
+                        {
+                            ExecuteProxyFireStashCard(owner, selfCard);
+                        }
+                    },
+                    TriggerHalfChargedMulticast = (owner, selfCard, intervalMs) =>
+                    {
+                        if (intervalMs is > 0)
+                        {
+                            int safeInterval = Math.Clamp(intervalMs.Value, 1000, 15000);
+                            if (ReferenceEquals(owner, p2))
+                            {
+                                p2HalfChargedIntervalMs = p2HalfChargedIntervalMs > 0 ? Math.Min(p2HalfChargedIntervalMs, safeInterval) : safeInterval;
+                                nextP2HalfChargedMs = Math.Min(nextP2HalfChargedMs, timeMs + p2HalfChargedIntervalMs);
+                            }
+                            else
+                            {
+                                p1HalfChargedIntervalMs = p1HalfChargedIntervalMs > 0 ? Math.Min(p1HalfChargedIntervalMs, safeInterval) : safeInterval;
+                                nextP1HalfChargedMs = Math.Min(nextP1HalfChargedMs, timeMs + p1HalfChargedIntervalMs);
+                            }
+                        }
+                        else
+                        {
+                            ExecuteHalfChargedMulticast(owner, selfCard);
+                        }
+                    },
+                    EnableCircularBoard = (owner, chargeMs) =>
+                    {
+                        owner.Hand.IsCircular = true;
+                        int safeCharge = Math.Clamp(chargeMs, 0, 3000);
+                        if (ReferenceEquals(owner, p2))
+                            p2CircularAdjacentChargeMs = Math.Max(p2CircularAdjacentChargeMs, safeCharge);
+                        else
+                            p1CircularAdjacentChargeMs = Math.Max(p1CircularAdjacentChargeMs, safeCharge);
+                        triggerIndexDirty = true;
+                        RefreshCombatAuraDependencyMask();
+                        RecalculateCombatAuras();
+                    },
+                    EnableLagBurst = (owner, burstMs, boostPct, periodicMs) =>
+                    {
+                        int safeBurst = Math.Clamp(burstMs, 100, 3000);
+                        double safeBoost = double.IsFinite(boostPct) ? Math.Clamp(boostPct, 0.0, 200.0) : 45.0;
+                        int safePeriodic = periodicMs > 0 ? Math.Clamp(periodicMs, 1000, 30000) : 0;
+                        if (ReferenceEquals(owner, p2))
+                        {
+                            p2LagBurstMs = Math.Max(p2LagBurstMs, safeBurst);
+                            p2LagBoostPct = Math.Max(p2LagBoostPct, safeBoost);
+                            if (safePeriodic > 0)
+                                p2LagPeriodicMs = p2LagPeriodicMs > 0 ? Math.Min(p2LagPeriodicMs, safePeriodic) : safePeriodic;
+                        }
+                        else
+                        {
+                            p1LagBurstMs = Math.Max(p1LagBurstMs, safeBurst);
+                            p1LagBoostPct = Math.Max(p1LagBoostPct, safeBoost);
+                            if (safePeriodic > 0)
+                                p1LagPeriodicMs = p1LagPeriodicMs > 0 ? Math.Min(p1LagPeriodicMs, safePeriodic) : safePeriodic;
+                        }
                     }
                 },
                 frozenDefs,
@@ -2826,8 +3423,10 @@ public static class CombatSimulator
                 {
                     FlushDirtyAurasIfNeeded();
                     EnsureTriggerIndex();
-                    p1TriggerIndex.TryGetValue(eventType, out var curP1List);
-                    p2TriggerIndex.TryGetValue(eventType, out var curP2List);
+                    List<IndexedAbility>? curP1List = null;
+                    List<IndexedAbility>? curP2List = null;
+                    if (hasP1) p1TriggerIndex.TryGetValue(eventType, out curP1List);
+                    if (hasP2) p2TriggerIndex.TryGetValue(eventType, out curP2List);
                     if (!TryPickNextSyncEntry(curP1List, curP2List, out var syncOwner, out var syncCard, out var syncAb, out var syncCtx, out var syncCounterKind))
                         break;
 
@@ -2845,6 +3444,8 @@ public static class CombatSimulator
                         syncDeferredCounters.Add((syncOwner, syncCard, syncAb, syncCtx, false));
                         continue;
                     }
+                    if (!TryReserveAbilityLimit(syncCard, syncAb))
+                        continue;
 
                     var prevAb = activeExec.AbilityId;
                     var prevAbObj = activeExec.Ability;
@@ -2949,14 +3550,18 @@ public static class CombatSimulator
                         localDeferredCounters ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
                         localDeferredCounters.Add((owner, card, ab, abCtx, false));
                     }
-                    else if (ab.Action?.Type is "TActionCardTransform" or "TActionCardTransformDestroyed")
+                    else if (ab.Action?.Type is "TActionCardTransform" or "TActionCardTransformDestroyed" or "TActionCardMirrorTransform")
                     {
+                        if (!TryReserveAbilityLimit(card, ab))
+                            return;
                         localImmediateTransforms ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext)>(2);
                         localImmediateTransforms.Add((owner, card, ab, abCtx));
                     }
                     else
                     {
                         if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                            return;
+                        if (!TryReserveAbilityLimit(card, ab))
                             return;
                         // 先序 Immediate 状态修改（如 Grabinator 0/1/6）立即执行，供后续联动能力（2）实时读取最新 Custom_*
                         FlushDirtyAurasIfNeeded();
@@ -3023,6 +3628,8 @@ public static class CombatSimulator
 
                 if (isSelfCardFired)
                 {
+                    if (!TryReserveAbilityLimit(card, ab))
+                        return;
                     localImmediate ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext)>(4);
                     localImmediate.Add((owner, card, ab, abCtx));
                 }
@@ -3060,6 +3667,8 @@ public static class CombatSimulator
                     || string.Equals(card.Template.Type, "PlayerEffect", StringComparison.OrdinalIgnoreCase)
                     || (string.Equals(ab.Priority, "Immediate", StringComparison.OrdinalIgnoreCase) && tickImmediateExecs < MaxTickImmediateExecs))
                 {
+                    if (!TryReserveAbilityLimit(card, ab))
+                        return;
                     // 同帧同步与免 250ms ICD 仅授予：Immediate 优先级（带单帧熔断上限）、系统级 PlayerEffect、以及首层开战/沙暴启动事件
                     if (!isSyncRootEvent
                         && string.Equals(ab.Priority, "Immediate", StringComparison.OrdinalIgnoreCase)
@@ -3084,6 +3693,8 @@ public static class CombatSimulator
                     int maxQueueCap = bypassIcd ? MaxTickStatGainExecs : 32;
                     if (q.Count < maxQueueCap)
                     {
+                        if (!TryReserveAbilityLimit(card, ab))
+                            return;
                         var queuedSource = eventType == "TTriggerOnCardAttributeChanged"
                             ? (targetCard ?? sourceCard)
                             : sourceCard;
@@ -3157,10 +3768,15 @@ public static class CombatSimulator
                 {
                     FlushDirtyAurasIfNeeded();
                     var (_, card, ab, abCtx) = localImmediate[i];
-                    if (card.IsDestroyed || card.IsDisabled) continue;
+                    if (card.IsDestroyed || card.IsDisabled)
+                    {
+                        ReleaseAbilityLimit(card, ab);
+                        continue;
+                    }
                     if (i > 0 && eventType != "TTriggerOnCardFired"
                         && !ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
                     {
+                        ReleaseAbilityLimit(card, ab);
                         continue;
                     }
                     var prevAb = activeExec.AbilityId;
@@ -3218,9 +3834,21 @@ public static class CombatSimulator
                 {
                     var (owner, card, ab, abCtx) = localImmediateTransforms[i];
                     bool isSubjectSide = enforceSingleSaveStop && ReferenceEquals(owner, subjectPlayer);
-                    if (isSubjectSide && savingCard != null && !ReferenceEquals(card, savingCard)) continue;
-                    if (card.IsDestroyed || card.IsDisabled) continue;
-                    if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx)) continue;
+                    if (isSubjectSide && savingCard != null && !ReferenceEquals(card, savingCard))
+                    {
+                        ReleaseAbilityLimit(card, ab);
+                        continue;
+                    }
+                    if (card.IsDestroyed || card.IsDisabled)
+                    {
+                        ReleaseAbilityLimit(card, ab);
+                        continue;
+                    }
+                    if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                    {
+                        ReleaseAbilityLimit(card, ab);
+                        continue;
+                    }
                     var prevAb = activeExec.AbilityId;
                     var prevAbObj = activeExec.Ability;
                     var prevTrigSrc = activeExec.TriggerSourceCardInstanceId;
@@ -3395,7 +4023,8 @@ public static class CombatSimulator
             {
                 while (q.Count > 0 && ((q.Peek().OwnerCard.IsDestroyed || q.Peek().OwnerCard.IsDisabled) && !q.Peek().AllowWhenDestroyed))
                 {
-                    q.Dequeue();
+                    var dropped = q.Dequeue();
+                    ReleaseAbilityLimit(dropped.OwnerCard, dropped.Ability);
                     queuedTriggerTotal--;
                 }
                 if (q.Count == 0) continue;
@@ -3409,7 +4038,8 @@ public static class CombatSimulator
                         var peek = q.Peek();
                         if ((peek.OwnerCard.IsDestroyed || peek.OwnerCard.IsDisabled) && !peek.AllowWhenDestroyed)
                         {
-                            q.Dequeue();
+                            var dropped = q.Dequeue();
+                            ReleaseAbilityLimit(dropped.OwnerCard, dropped.Ability);
                             queuedTriggerTotal--;
                             continue;
                         }
@@ -3462,6 +4092,7 @@ public static class CombatSimulator
                 var item = batchEntry.Item;
                 if ((item.OwnerCard.IsDestroyed || item.OwnerCard.IsDisabled) && !item.AllowWhenDestroyed)
                 {
+                    ReleaseAbilityLimit(item.OwnerCard, item.Ability);
                     if (!item.BypassIcd)
                         icdReadyTime[batchEntry.Key] = batchEntry.PrevReadyAt;
                     continue;
@@ -3494,6 +4125,7 @@ public static class CombatSimulator
                 // （同时放行已在入队门控消费并被同卡 Immediate 兄弟能力推进/清零的自控 Self.Custom_* 限次计数器与 Haste 锁存条件）
                 if (!EvaluateQueuedPrerequisites(item.OwnerCard, item.Ability.Prerequisites, abCtx))
                 {
+                    ReleaseAbilityLimit(item.OwnerCard, item.Ability);
                     if (!item.BypassIcd)
                         icdReadyTime[batchEntry.Key] = batchEntry.PrevReadyAt;
                     continue;
@@ -3846,6 +4478,7 @@ public static class CombatSimulator
                 DispatchEvent("TTriggerOnCardCritted", owner, card, card, owner);
             }
             DispatchEvent("TTriggerOnItemUsed", owner, card, card, owner);
+            TryTriggerCircularAdjacentCharge(owner, card);
             hexRuntime?.OnCardTriggered(owner, card, timeMs, rng);
             if (mechanicRuntime != null)
             {
@@ -3978,7 +4611,7 @@ public static class CombatSimulator
             }
         }
 
-        void FireCard(PlayerState owner, PlayerState opp, CardInstance card, bool isForced)
+        void FireCard(PlayerState owner, PlayerState opp, CardInstance card, bool isForced, int minMulticastOverride = 1)
         {
             if (card.IsDestroyed || card.IsDisabled || card.IsTransformed) return;
             if (!activeFiringCards.Add(card)) return;
@@ -4019,6 +4652,8 @@ public static class CombatSimulator
                 // #53 金·先手回响：己方本场第一个触发的主动物品获得 +1 额外触发
                 if (card.HasActiveCooldown && hexRuntime != null && hexRuntime.TryConsumeFirstStrikeEcho(owner))
                     multicast = Math.Min(MaxMulticastCasts, multicast + 1);
+                if (minMulticastOverride > multicast)
+                    multicast = Math.Clamp(minMulticastOverride, 1, MaxMulticastCasts);
 
                 bool isFinalBullet = false;
                 int ammoMax = card.EffectiveAmmoMax;
@@ -4438,6 +5073,33 @@ public static class CombatSimulator
                         }
                     }
                 }
+            }
+
+            // 5d. V4 奇境探险周期机制（冷却过半×2多重触发、Boss 战中每 2s 换位+自充、四维背包隔空代打）
+            if (timeMs >= nextP1HalfChargedMs && nextP1HalfChargedMs != int.MaxValue && p1HalfChargedIntervalMs > 0)
+            {
+                nextP1HalfChargedMs += p1HalfChargedIntervalMs;
+                ExecuteHalfChargedMulticast(p1, sourceCard: null);
+            }
+            if (timeMs >= nextP2HalfChargedMs && nextP2HalfChargedMs != int.MaxValue && p2HalfChargedIntervalMs > 0)
+            {
+                nextP2HalfChargedMs += p2HalfChargedIntervalMs;
+                ExecuteHalfChargedMulticast(p2, sourceCard: null);
+            }
+            if (timeMs >= nextBossSwapMs && nextBossSwapMs != int.MaxValue && bossSwapIntervalMs > 0)
+            {
+                nextBossSwapMs += bossSwapIntervalMs;
+                ExecuteBossSwapAndCharge();
+            }
+            if (timeMs >= nextP1ProxyStashMs && nextP1ProxyStashMs != int.MaxValue && p1ProxyStashIntervalMs > 0)
+            {
+                nextP1ProxyStashMs += p1ProxyStashIntervalMs;
+                ExecuteProxyFireStashCard(p1, p1ProxyStashSourceCard);
+            }
+            if (timeMs >= nextP2ProxyStashMs && nextP2ProxyStashMs != int.MaxValue && p2ProxyStashIntervalMs > 0)
+            {
+                nextP2ProxyStashMs += p2ProxyStashIntervalMs;
+                ExecuteProxyFireStashCard(p2, p2ProxyStashSourceCard);
             }
 
             // 6. Sandstorm（修复 P1-50：严格对齐官方 BazaarCardDealer.cs:4235-4274 sandstormElapsedMs += 50 累加器，启动帧首跳后同帧累加 50ms）

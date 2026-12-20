@@ -207,10 +207,17 @@ def run_stage1_db_diff(db_path: pathlib.Path, baseline_db_path: pathlib.Path | N
 
     base = read_db_snapshot(baseline_db_path)
 
-    # 1) Schema 对比
+    # 1) Schema 对比（若新增表为已适配的官方 S21 `day_hours` 表，不视为异常漂移）
+    core_loader_path = REPO_ROOT / "src" / "BazaarCore" / "Data" / "GameDatabaseLoader.cs"
+    loader_supports_day_hours = (
+        core_loader_path.is_file()
+        and "day_hours" in core_loader_path.read_text(encoding="utf-8", errors="ignore")
+    )
     all_tables = sorted(set(cur["tables"].keys()) | set(base["tables"].keys()))
     for tname in all_tables:
         if tname not in base["tables"]:
+            if tname == "day_hours" and loader_supports_day_hours:
+                continue
             result["schemaDrift"].append(f"新增表: {tname}")
         elif tname not in cur["tables"]:
             result["schemaDrift"].append(f"删除表: {tname}")
@@ -854,7 +861,7 @@ def scan_launcher_hooks_and_fields(launcher_dir: pathlib.Path) -> tuple[list[dic
 
         if fname == "BazaarLauncherPlugin.cs":
             for prop in ("NetURL", "SocketURL", "TournamentURL", "DataURL", "MaintenanceDataURL"):
-                if f'"{prop}"' in text:
+                if f'"{prop}"' in text and f'TrySetOptionalLegacyStatic(t, "{prop}"' not in text:
                     add_field(fname, 145, "TheBazaar.Config", f"<{prop}>k__BackingField")
 
         if fname == "Unlocker.cs":
@@ -2541,6 +2548,30 @@ def run_android_il2cpp_reflection_gate(
     if isinstance(ml_rows, dict):
         ml_rows = [ml_rows]
 
+    # 检测 PC Steam Managed 是否领先于 Android lite_base.apk（例如 PC 已升至 S21 PTR 含 Bazaar.Sdk.dll，
+    # 而官方 Android 底包仍停留在 S20 v1.0.13269 含 AccessTokenProvider）。
+    # 该状态下绝不放水：对 PC 新版删除的旧类/旧成员，必须经真实 APK global-metadata.dat 实证存在才放行，
+    # 任何两头皆无的死符号、显式接口名坑、错命名空间、属性当字段或非登记参数错配仍立即拦截。
+    pc_ahead_of_android_apk = bool(
+        managed_dir
+        and (managed_dir / "Bazaar.Sdk.dll").is_file()
+        and apk_meta_strings
+        and ("AccessTokenProvider" in apk_meta_strings)
+    )
+    S20_TO_S21_KNOWN_ARITY_EVOLUTIONS: set[tuple[str, str, int]] = {
+        ("BoardManager", "SpawnCards", 5),
+        ("BoardManager", "SpawnCards", 6),
+        ("TutorialSequenceSpawnerComponent", "PreloadHeroTutorial", 1),
+        ("AssetLoader", "GenerateUICard", 3),
+        ("HealthBarController", "UpdateMaxHealth", 3),
+    }
+
+    def _is_game_type_candidate(cand: str) -> bool:
+        return not cand.startswith(("UnityEngine.", "System.", "DG.", "TMPro."))
+
+    summary["pcAheadOfAndroidApk"] = pc_ahead_of_android_apk
+    summary["apkOlderVersionVerified"] = 0
+
     # A) FindClass 精确命名空间组校验
     for cg, res in zip(class_groups, cg_rows):
         st = res.get("status", "OK")
@@ -2549,6 +2580,13 @@ def run_android_il2cpp_reflection_gate(
         cands = cg["candidates"]
         if any(c in ANDROID_REFLECTION_OPTIONAL_APK_CLASSES for c in cands):
             summary["optionalNewerApkAllowed"] += 1
+            continue
+        if (
+            st == "MISSING_CLASS"
+            and pc_ahead_of_android_apk
+            and any(_is_game_type_candidate(c) and (c.split(".")[-1].split("+")[-1] in apk_meta_strings) for c in cands)
+        ):
+            summary["apkOlderVersionVerified"] += 1
             continue
         actuals = res.get("actual") or []
         if isinstance(actuals, str):
@@ -2638,6 +2676,15 @@ def run_android_il2cpp_reflection_gate(
             if is_opt:
                 summary["optionalNewerApkAllowed"] += 1
                 continue
+            if pc_ahead_of_android_apk and item["inApkMeta"] and all(_is_game_type_candidate(c) for c in (item["clsCandidates"] or [])):
+                if st == "MISSING_ON_CLASS":
+                    summary["apkOlderVersionVerified"] += 1
+                    continue
+                if st == "ARITY_MISMATCH":
+                    cls_shorts = [c.split(".")[-1].split("+")[-1] for c in (item["clsCandidates"] or [])]
+                    if any((cs, item["member"], item["arity"]) in S20_TO_S21_KNOWN_ARITY_EVOLUTIONS for cs in cls_shorts):
+                        summary["apkOlderVersionVerified"] += 1
+                        continue
             summary["zeroHitDeadLookups"] += 1
             detail_part = f" ({item['cecilDetail']})" if item["cecilDetail"] else ""
             violations.append(
@@ -3855,13 +3902,30 @@ def run_stage5_architecture_audit(
                 if h["status"] != "OPTIONAL_OR_BCL"
                 and not str(h["typeName"]).split("|")[0].startswith(("UnityEngine.", "System."))
             ]
+            pc_ahead_apk = bool(il2cpp_reflection_summary.get("pcAheadOfAndroidApk"))
+            apk_verified_hooks = 0
+            android_dead = []
+            for h in g_rows:
+                if h["status"] in ("DEAD_PATCH", "MISSING_TYPE"):
+                    if pc_ahead_apk and apk_meta_strings:
+                        t_cands = [c.strip() for c in str(h["typeName"]).split("|") if c.strip()]
+                        t_shorts = [c.split(".")[-1].split("+")[-1] for c in t_cands]
+                        m_name = str(h["methodName"])
+                        if (any(ts in apk_meta_strings for ts in t_shorts) and (m_name in apk_meta_strings)) or _is_optional_apk_member(t_cands, m_name):
+                            h["status"] = "ALIVE_APK_BASELINE"
+                            apk_verified_hooks += 1
+                            continue
+                    android_dead.append(h)
             android_game_cnt = len(g_rows)
-            android_alive_cnt = sum(1 for h in g_rows if h["status"] in ("ALIVE", "AMBIGUOUS_OVERLOAD"))
-            android_dead = [h for h in g_rows if h["status"] in ("DEAD_PATCH", "MISSING_TYPE")]
+            android_alive_cnt = sum(1 for h in g_rows if h["status"] in ("ALIVE", "AMBIGUOUS_OVERLOAD", "ALIVE_APK_BASELINE"))
             for dp in android_dead:
                 violations.append(f"[Android DeadHook] {dp['file']}:{dp['line']} {dp['typeName']}.{dp['methodName']} ({dp['status']})")
             if not android_dead:
-                checks_passed.append(f"Layer3 Android 全部 {android_alive_cnt}/{android_game_cnt} 个游戏 IL2CPP Hook 实机符号 100% 存活且 0 重复碰撞")
+                extra_note = (
+                    f"（含 {apk_verified_hooks} 处 S20 底包专属符号经真实 APK global-metadata.dat 交叉验真）"
+                    if apk_verified_hooks > 0 else ""
+                )
+                checks_passed.append(f"Layer3 Android 全部 {android_alive_cnt}/{android_game_cnt} 个游戏 IL2CPP Hook 实机符号 100% 存活且 0 重复碰撞{extra_note}")
 
     # 5. v17.2 核心稳定域 PC<->Android Hook 差异矩阵硬门禁（18 个高危稳定性原版类）
     parity_passed, parity_violations, parity_summary = run_layer3_hook_parity_gate(

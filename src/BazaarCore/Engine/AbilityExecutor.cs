@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using BazaarCore.Combat;
 using BazaarCore.Data;
 using BazaarCore.Models;
@@ -2386,6 +2387,7 @@ public static class AbilityExecutor
 
                 case "TActionCardTransform":
                 case "TActionCardTransformDestroyed":
+                case "TActionCardMirrorTransform":
                 {
                     if (ctx.Repo == null || action.SpawnContext == null) return false;
                     var durationTarget = ResolveDurationTarget(action.Duration, ctx.Scope);
@@ -2394,6 +2396,7 @@ public static class AbilityExecutor
                                                   && action.Duration?.Type == "TCombatDuration"
                                                   && action.Duration.DurationInMs is > 0;
                     int? timedTransformDurationMs = isTimedCombatTransform ? action.Duration!.DurationInMs!.Value : null;
+                    bool isMirrorTransform = string.Equals(action.Type, "TActionCardMirrorTransform", StringComparison.Ordinal);
                     bool isRandomTransform = IsRandomTransformTarget(action.Target);
                     bool allowDisabledTargets = string.Equals(action.Type, "TActionCardTransformDestroyed", StringComparison.Ordinal);
                     var transformTargets = ResolveTransformTargets(
@@ -2430,29 +2433,42 @@ public static class AbilityExecutor
                         bool disableTargetEnchantRetention = ReferenceEquals(card, sourceCard) && disableEnchInherit;
                         // P0-3：保留原触发上下文 TriggerSourceCard/TriggerTargetCard（修复 Grabinator 复制被摧毁敌方目标时被强行覆写为自身）
                         var transformCtx = ctx.WithCards(card, ctx.TriggerSourceCard ?? sourceCard, ctx.TriggerTargetCard ?? card);
+                        // P0-05：链式变形防洗白——原卡若本身已是临时衍生卡，则任意后续变形（即使 Duration == null）均强制维持临时态，绝不写入 TransformReplacementTemplateId
+                        bool effectiveIsTemporary = isTemporary || card.IsCombatTemporary;
+                        DurationTarget effectiveTransformDuration = card.IsCombatTemporary ? DurationTarget.Combat : durationTarget;
                         bool prevIncludeDisabled = ctx.ActiveExecution.IncludeDisabledTargets;
                         if (allowDisabledTargets)
                             ctx.ActiveExecution.IncludeDisabledTargets = true;
                         List<CardInstance> replacements;
+                        bool spawnedFromMirrorSource = false;
                         try
                         {
-                            // 求值 SpawnContext.Limit（如 Abducted Cow 的 Custom_0）期间保持原卡对 TargetResolver 可见，同时保留真实 IsDisabled 状态
-                            replacements = SpawnTransformReplacements(
-                                action.SpawnContext,
-                                transformCtx,
-                                isRandomTransform && !IsLegendaryCard(card) && !allowLegendarySpawn,
-                                owner,
-                                disableTargetEnchantRetention);
+                            if (isMirrorTransform)
+                            {
+                                replacements = SpawnMirrorReplacements(
+                                    action.SpawnContext,
+                                    transformCtx,
+                                    effectiveTransformDuration,
+                                    owner,
+                                    disableTargetEnchantRetention,
+                                    out spawnedFromMirrorSource);
+                            }
+                            else
+                            {
+                                // 求值 SpawnContext.Limit（如 Abducted Cow 的 Custom_0）期间保持原卡对 TargetResolver 可见，同时保留真实 IsDisabled 状态
+                                replacements = SpawnTransformReplacements(
+                                    action.SpawnContext,
+                                    transformCtx,
+                                    isRandomTransform && !IsLegendaryCard(card) && !allowLegendarySpawn,
+                                    owner,
+                                    disableTargetEnchantRetention);
+                            }
                         }
                         finally
                         {
                             ctx.ActiveExecution.IncludeDisabledTargets = prevIncludeDisabled;
                         }
                         if (replacements.Count == 0) continue;
-
-                        // P0-05：链式变形防洗白——原卡若本身已是临时衍生卡，则任意后续变形（即使 Duration == null）均强制维持临时态，绝不写入 TransformReplacementTemplateId
-                        bool effectiveIsTemporary = isTemporary || card.IsCombatTemporary;
-                        DurationTarget effectiveTransformDuration = card.IsCombatTemporary ? DurationTarget.Combat : durationTarget;
 
                         string? origSection = null;
                         BoardGrid? primaryGrid = null;
@@ -2482,7 +2498,42 @@ public static class AbilityExecutor
                         for (int ri = 0; ri < replacements.Count; ri++)
                         {
                             var rep = replacements[ri];
-                            CopyTransformRetentionState(card, rep, effectiveTransformDuration, disableTargetEnchantRetention, owner?.MaxEnchantmentSlots);
+                            if (isMirrorTransform && spawnedFromMirrorSource)
+                            {
+                                // S21 镜像变形：保留被镜像源卡的完整实时状态（属性层/标签/任务/附魔/弹药），
+                                // 仅兜底保留宿主缩格态（避免 Tiny Mirror 变形爆格）及源卡无附魔/多槽时的宿主兼容附魔。
+                                if (string.Equals(rep.Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                                    && card.IsTiny
+                                    && !rep.IsTiny)
+                                {
+                                    rep.ModifyAttribute("Tiny", "Set", 1, effectiveTransformDuration);
+                                }
+                                if (!disableTargetEnchantRetention && card.NonTinyEnchantmentCount > 0)
+                                {
+                                    int inheritCap = Math.Clamp(
+                                        Math.Max(owner?.MaxEnchantmentSlots ?? 1, rep.NonTinyEnchantmentCount),
+                                        1,
+                                        CardInstance.UnlimitedEnchantmentSlots);
+                                    var hostLayers = card.GetEffectiveEnchantmentLayers();
+                                    for (int hi = hostLayers.Count - 1; hi >= 0; hi--)
+                                    {
+                                        var (hEnch, _) = hostLayers[hi];
+                                        if (string.IsNullOrEmpty(hEnch)
+                                            || string.Equals(hEnch, "Tiny", StringComparison.OrdinalIgnoreCase)
+                                            || rep.HasEnchantment(hEnch)
+                                            || !IsEnchantmentCompatible(rep.Template, hEnch))
+                                            continue;
+                                        rep.TryApplyEnchantmentUnified(hEnch, effectiveTransformDuration, inheritCap, preventOverride: true);
+                                    }
+                                    rep.RebuildTierAndEnchantmentData();
+                                }
+                                rep.WasTransformed = true;
+                                rep.TransformedFromInstanceId = card.InstanceId;
+                            }
+                            else
+                            {
+                                CopyTransformRetentionState(card, rep, effectiveTransformDuration, disableTargetEnchantRetention, owner?.MaxEnchantmentSlots);
+                            }
                             rep.IsDisabled = false;
                             rep.IsDestroyed = false;
                             rep.IsTransformed = false;
@@ -2692,6 +2743,7 @@ public static class AbilityExecutor
                                     OnChargeApplied = ctx.OnChargeApplied,
                                     OnActionCostSpent = ctx.OnActionCostSpent,
                                     OnForceUseRequested = ctx.OnForceUseRequested,
+                                    OnForceTriggerRequested = ctx.OnForceTriggerRequested,
                                     OnBeginSandstormRequested = ctx.OnBeginSandstormRequested,
                                     OnQuestCompleted = ctx.OnQuestCompleted,
                                     OnQuestUpdated = ctx.OnQuestUpdated,
@@ -2752,6 +2804,46 @@ public static class AbilityExecutor
                         ctx.OnCardTransformBatch?.Invoke(owner, card, placedAll, effectiveIsTemporary, timedTransformDurationMs, origSection, slot);
                         ctx.OnBoardTopologyChanged?.Invoke(owner, replacement);
                         DispatchDetailed(ctx, "TTriggerOnCardAfterTransform", owner, sourceCard, replacement, owner);
+                    }
+                    return true;
+                }
+
+                case "TActionGameForceTrigger":
+                {
+                    if (action.Triggers == null || action.Triggers.Count == 0) return true;
+                    if (ctx.ActiveExecution.ForceTriggerDepth >= 8) return false;
+                    var targetPlayers = TargetResolver.ResolvePlayers(action.Target ?? action.TargetPlayer, ctx);
+                    if (targetPlayers.Count == 0)
+                        targetPlayers = new List<PlayerState> { ctx.SelfPlayer };
+
+                    ctx.ActiveExecution.ForceTriggerDepth++;
+                    try
+                    {
+                        for (int pi = 0; pi < targetPlayers.Count; pi++)
+                        {
+                            var tp = targetPlayers[pi];
+                            for (int ti = 0; ti < action.Triggers.Count; ti++)
+                            {
+                                var trig = action.Triggers[ti];
+                                if (trig == null || string.IsNullOrEmpty(trig.Type)) continue;
+                                if (ctx.OnForceTriggerRequested != null)
+                                {
+                                    ctx.OnForceTriggerRequested(tp, trig, sourceCard);
+                                }
+                                else if (ctx.OnDetailedTriggeredEvent != null)
+                                {
+                                    DispatchDetailed(ctx, trig.Type, tp, sourceCard, tgt: null, subj: tp, attr: trig.AttributeType ?? trig.AttributeChanged);
+                                }
+                                else
+                                {
+                                    ExecuteForceTriggerFallback(tp, trig, sourceCard, ctx);
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        ctx.ActiveExecution.ForceTriggerDepth--;
                     }
                     return true;
                 }
@@ -2838,7 +2930,7 @@ public static class AbilityExecutor
                         OutOfCombatSpawnOverflowHandlers.TryGetValue(ctx.ActiveExecution, out overflowHandler);
                     var addedSpawned = new List<CardInstance>(defaultSpawnLimit ?? 4);
                     int overflowedCount = 0;
-                    var attrDurTarget = isTemporary ? DurationTarget.Combat : DurationTarget.Permanent;
+                    var attrDurTarget = ResolveDurationTarget(action.Duration, ctx.Scope);
 
                     bool TryFinalizeAndPlaceSpawned(CardInstance c)
                     {
@@ -3462,7 +3554,7 @@ public static class AbilityExecutor
         "TActionCardEnchant" or "TActionCardEnchantRandom" => "EnchantTargets",
         "TActionCardEnchantRemove" => "EnchantRemoveTargets",
         "TActionCardForceUse" => "ForceUseTargets",
-        "TActionCardTransform" or "TActionCardTransformDestroyed" => "TransformTargets",
+        "TActionCardTransform" or "TActionCardTransformDestroyed" or "TActionCardMirrorTransform" => "TransformTargets",
         _ => null
     };
 
@@ -3747,6 +3839,240 @@ public static class AbilityExecutor
         if (worksIn.Equals("CombatOnly", StringComparison.OrdinalIgnoreCase))
             return scope == RuleScope.InCombat;
         return true;
+    }
+
+    private static readonly Regex TierScaledLimitRegex = new(
+        @"\bfirst\s+(?<seq>\d+(?:\s*»\s*\d+)+)\s+times\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// 解析能力在当前卡牌品阶下的有效单场战斗触发上限（支持固定 Limit 与多品阶递进如 Clamera [v20.2] 2»3»4）。
+    /// 未声明 Limit 或 Limit &lt;= 0 返回 null（无次数上限）。
+    /// </summary>
+    public static int? ResolveEffectiveAbilityLimit(CardInstance? card, AbilityDefinition? ab)
+    {
+        if (ab == null || ab.Limit is not > 0)
+            return null;
+
+        int baseLimit = ab.Limit.Value;
+        if (card == null || string.IsNullOrWhiteSpace(ab.InternalDescription))
+            return baseLimit;
+
+        var m = TierScaledLimitRegex.Match(ab.InternalDescription);
+        if (!m.Success)
+            return baseLimit;
+
+        string[] parts = m.Groups["seq"].Value.Split('»', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length < 2)
+            return baseLimit;
+
+        var seqVals = new int[parts.Length];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (!int.TryParse(parts[i], out seqVals[i]) || seqVals[i] <= 0)
+                return baseLimit;
+        }
+
+        // 优先匹配卡牌 Tiers 中与序列首值及逐阶值吻合的 Custom_0 / Custom_1 属性，兼顾动态属性与品阶映射
+        var tiers = card.Template.Tiers;
+        if (tiers is { Count: > 0 })
+        {
+            var orderedTiers = tiers
+                .OrderBy(kv => (int)TierHelper.ParseTier(kv.Key))
+                .ToList();
+
+            string[] candidateAttrs = ["Custom_1", "Custom_0", "Custom_2"];
+            for (int ci = 0; ci < candidateAttrs.Length; ci++)
+            {
+                string attr = candidateAttrs[ci];
+                int matchedSteps = 0;
+                bool allMatched = true;
+                for (int ti = 0; ti < orderedTiers.Count && ti < seqVals.Length; ti++)
+                {
+                    var td = orderedTiers[ti].Value;
+                    if (td?.Attributes != null && td.Attributes.TryGetValue(attr, out double tv))
+                    {
+                        if (Math.Abs(tv - seqVals[ti]) < 1e-6)
+                            matchedSteps++;
+                        else
+                        {
+                            allMatched = false;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        allMatched = false;
+                        break;
+                    }
+                }
+                if (allMatched && matchedSteps >= 2)
+                {
+                    int dynamicLimit = SafeMath.ToSafeInt(card.GetAttribute(attr), 1, SafeMath.DefaultCombatMax);
+                    if (dynamicLimit > 0)
+                        return dynamicLimit;
+                }
+            }
+
+            CardTier minTier = TierHelper.ParseTier(orderedTiers[0].Key);
+            int idx = Math.Clamp((int)card.Tier - (int)minTier, 0, seqVals.Length - 1);
+            return seqVals[idx];
+        }
+
+        return baseLimit;
+    }
+
+    private static List<CardInstance> SpawnMirrorReplacements(
+        RuleNode spawnContext,
+        RuleExecutionContext transformCtx,
+        DurationTarget maxDuration,
+        PlayerState? owner,
+        bool disableEnchInherit,
+        out bool spawnedFromMirrorSource)
+    {
+        spawnedFromMirrorSource = false;
+        RuleNode? targetFilterNode = null;
+        RuleNode? limitNode = spawnContext.Limit;
+        bool isSequential = string.Equals(spawnContext.SelectionMethod, "Sequential", StringComparison.OrdinalIgnoreCase);
+
+        if (spawnContext.Filters != null)
+        {
+            for (int i = 0; i < spawnContext.Filters.Count; i++)
+            {
+                if (string.Equals(spawnContext.Filters[i].Type, "TSpawnFilterTarget", StringComparison.Ordinal)
+                    && spawnContext.Filters[i].Target != null)
+                {
+                    targetFilterNode = spawnContext.Filters[i].Target;
+                    break;
+                }
+            }
+        }
+        if (targetFilterNode == null && spawnContext.Groups != null)
+        {
+            for (int gi = 0; gi < spawnContext.Groups.Count; gi++)
+            {
+                var grp = spawnContext.Groups[gi];
+                limitNode ??= grp.Limit;
+                if (string.Equals(grp.SelectionMethod, "Sequential", StringComparison.OrdinalIgnoreCase))
+                    isSequential = true;
+                if (grp.Filters == null) continue;
+                for (int fi = 0; fi < grp.Filters.Count; fi++)
+                {
+                    if (string.Equals(grp.Filters[fi].Type, "TSpawnFilterTarget", StringComparison.Ordinal)
+                        && grp.Filters[fi].Target != null)
+                    {
+                        targetFilterNode = grp.Filters[fi].Target;
+                        break;
+                    }
+                }
+                if (targetFilterNode != null) break;
+            }
+        }
+
+        if (targetFilterNode == null)
+        {
+            return SpawnTransformReplacements(
+                spawnContext,
+                transformCtx,
+                avoidLegendary: false,
+                owner ?? transformCtx.SelfPlayer,
+                disableEnchInherit);
+        }
+
+        var mirrorSources = TargetResolver.ResolveCards(targetFilterNode, transformCtx, int.MaxValue);
+        if (mirrorSources.Count == 0)
+            return [];
+
+        int copyCount = 1;
+        if (limitNode != null)
+        {
+            double rawLimit = ValueAndConditionEvaluator.EvaluateValue(limitNode, transformCtx, 1.0);
+            copyCount = SafeMath.ToSafeInt(rawLimit, 0, 16);
+        }
+        if (copyCount <= 0)
+            return [];
+
+        var copies = new List<CardInstance>(copyCount);
+        bool copyCombatState = transformCtx.Scope == RuleScope.InCombat;
+        int? maxSlots = owner?.MaxEnchantmentSlots;
+        for (int i = 0; i < copyCount; i++)
+        {
+            CardInstance src = mirrorSources.Count == 1
+                ? mirrorSources[0]
+                : (isSequential
+                    ? mirrorSources[i % mirrorSources.Count]
+                    : mirrorSources[transformCtx.Rng.Next(mirrorSources.Count)]);
+            copies.Add(CardInstance.CreateMirrorCopy(src, maxDuration, maxSlots, copyCombatState));
+        }
+
+        spawnedFromMirrorSource = true;
+        return copies;
+    }
+
+    private static void ExecuteForceTriggerFallback(
+        PlayerState targetPlayer,
+        RuleNode forcedTrigger,
+        CardInstance sourceCard,
+        RuleExecutionContext ctx)
+    {
+        if (string.IsNullOrEmpty(forcedTrigger.Type)) return;
+        string evType = forcedTrigger.Type;
+        string? attrName = forcedTrigger.AttributeType ?? forcedTrigger.AttributeChanged;
+        var opp = ReferenceEquals(targetPlayer, ctx.SelfPlayer) ? ctx.OpponentPlayer : ctx.SelfPlayer;
+        var baseCtx = ReferenceEquals(targetPlayer, ctx.SelfPlayer)
+            ? ctx
+            : new RuleExecutionContext(ctx.Repo, ctx.Scope, targetPlayer, opp, ctx.Rng)
+            {
+                LocalPlayerId = ctx.LocalPlayerId,
+                CurrentDay = ctx.CurrentDay,
+                CurrentHour = ctx.CurrentHour,
+                TimeMs = ctx.TimeMs,
+                CombatType = ctx.CombatType,
+                PlayMode = ctx.PlayMode,
+                CurrentEncounterId = ctx.CurrentEncounterId,
+                ActiveExecution = ctx.ActiveExecution,
+                OnForceTriggerRequested = ctx.OnForceTriggerRequested
+            };
+
+        static bool TriggerMatchesType(RuleNode? trig, string targetType)
+        {
+            if (trig == null) return false;
+            if (string.Equals(trig.Type, targetType, StringComparison.Ordinal)) return true;
+            if (string.Equals(trig.Type, "TTriggerOr", StringComparison.Ordinal) && trig.Triggers != null)
+            {
+                for (int i = 0; i < trig.Triggers.Count; i++)
+                {
+                    if (TriggerMatchesType(trig.Triggers[i], targetType))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        var cards = new List<CardInstance>(targetPlayer.Hand.Cards.Count + targetPlayer.Skills.Count + targetPlayer.SocketEffects.Count);
+        cards.AddRange(targetPlayer.Hand.Cards);
+        cards.AddRange(targetPlayer.Skills);
+        cards.AddRange(targetPlayer.SocketEffects);
+
+        for (int ci = 0; ci < cards.Count; ci++)
+        {
+            var c = cards[ci];
+            if (c.IsDestroyed || c.IsDisabled) continue;
+            var abs = c.ActiveAbilities;
+            for (int ai = 0; ai < abs.Count; ai++)
+            {
+                var ab = abs[ai];
+                if (ab.Action == null || ab.Trigger == null) continue;
+                if (!TriggerMatchesType(ab.Trigger, evType)) continue;
+                if (!IsWorksInAllowed(ab.WorksIn, ctx.Scope)) continue;
+                var abCtx = baseCtx.WithCards(c, sourceCard, null);
+                if (!MatchesTrigger(ab.Trigger, evType, c, targetPlayer, sourceCard, null, targetPlayer, attrName, 0, 0, ctx.CombatType, "", abCtx))
+                    continue;
+                if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                    continue;
+                ExecuteAction(ab.Action, c, abCtx);
+            }
+        }
     }
 
     private static List<CardInstance> SpawnTransformReplacements(

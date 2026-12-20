@@ -171,6 +171,8 @@ internal static class CloudGuard
         PatchClientWebSocket(patcher);
         PatchUnityWebRequest(patcher);
         DisableSentryIfPresent(patcher);
+        // 在网络重定向最早期（NetworkRedirectModule）即挂接 S21 PTR Bazaar.Sdk V2 协议重定向，确保早于 AppLoader 认证任务
+        Modules.BazaarSdkV2Bridge.Apply(patcher);
     }
 
     internal static void Apply(Harmony harmony)
@@ -202,11 +204,14 @@ internal static class CloudGuard
     {
         var analyticsType = GameInspector.FindTypeSafe("AnalyticsManager", "TheBazaar.AnalyticsManager");
         if (analyticsType == null) return;
-        patcher.TryPatch(
+        // 旧版正式服存在 AnalyticsManager.Initialize；S21 PTR 已移除该方法（仅保留空 Awake/Start），走跨版本条件补丁
+        Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+            patcher,
             analyticsType,
             "Initialize",
+            parameterTypes: null,
             prefix: AccessTools.Method(typeof(CloudGuard), nameof(SkipVoid)),
-            optional: true);
+            label: "CloudGuard.AnalyticsManager.Initialize");
     }
 
     private static void DisableSentryIfPresent(SafeHarmonyPatcher patcher)

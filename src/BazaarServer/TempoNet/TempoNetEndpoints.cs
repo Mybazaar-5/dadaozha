@@ -2820,6 +2820,8 @@ public static class TempoNetEndpoints
 
         string raw = await ReadBoundedBodyAsync(ctx, 8 * 1024);
         int requested = ExtractOpenChestCount(raw);
+        var requestedLegacyChestIds = ExtractRequestedChestIds(raw);
+        int effectiveSeasonId = Math.Max(1, currentSeasonId);
 
         // P1-03：严格使用 IsFoundInChests == true 的宝箱可开池（彻底排除 561 张非宝箱皮肤与全部非宝箱限定藏品）
         var chestPool = snap.ChestEntries;
@@ -2861,11 +2863,11 @@ public static class TempoNetEndpoints
         }
 
         var now = DateTime.UtcNow;
-        var chests = draws.Select(d => new ClientChestOpenResponseDto
+        var chests = draws.Select((d, idx) => new ClientChestOpenResponseDto
         {
-            id = Guid.NewGuid(),
+            id = idx < requestedLegacyChestIds.Length ? requestedLegacyChestIds[idx] : Guid.NewGuid(),
             ownerId = acc.AccountId,
-            seasonId = currentSeasonId,
+            seasonId = effectiveSeasonId,
             collectionItemId = d.CollectibleGuid,
             openedAt = now,
             isDuplicate = d.IsDuplicate,
@@ -2883,6 +2885,10 @@ public static class TempoNetEndpoints
             .Distinct()
             .ToArray();
 
+        var removedLegacyIds = requestedLegacyChestIds.Length > 0
+            ? requestedLegacyChestIds.Take(draws.Count).ToArray()
+            : null;
+
         var summary = BuildChestOpenSummary(draws, remainingChests, totalGems, snap.ByNormalizedId);
 
         return Results.Json(new AppOpenChestsResponseDto
@@ -2892,9 +2898,38 @@ public static class TempoNetEndpoints
             {
                 Wallet = BuildWallet(acc, accounts),
                 CollectionItemsAdded = addedGuids,
+                ChestsRemoved = removedLegacyIds,
             },
             summary = summary,
+            remainingChests = Math.Max(0, remainingChests),
+            unopenedChests = BuildUnopenedChests(acc, accounts),
         }, Json);
+    }
+
+    public static Guid[] ExtractRequestedChestIds(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return Array.Empty<Guid>();
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return Array.Empty<Guid>();
+            foreach (string key in new[] { "IncludedChestIDs", "includedChestIDs" })
+            {
+                if (!doc.RootElement.TryGetProperty(key, out var arr) || arr.ValueKind != JsonValueKind.Array)
+                    continue;
+                var ids = new List<Guid>();
+                foreach (var item in arr.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && Guid.TryParse(item.GetString(), out var g) && g != Guid.Empty)
+                        ids.Add(g);
+                }
+                if (ids.Count > 0)
+                    return ids.Take(MaxChestOpenBatchCount).ToArray();
+            }
+        }
+        catch { }
+        return Array.Empty<Guid>();
     }
 
     internal static int ExtractOpenChestCount(string raw)

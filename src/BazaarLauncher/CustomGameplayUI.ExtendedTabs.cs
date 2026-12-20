@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BazaarLauncher.Core;
 using BazaarLauncher.Modules;
+using BazaarLauncher.Modules.DesktopR16;
 using BazaarModSdk;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -280,10 +281,12 @@ internal sealed partial class CustomGameplayUI
         BuildSandboxGrantTab(contentRoot);
         BuildWorkshopAndModCenterTab(contentRoot);
         BuildSocialAndSpectateTab(contentRoot);
+        Desktop.Handle(5, this);
     }
 
     private void UpdateExtendedTabsVisibility()
     {
+        Desktop.Handle(6, this);
         if (_sandboxTabRoot != null) _sandboxTabRoot.SetActive(_activeTab == UiTab.Sandbox);
         if (_workshopTabRoot != null) _workshopTabRoot.SetActive(_activeTab == UiTab.Workshop);
         if (_socialTabRoot != null) _socialTabRoot.SetActive(_activeTab == UiTab.Social);

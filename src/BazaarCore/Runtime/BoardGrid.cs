@@ -12,6 +12,9 @@ public sealed class BoardGrid
     /// <summary>已解锁槽位位掩码（bit 0..9，初始通常 4/6 格，随着升级按左右对称或中心向外解锁至 1023）。</summary>
     public int UnlockedMask { get; set; } = 1023;
 
+    /// <summary>是否启用环形棋盘相邻（场上最左侧激活物品与最右侧激活物品互相视为相邻）。</summary>
+    public bool IsCircular { get; set; }
+
     public List<CardInstance> Cards { get; } = new();
 
     public BoardGrid(int unlockedMask = 1023)
@@ -1407,38 +1410,82 @@ public sealed class BoardGrid
         return true;
     }
 
-    /// <summary>获取严格相邻的左侧卡牌（右边界紧贴 origin.StartSlot）。</summary>
-    public CardInstance? GetLeftNeighbor(CardInstance origin, bool includeDestroyed = false)
+    /// <summary>获取当前棋盘最左侧与最右侧激活物品（未销毁且未禁用）；不足 2 件时返回 (null, null)。</summary>
+    public (CardInstance? Leftmost, CardInstance? Rightmost) GetActiveEndpoints()
     {
-        if (origin.StartSlot <= 0) return null;
-        return Cards
-            .FirstOrDefault(c =>
-                c != origin
-                && c.StartSlot >= 0
-                && (includeDestroyed || !c.IsDestroyed)
-                && c.StartSlot + c.SlotWidth == origin.StartSlot);
+        CardInstance? left = null;
+        CardInstance? right = null;
+        for (int i = 0; i < Cards.Count; i++)
+        {
+            var c = Cards[i];
+            if (c.StartSlot < 0 || c.IsDestroyed || c.IsDisabled) continue;
+            if (left == null || c.StartSlot < left.StartSlot) left = c;
+            if (right == null || c.StartSlot > right.StartSlot) right = c;
+        }
+        if (left == null || right == null || ReferenceEquals(left, right))
+            return (null, null);
+        return (left, right);
     }
 
-    /// <summary>获取严格相邻的右侧卡牌（左边界紧贴 origin.StartSlot + origin.SlotWidth）。</summary>
+    /// <summary>获取严格相邻的左侧卡牌（右边界紧贴 origin.StartSlot；开启环形棋盘时最左侧激活物品左邻环绕至最右侧激活物品）。</summary>
+    public CardInstance? GetLeftNeighbor(CardInstance origin, bool includeDestroyed = false)
+    {
+        if (origin.StartSlot < 0) return null;
+        if (origin.StartSlot > 0)
+        {
+            for (int i = 0; i < Cards.Count; i++)
+            {
+                var c = Cards[i];
+                if (c != origin
+                    && c.StartSlot >= 0
+                    && (includeDestroyed || !c.IsDestroyed)
+                    && c.StartSlot + c.SlotWidth == origin.StartSlot)
+                {
+                    return c;
+                }
+            }
+        }
+        if (IsCircular && !origin.IsDestroyed && !origin.IsDisabled)
+        {
+            var (leftmost, rightmost) = GetActiveEndpoints();
+            if (ReferenceEquals(origin, leftmost) && rightmost != null && !ReferenceEquals(rightmost, origin))
+                return rightmost;
+        }
+        return null;
+    }
+
+    /// <summary>获取严格相邻的右侧卡牌（左边界紧贴 origin.StartSlot + origin.SlotWidth；开启环形棋盘时最右侧激活物品右邻环绕至最左侧激活物品）。</summary>
     public CardInstance? GetRightNeighbor(CardInstance origin, bool includeDestroyed = false)
     {
         if (origin.StartSlot < 0) return null;
         int rightEdge = origin.StartSlot + origin.SlotWidth;
-        return Cards
-            .FirstOrDefault(c =>
-                c != origin
+        for (int i = 0; i < Cards.Count; i++)
+        {
+            var c = Cards[i];
+            if (c != origin
                 && c.StartSlot >= 0
                 && (includeDestroyed || !c.IsDestroyed)
-                && c.StartSlot == rightEdge);
+                && c.StartSlot == rightEdge)
+            {
+                return c;
+            }
+        }
+        if (IsCircular && !origin.IsDestroyed && !origin.IsDisabled)
+        {
+            var (leftmost, rightmost) = GetActiveEndpoints();
+            if (ReferenceEquals(origin, rightmost) && leftmost != null && !ReferenceEquals(leftmost, origin))
+                return leftmost;
+        }
+        return null;
     }
 
-    /// <summary>获取严格相邻的左右两侧卡牌。</summary>
+    /// <summary>获取严格相邻的左右两侧卡牌（2 卡环形棋盘自动去重）。</summary>
     public IEnumerable<CardInstance> GetNeighbors(CardInstance origin, bool includeDestroyed = false)
     {
         var l = GetLeftNeighbor(origin, includeDestroyed);
         if (l != null) yield return l;
         var r = GetRightNeighbor(origin, includeDestroyed);
-        if (r != null) yield return r;
+        if (r != null && !ReferenceEquals(r, l)) yield return r;
     }
 
     /// <summary>获取同一网格内 origin 左侧的所有已放置卡牌。</summary>

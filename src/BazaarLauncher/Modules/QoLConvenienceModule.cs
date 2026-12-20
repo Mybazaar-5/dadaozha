@@ -1309,11 +1309,11 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             }
             _chestSceneCurrentStateNameMethod ??= _chestSceneControllerType.GetMethod("CurrentStateName", anyInst, null, Type.EmptyTypes, null);
             _chestSceneIsTransitioningProp ??= _chestSceneControllerType.GetProperty("IsTransitioning", anyInst | BindingFlags.FlattenHierarchy);
-            _chestSceneIsTransitioningField ??= _chestSceneControllerType.GetField("_isTransitioning", anyInst | BindingFlags.FlattenHierarchy)
-                ?? _chestSceneControllerType.GetField("isTransitioning", anyInst | BindingFlags.FlattenHierarchy);
+            _chestSceneIsTransitioningField ??= BazaarSdkV2Bridge.FindConditionalField(_chestSceneControllerType, "_isTransitioning", anyInst | BindingFlags.FlattenHierarchy)
+                ?? BazaarSdkV2Bridge.FindConditionalField(_chestSceneControllerType, "isTransitioning", anyInst | BindingFlags.FlattenHierarchy);
             _chestSceneWheelProp ??= _chestSceneControllerType.GetProperty("ChestWheel", anyInst);
             _chestSceneLeverProp ??= _chestSceneControllerType.GetProperty("MultiOpenLever", anyInst);
-            _chestSceneCanShowDetailsField ??= _chestSceneControllerType.GetField("canShowDetailsPanel", anyInst);
+            _chestSceneCanShowDetailsField ??= BazaarSdkV2Bridge.FindConditionalField(_chestSceneControllerType, "canShowDetailsPanel", anyInst);
             _chestSceneMultiSelectClickMethod ??= _chestSceneControllerType.GetMethod("OnMultiSelectButtonClickedHandler", anyInst, null, Type.EmptyTypes, null);
         }
 
@@ -1712,31 +1712,27 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             }
         }
 
-        // 8. [减负 6] FastChestOpening（极速开箱：场景 14 + 单箱 12 Timeline 实时 8x / 延迟压缩 / 免 VFX / 跳过重复转钻 / 自动拉杆 / 局后领奖加速）
-        var chestType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.ChestSceneController");
+        // 8. [减负 6] FastChestOpening（极速开箱：旧版正式服 3D 宝箱场景与挑战领奖加速；S21 PTR 已重构/移除旧宝箱状态机，走跨版本条件补丁）
+        var chestType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.ChestSceneController");
         if (chestType != null)
         {
-            var chestStart = AccessTools.Method(chestType, "Start", Type.EmptyTypes);
-            if (chestStart != null)
-            {
-                patcher.TryPatchMethod(
-                    chestStart,
-                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestSceneStartPostfix)),
-                    optional: true,
-                    label: "QoL.ChestSceneController.Start");
-            }
-            var spawnChestM = AccessTools.Method(chestType, "SpawnChest");
-            if (spawnChestM != null)
-            {
-                patcher.TryPatchMethod(
-                    spawnChestM,
-                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestSceneSpawnChestPostfix)),
-                    optional: true,
-                    label: "QoL.ChestSceneController.SpawnChest");
-            }
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                chestType,
+                "Start",
+                Type.EmptyTypes,
+                postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestSceneStartPostfix)),
+                label: "QoL.ChestSceneController.Start");
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                chestType,
+                "SpawnChest",
+                parameterTypes: null,
+                postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestSceneSpawnChestPostfix)),
+                label: "QoL.ChestSceneController.SpawnChest");
         }
 
-        var chestCtrlType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.ChestController");
+        var chestCtrlType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.ChestController");
         if (chestCtrlType != null)
         {
             var cStart = AccessTools.Method(chestCtrlType, "Start", Type.EmptyTypes);
@@ -1748,148 +1744,116 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                     optional: true,
                     label: "QoL.ChestController.Start");
             }
-            var loadVfxM = AccessTools.Method(chestCtrlType, "LoadOpenVFX");
-            if (loadVfxM != null)
-            {
-                patcher.TryPatchMethod(
-                    loadVfxM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestControllerLoadOpenVfxPrefix)),
-                    optional: true,
-                    label: "QoL.ChestController.LoadOpenVFX");
-            }
-            var playDupM = AccessTools.Method(chestCtrlType, "PlayDisplayDuplicateAsync", Type.EmptyTypes);
-            if (playDupM != null)
-            {
-                patcher.TryPatchMethod(
-                    playDupM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestControllerPlayDisplayDuplicatePrefix)),
-                    optional: true,
-                    label: "QoL.ChestController.PlayDisplayDuplicateAsync");
-            }
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                chestCtrlType,
+                "LoadOpenVFX",
+                parameterTypes: null,
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestControllerLoadOpenVfxPrefix)),
+                label: "QoL.ChestController.LoadOpenVFX");
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                chestCtrlType,
+                "PlayDisplayDuplicateAsync",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestControllerPlayDisplayDuplicatePrefix)),
+                label: "QoL.ChestController.PlayDisplayDuplicateAsync");
         }
 
-        var chestRewardType = AccessTools.TypeByName("TheBazaar.ChestRewardController");
+        var chestRewardType = GameInspector.FindTypeSafe("TheBazaar.ChestRewardController");
         if (chestRewardType != null)
         {
-            var showVfxM = AccessTools.Method(chestRewardType, "ShowVFX");
-            if (showVfxM != null)
-            {
-                patcher.TryPatchMethod(
-                    showVfxM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestRewardShowVfxPrefix)),
-                    optional: true,
-                    label: "QoL.ChestRewardController.ShowVFX");
-            }
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                chestRewardType,
+                "ShowVFX",
+                parameterTypes: null,
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestRewardShowVfxPrefix)),
+                label: "QoL.ChestRewardController.ShowVFX");
         }
 
-        var chestStateBase = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.ChestSceneState");
-        if (chestStateBase != null)
-        {
-            var updGemsM = AccessTools.Method(chestStateBase, "UpdateGemsWithDelay", new[] { typeof(int) });
-            if (updGemsM != null)
-            {
-                patcher.TryPatchMethod(
-                    updGemsM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestUpdateGemsDelayPrefix)),
-                    optional: true,
-                    label: "QoL.ChestSceneState.UpdateGemsWithDelay");
-            }
-        }
+        BazaarSdkV2Bridge.PatchConditionalMethod(
+            patcher,
+            "TheBazaar.Feature.Chest.Scene.States.ChestSceneState",
+            "UpdateGemsWithDelay",
+            new[] { typeof(int) },
+            prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestUpdateGemsDelayPrefix)),
+            label: "QoL.ChestSceneState.UpdateGemsWithDelay");
 
-        var stateSelectType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.StateSelect");
-        if (stateSelectType != null)
-        {
-            var enterM = AccessTools.Method(stateSelectType, "Enter", Type.EmptyTypes);
-            if (enterM != null)
-            {
-                patcher.TryPatchMethod(
-                    enterM,
-                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
-                    optional: true,
-                    label: "QoL.StateSelect.Enter");
-            }
-        }
+        BazaarSdkV2Bridge.PatchConditionalMethod(
+            patcher,
+            "TheBazaar.Feature.Chest.Scene.States.StateSelect",
+            "Enter",
+            Type.EmptyTypes,
+            postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+            label: "QoL.StateSelect.Enter");
 
-        var stateMultiSelectType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.StateMultiSelect");
+        var stateMultiSelectType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.States.StateMultiSelect");
         if (stateMultiSelectType != null)
         {
-            var enterM = AccessTools.Method(stateMultiSelectType, "Enter", Type.EmptyTypes);
-            if (enterM != null)
-            {
-                patcher.TryPatchMethod(
-                    enterM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
-                    optional: true,
-                    label: "QoL.StateMultiSelect.Enter");
-            }
-            var showUiM = AccessTools.Method(stateMultiSelectType, "ShowUI", Type.EmptyTypes);
-            if (showUiM != null)
-            {
-                patcher.TryPatchMethod(
-                    showUiM,
-                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestMultiSelectShowUiPostfix)),
-                    optional: true,
-                    label: "QoL.StateMultiSelect.ShowUI");
-            }
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                stateMultiSelectType,
+                "Enter",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                label: "QoL.StateMultiSelect.Enter");
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                stateMultiSelectType,
+                "ShowUI",
+                Type.EmptyTypes,
+                postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestMultiSelectShowUiPostfix)),
+                label: "QoL.StateMultiSelect.ShowUI");
         }
 
-        var stateOpenType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.StateOpen");
+        var stateOpenType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.States.StateOpen");
         if (stateOpenType != null)
         {
-            var enterM = AccessTools.Method(stateOpenType, "Enter", Type.EmptyTypes);
-            if (enterM != null)
-            {
-                patcher.TryPatchMethod(
-                    enterM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
-                    optional: true,
-                    label: "QoL.StateOpen.Enter");
-            }
-            var exitM = AccessTools.Method(stateOpenType, "Exit", Type.EmptyTypes);
-            if (exitM != null)
-            {
-                patcher.TryPatchMethod(
-                    exitM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
-                    optional: true,
-                    label: "QoL.StateOpen.Exit");
-            }
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                stateOpenType,
+                "Enter",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                label: "QoL.StateOpen.Enter");
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                stateOpenType,
+                "Exit",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                label: "QoL.StateOpen.Exit");
         }
 
-        var stateMultiOpenType = AccessTools.TypeByName("TheBazaar.Feature.Chest.Scene.States.StateMultiOpen");
+        var stateMultiOpenType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.States.StateMultiOpen");
         if (stateMultiOpenType != null)
         {
-            var enterM = AccessTools.Method(stateMultiOpenType, "Enter", Type.EmptyTypes);
-            if (enterM != null)
-            {
-                patcher.TryPatchMethod(
-                    enterM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
-                    optional: true,
-                    label: "QoL.StateMultiOpen.Enter");
-            }
-            var exitM = AccessTools.Method(stateMultiOpenType, "Exit", Type.EmptyTypes);
-            if (exitM != null)
-            {
-                patcher.TryPatchMethod(
-                    exitM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
-                    optional: true,
-                    label: "QoL.StateMultiOpen.Exit");
-            }
-            var showLeverM = AccessTools.Method(stateMultiOpenType, "ShowLeverAfterTimeline", new[] { typeof(double) });
-            if (showLeverM != null)
-            {
-                patcher.TryPatchMethod(
-                    showLeverM,
-                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestShowLeverAfterTimelinePrefix)),
-                    optional: true,
-                    label: "QoL.StateMultiOpen.ShowLeverAfterTimeline");
-            }
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                stateMultiOpenType,
+                "Enter",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                label: "QoL.StateMultiOpen.Enter");
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                stateMultiOpenType,
+                "Exit",
+                Type.EmptyTypes,
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestStateEnterPrefix)),
+                label: "QoL.StateMultiOpen.Exit");
+            BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                stateMultiOpenType,
+                "ShowLeverAfterTimeline",
+                new[] { typeof(double) },
+                prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestShowLeverAfterTimelinePrefix)),
+                label: "QoL.StateMultiOpen.ShowLeverAfterTimeline");
         }
 
         // 触类旁通：开启极速开箱时同步加速局后结算宝箱掉落与挑战 3s 领奖等待
-        var eorChestType = AccessTools.TypeByName("TheBazaar.EndOfRunChestController");
+        var eorChestType = GameInspector.FindTypeSafe("TheBazaar.EndOfRunChestController");
         if (eorChestType != null)
         {
             var playFallM = AccessTools.Method(eorChestType, "PlayFallAsync", Type.EmptyTypes);
@@ -1903,19 +1867,13 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             }
         }
 
-        var eorChallengesType = AccessTools.TypeByName("TheBazaar.EndOfRunChallengesController");
-        if (eorChallengesType != null)
-        {
-            var tryClaimM = AccessTools.Method(eorChallengesType, "TryClaimAllChallenges", Type.EmptyTypes);
-            if (tryClaimM != null)
-            {
-                patcher.TryPatchMethod(
-                    tryClaimM,
-                    postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(EndOfRunTryClaimAllPostfix)),
-                    optional: true,
-                    label: "QoL.EndOfRunChallengesController.TryClaimAllChallenges");
-            }
-        }
+        BazaarSdkV2Bridge.PatchConditionalMethod(
+            patcher,
+            "TheBazaar.EndOfRunChallengesController",
+            "TryClaimAllChallenges",
+            Type.EmptyTypes,
+            postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(EndOfRunTryClaimAllPostfix)),
+            label: "QoL.EndOfRunChallengesController.TryClaimAllChallenges");
 
         // 9. [减负 8] HeroRandomExclude（主大厅随机英雄排除）
         var hsvType = AccessTools.TypeByName("TheBazaar.UI.HeroSelectButtonsView");

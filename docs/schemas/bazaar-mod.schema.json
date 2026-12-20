@@ -122,8 +122,241 @@
         "ForceUseCard",
         "EmitCustomEvent",
         "QueuePostCombatRemoveCard",
-        "QueuePostCombatModifyAttr"
+        "QueuePostCombatModifyAttr",
+        "ProjectStashToHand",
+        "ProxyFireStashCard",
+        "TriggerHalfChargedMulticast",
+        "EnableCircularBoard",
+        "EnableLagBurst"
       ]
+    },
+    "StageEffectEnum": {
+      "type": "string",
+      "enum": [
+        "UpperYellowFog",
+        "BlindBoxCards",
+        "BoardLockedChains",
+        "OpeningLagOverlay",
+        "RetroSepiaFilter"
+      ],
+      "description": "领域/事件专属舞台视觉与机制表现效果白名单。"
+    },
+    "ScheduleModeEnum": {
+      "type": "string",
+      "enum": [
+        "FixedDay",
+        "RotatingExpeditionPool",
+        "RandomFromDayPool"
+      ],
+      "description": "多探险替换遭遇集调度模式。"
+    },
+    "SpecialActionEnum": {
+      "type": "string",
+      "enum": [
+        "TagBlindChoice",
+        "PreviewAndSwapThreeItems",
+        "LockHandUntilPvp",
+        "TrialFaultModule",
+        "VersionRerollRightmost",
+        "PinRightmostHistoricalForever",
+        "ChooseGraftRecipe",
+        "ExecuteSoulGraft",
+        "ShrinkLeftmostBigItem",
+        "UpgradeStashItems",
+        "DoubleStashSellPrice",
+        "GrantHeroItemsToStash"
+      ],
+      "description": "奇遇事件与步骤专属特殊动作白名单。"
+    },
+    "EncounterCombatRules": {
+      "type": "object",
+      "description": "奇遇战斗事件专属战中规则覆盖（开局延迟齐爆、Boss 换位充能、幽灵池配置、环形棋盘与冷却过半多重触发）。",
+      "properties": {
+        "openingLagBurstMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3000
+        },
+        "openingLagPlayerBoostPct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 200
+        },
+        "bossSwapPlayerIntervalMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15000
+        },
+        "bossSwapChargeMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000
+        },
+        "poolGhostDayOffset": {
+          "type": "integer",
+          "minimum": -2,
+          "maximum": 3
+        },
+        "poolGhostRandomizeHistorical": {
+          "type": "boolean"
+        },
+        "poolGhostShrinkAllToSmall": {
+          "type": "boolean"
+        },
+        "poolGhostAutoGraftTopTwo": {
+          "type": "boolean"
+        },
+        "circularBoardTrial": {
+          "type": "boolean"
+        },
+        "halfChargedMulticastIntervalMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15000
+        }
+      }
+    },
+    "EncounterShopRules": {
+      "type": "object",
+      "description": "奇遇商店专属刷新、盲盒、折扣、直入背包与历史版本预摇规则。",
+      "properties": {
+        "filterTagChoicePool": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "blindBoxCards": {
+          "type": "boolean"
+        },
+        "freeRerolls": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20
+        },
+        "discountPct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 80
+        },
+        "purchaseDirectToStash": {
+          "type": "boolean"
+        },
+        "preRollHistoricalRevisions": {
+          "type": "boolean"
+        },
+        "crossHeroRatio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "CustomReplacementSetEntry": {
+      "type": "object",
+      "required": [
+        "templateId"
+      ],
+      "properties": {
+        "templateId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expectedType": {
+          "type": "string",
+          "default": "EventEncounter"
+        }
+      }
+    },
+    "CustomReplacementSetDefinition": {
+      "type": "object",
+      "required": [
+        "setId",
+        "hours"
+      ],
+      "properties": {
+        "setId": {
+          "$ref": "#/$defs/NamespacedIdString"
+        },
+        "entranceEncounterId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forcedDay": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 99
+        },
+        "dayPool": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 99
+          },
+          "description": "多探险轮换候选天数池（严禁包含官方远征日 6/9/10）。"
+        },
+        "scheduleMode": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ScheduleModeEnum"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "weight": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 1.0
+        },
+        "oncePerRun": {
+          "type": "boolean",
+          "default": true
+        },
+        "stageEffects": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/StageEffectEnum"
+          }
+        },
+        "forcedHour": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6
+        },
+        "slot": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "endlessRepeatIntervalDays": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 99
+        },
+        "hours": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/CustomReplacementSetEntry"
+            }
+          }
+        }
+      }
     },
     "MechanicParamTypeEnum": {
       "type": "string",
@@ -1643,6 +1876,14 @@
               "type": "null"
             }
           ]
+        },
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "单场战斗触发次数上限（如限次被动能力，可按品阶覆写或为空表示不限次）"
         }
       }
     },
@@ -4072,7 +4313,7 @@
             "string",
             "null"
           ],
-          "description": "动态 Boss 类型（如 DayStartPlayerMirror）"
+          "description": "动态 Boss 类型（DayStartPlayerMirror | PoolGhostBoss | DayScaledEncounterBoss）"
         },
         "bossHpMultiplier": {
           "type": [
@@ -4096,7 +4337,47 @@
             "string",
             "null"
           ],
-          "description": "Mod 特殊卖出原语（ExactCloneLeftmostItem | ReverseHandDirections）"
+          "description": "Mod 特殊卖出原语（ExactCloneLeftmostItem | ReverseHandDirections | ShrinkAllHandItems）"
+        },
+        "stageEffects": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/StageEffectEnum"
+          },
+          "description": "卡牌/步骤专属舞台效果白名单"
+        },
+        "combatRules": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/EncounterCombatRules"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shopRules": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/EncounterShopRules"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "specialAction": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SpecialActionEnum"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -4945,7 +5226,7 @@
             "string",
             "null"
           ],
-          "description": "动态 Boss 类型（如 DayStartPlayerMirror）"
+          "description": "动态 Boss 类型（DayStartPlayerMirror | PoolGhostBoss | DayScaledEncounterBoss）"
         },
         "bossHpMultiplier": {
           "type": [
@@ -4977,6 +5258,46 @@
             "null"
           ],
           "description": "战斗战败自定义奖励上下文"
+        },
+        "stageEffects": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/StageEffectEnum"
+          },
+          "description": "事件专属舞台效果白名单"
+        },
+        "combatRules": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/EncounterCombatRules"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shopRules": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/EncounterShopRules"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "specialAction": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SpecialActionEnum"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -5001,6 +5322,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/CustomEventDefinition"
+          }
+        },
+        "replacementSets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CustomReplacementSetDefinition"
           }
         }
       }

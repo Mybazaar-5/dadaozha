@@ -112,6 +112,15 @@
     Any: '监听任意来源 (Any)',
   };
 
+  // V15 奇境探险新增 5 大安全原语（若服务端目录未含则自动并入下拉列表，零重复）
+  const V15_WONDERLAND_OPS = [
+    { id: 'EnableCircularBoard', nameZh: '开启环形棋盘首尾相邻 (EnableCircularBoard)' },
+    { id: 'EnableLagBurst', nameZh: '开启延迟发包齐爆增幅 (EnableLagBurst)' },
+    { id: 'TriggerHalfChargedMulticast', nameZh: '触发冷却过半物品连发×2 (TriggerHalfChargedMulticast)' },
+    { id: 'ProjectStashToHand', nameZh: '四维背包穿透共享至手牌 (ProjectStashToHand)' },
+    { id: 'ProxyFireStashCard', nameZh: '隔空代打随机背包物品 (ProxyFireStashCard)' },
+  ];
+
   const PLAYER_ACTIONS = new Set([
     'TActionPlayerDamage', 'TActionPlayerShieldApply', 'TActionPlayerBurnApply', 'TActionPlayerBurnRemove',
     'TActionPlayerPoisonApply', 'TActionPlayerPoisonRemove', 'TActionPlayerHeal', 'TActionPlayerReviveHeal',
@@ -2126,6 +2135,28 @@
       parts.push(`<label><input type="checkbox" data-sp="suppressNormalDestroyTriggers" ${attrsData} ${st.suppressNormalDestroyTriggers ? 'checked' : ''} /> 屏蔽常规摧毁联动</label>`);
     } else if (st.op === 'ForceUseCard' || st.op === 'QueuePostCombatRemoveCard') {
       parts.push(`<label>目标<select data-sp="targetMode" ${attrsData}>${targetModes.map((tm) => `<option value="${escapeHtml(tm.id)}" ${tm.id === (st.targetSpec?.mode || 'Self') ? 'selected' : ''}>${escapeHtml(tm.nameZh)}</option>`).join('')}</select></label>`);
+    } else if (st.op === 'EnableCircularBoard') {
+      const chgMs = st.amount?.const ?? st.value?.const ?? 400;
+      parts.push(`<label>首尾相邻触发充能(ms)<input type="number" min="0" max="3000" step="100" data-sp="constAmount" ${attrsData} value="${escapeHtml(safeNumAttr(chgMs))}" style="width:82px;" /></label>`);
+    } else if (st.op === 'EnableLagBurst') {
+      const boostPct = st.amount?.const ?? st.value?.const ?? 45;
+      const winMs = st.delayMs?.const ?? 1000;
+      const periodMs = st.intervalMs?.const ?? 8000;
+      parts.push(`<label>齐爆增幅(%)<input type="number" min="0" max="200" step="5" data-sp="constAmount" ${attrsData} value="${escapeHtml(safeNumAttr(boostPct))}" style="width:70px;" /></label>`);
+      parts.push(`<label>蓄压窗口(ms)<input type="number" min="100" max="3000" step="100" data-sp="constDelayMs" ${attrsData} value="${escapeHtml(safeNumAttr(winMs))}" style="width:76px;" /></label>`);
+      parts.push(`<label>复发周期(ms)<input type="number" min="0" max="30000" step="500" data-sp="constIntervalMs" ${attrsData} value="${escapeHtml(safeNumAttr(periodMs))}" style="width:82px;" /></label>`);
+    } else if (st.op === 'TriggerHalfChargedMulticast') {
+      const cnt = st.count?.const ?? 1;
+      const mult = st.amount?.const ?? 2;
+      parts.push(`<label>触发件数<input type="number" min="1" max="5" step="1" data-sp="constCount" ${attrsData} value="${escapeHtml(safeNumAttr(cnt))}" style="width:62px;" /></label>`);
+      parts.push(`<label>多重倍数<input type="number" min="1" max="4" step="1" data-sp="constAmount" ${attrsData} value="${escapeHtml(safeNumAttr(mult))}" style="width:62px;" /></label>`);
+    } else if (st.op === 'ProjectStashToHand') {
+      const ratioPct = st.amount?.const ?? 50;
+      parts.push(`<label>投影目标<select data-sp="targetMode" ${attrsData}>${targetModes.map((tm) => `<option value="${escapeHtml(tm.id)}" ${tm.id === (st.targetSpec?.mode || 'Adjacent') ? 'selected' : ''}>${escapeHtml(tm.nameZh)}</option>`).join('')}</select></label>`);
+      parts.push(`<label>数值投影(%)<input type="number" min="10" max="100" step="5" data-sp="constAmount" ${attrsData} value="${escapeHtml(safeNumAttr(ratioPct))}" style="width:70px;" /></label>`);
+    } else if (st.op === 'ProxyFireStashCard') {
+      const cnt = st.count?.const ?? 1;
+      parts.push(`<label>随机代打背包件数<input type="number" min="1" max="3" step="1" data-sp="constCount" ${attrsData} value="${escapeHtml(safeNumAttr(cnt))}" style="width:68px;" /></label>`);
     }
 
     const inlineHtml = parts.length ? `<div class="step-inline-grid">${parts.join('')}</div>` : '';
@@ -2187,7 +2218,12 @@
   function renderMechanicHooksEditor(mech) {
     const mSchema = catalog().mechanicSchema || {};
     const hooksList = mSchema.hooks || [];
-    const opsList = mSchema.ops || [];
+    const baseOps = Array.isArray(mSchema.ops) ? mSchema.ops : [];
+    const existingOpIds = new Set(baseOps.map((o) => String(o.id || '').toLowerCase()));
+    const opsList = [
+      ...baseOps,
+      ...V15_WONDERLAND_OPS.filter((o) => !existingOpIds.has(o.id.toLowerCase())),
+    ];
     const scopeList = mSchema.hookScopes?.length
       ? mSchema.hookScopes
       : Object.entries(HOOK_SCOPE_ZH).map(([id, nameZh]) => ({ id, nameZh }));
@@ -2270,6 +2306,18 @@
         if (!step) return;
         if (sp === 'targetMode') {
           step.targetSpec = Object.assign({}, step.targetSpec || {}, { mode: el.value });
+        } else if (sp === 'constAmount') {
+          const n = parseFloat(el.value);
+          step.amount = { const: Number.isFinite(n) ? n : 0 };
+        } else if (sp === 'constDelayMs') {
+          const n = parseInt(el.value, 10);
+          step.delayMs = { const: Number.isFinite(n) ? Math.max(0, n) : 0 };
+        } else if (sp === 'constIntervalMs') {
+          const n = parseInt(el.value, 10);
+          step.intervalMs = { const: Number.isFinite(n) ? Math.max(0, n) : 0 };
+        } else if (sp === 'constCount') {
+          const n = parseInt(el.value, 10);
+          step.count = { const: Number.isFinite(n) ? Math.max(1, n) : 1 };
         } else if (sp === 'grantIfMissing' || sp === 'bypassShield' || sp === 'suppressNormalDestroyTriggers') {
           step[sp] = !!el.checked;
         } else if (sp === 'syncAttribute' || sp === 'vfxKey') {
@@ -2327,6 +2375,11 @@
       case 'QueuePostCombatRemoveCard': return { op: 'QueuePostCombatRemoveCard', targetSpec: { mode: 'Self', includeDisabled: true }, reason: 'shattered' };
       case 'QueuePostCombatModifyAttr': return { op: 'QueuePostCombatModifyAttr', targetSpec: { mode: 'Self', includeDisabled: true }, attribute: 'DamageAmount', operation: 'Add', value: { const: 5 }, grantIfMissing: false };
       case 'If': return { op: 'If', condition: { hasFlag: 'custom_flag', flagTarget: 'Self' }, then: [{ op: 'CancelHook' }] };
+      case 'EnableCircularBoard': return { op: 'EnableCircularBoard', amount: { const: 400 } };
+      case 'EnableLagBurst': return { op: 'EnableLagBurst', amount: { const: 45 }, delayMs: { const: 1000 }, intervalMs: { const: 8000 } };
+      case 'TriggerHalfChargedMulticast': return { op: 'TriggerHalfChargedMulticast', count: { const: 1 }, amount: { const: 2 } };
+      case 'ProjectStashToHand': return { op: 'ProjectStashToHand', targetSpec: { mode: 'Adjacent' }, amount: { const: 50 } };
+      case 'ProxyFireStashCard': return { op: 'ProxyFireStashCard', count: { const: 1 } };
       default: return { op: 'DealDamage', playerTarget: 'Opponent', amount: { const: 15 } };
     }
   }

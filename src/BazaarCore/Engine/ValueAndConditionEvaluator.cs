@@ -715,8 +715,57 @@ public static class ValueAndConditionEvaluator
             "TCardConditionalAttributeLowest" => IsExtremeAttr(card, owner, cond.ResolveCardAttributeName("Ammo"), highest: false, ctx),
             "TCardConditionalSizeLargest" => IsExtremeSize(card, owner, largest: true, ctx),
             "TCardConditionalSizeSmallest" => IsExtremeSize(card, owner, largest: false, ctx),
+            "TCardConditionalPosition" => EvaluateCardPositionCondition(cond, card, ctx),
             _ => true
         };
+    }
+
+    /// <summary>
+    /// 评估候选卡是否位于指定分区（如 SelfHand）的最左/最右端（支持 IsNot 取反，如历史卡「除己方最左侧物品外的所有物品」）。
+    /// 严格对齐 TargetResolver.NormalizeDirectionalMode，自动兼容镜渊倒转仪方向反转。
+    /// </summary>
+    private static bool EvaluateCardPositionCondition(RuleNode cond, CardInstance card, RuleExecutionContext ctx)
+    {
+        if (card.StartSlot < 0)
+            return ApplyNegation(false, cond.IsNot);
+
+        var sectionName = string.IsNullOrWhiteSpace(cond.TargetSection) ? "SelfHand" : cond.TargetSection!;
+        var selfPlayer = ctx.SelfCard != null ? TargetResolver.FindOwner(ctx.SelfCard, ctx) : ctx.SelfPlayer;
+        var oppPlayer = ReferenceEquals(selfPlayer, ctx.SelfPlayer) ? ctx.OpponentPlayer : ctx.SelfPlayer;
+
+        List<CardInstance>? pool = sectionName switch
+        {
+            "SelfHand" => selfPlayer.Hand.Cards,
+            "SelfStash" => selfPlayer.Stash.Cards,
+            "OpponentHand" => oppPlayer?.Hand.Cards,
+            "OpponentStash" => oppPlayer?.Stash.Cards,
+            _ => selfPlayer.Hand.Cards
+        };
+        if (pool == null || pool.Count == 0)
+            return ApplyNegation(false, cond.IsNot);
+
+        string? effectiveMode = TargetResolver.NormalizeDirectionalMode(cond.TargetMode ?? "LeftMostCard", ctx.SelfCard);
+        bool leftMost = string.Equals(effectiveMode, "LeftMostCard", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(effectiveMode, "LeftMost", StringComparison.OrdinalIgnoreCase);
+
+        CardInstance? extreme = null;
+        int bestSlot = leftMost ? int.MaxValue : int.MinValue;
+        for (int i = 0; i < pool.Count; i++)
+        {
+            var c = pool[i];
+            if (c.StartSlot < 0 || c.IsDestroyed || c.IsDisabled)
+                continue;
+            if (cond.ExcludeSelf == true && ReferenceEquals(c, ctx.SelfCard))
+                continue;
+            if (extreme == null || (leftMost ? c.StartSlot < bestSlot : c.StartSlot >= bestSlot))
+            {
+                extreme = c;
+                bestSlot = c.StartSlot;
+            }
+        }
+
+        bool isMatch = extreme != null && ReferenceEquals(card, extreme);
+        return ApplyNegation(isMatch, cond.IsNot);
     }
 
     private static bool EvaluateCardAttributeCondition(RuleNode cond, CardInstance card, RuleExecutionContext ctx)
@@ -1181,13 +1230,14 @@ public static class ValueAndConditionEvaluator
 
     private static bool EvaluateCurrentEncounter(RuleNode cond, RuleExecutionContext ctx)
     {
-        if (string.IsNullOrEmpty(ctx.CurrentEncounterId) || ctx.Repo == null) return false;
+        bool isNot = cond.IsNot == true;
+        if (string.IsNullOrEmpty(ctx.CurrentEncounterId) || ctx.Repo == null) return isNot;
         var enc = ctx.Repo.GetCard(ctx.CurrentEncounterId);
-        if (enc == null) return false;
+        if (enc == null) return isNot;
         var inner = cond.GetSingleCondition(GameDatabaseLoader.JsonOptions);
-        if (inner == null) return false;
-        var tempInst = new CardInstance(enc);
-        return EvaluateCardCondition(inner, tempInst, TargetResolver.GetLocalPlayer(ctx), ctx);
+        bool satisfied = inner == null
+            || EvaluateCardCondition(inner, new CardInstance(enc), TargetResolver.GetLocalPlayer(ctx), ctx);
+        return isNot ? !satisfied : satisfied;
     }
 
     public static bool EvaluateTemplateConstraint(RuleNode? constraint, CardTemplate template, string playerHero, RunMetadataOverrides? metadataOverrides = null)

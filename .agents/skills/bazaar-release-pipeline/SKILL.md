@@ -1,13 +1,13 @@
 ---
 name: bazaar-release-pipeline
 description: >-
-  《The Bazaar（大巴扎 / 大盗扎）》自建服全链路双端一键发版标准工作流（PC + 安卓 + 云服 + GitHub Release + 夸克网盘 + QQ 群双包直传 + 云端群机器人知识库 + 群公告 + 个人 QQ 完工通知）。
+  《The Bazaar（大巴扎 / 大盗扎）》自建服全链路双端一键发版标准工作流（PC + 安卓 + 云服 + GitHub Release + 阿里云 OSS 在线更新 + 夸克网盘 + QQ 群双包直传 + 云端群机器人知识库 + 群公告 + 个人 QQ 完工通知）。
   当用户提到“走一套流程”、“一键发版”、“发版”、“发版上线”、“合并提交更新安装”、“发 GitHub / 更新 Release”、“全链路发布”等关键词时立即激活本技能。
 ---
 
-# 大盗扎自建服全链路双端发版工作流（8 阶段强制闭环 SOP）
+# 大盗扎自建服全链路双端发版工作流（强制闭环 SOP）
 
-当用户触发发版指令（哪怕只说一句 **“发版”** 或 **“走一套流程”**）时，**必须按顺序无遗漏走完以下全部 8 个阶段**——包括 **安卓 Lite 壳包构建、夸克归档、QQ 群直传安卓 APK 与 PC 完整包、刷新云端群机器人知识库、发送 QQ 群更新公告**——**严禁**做到一半就停下来反问用户「要不要传 QQ 群文件 / 要不要发公告 / 要不要刷机器人知识库」！
+当用户触发发版指令（哪怕只说一句 **“发版”** 或 **“走一套流程”**）时，**必须按顺序无遗漏走完以下全部阶段**——包括 **安卓 Lite 壳包构建、阿里云 OSS 在线更新增量发布与验签、夸克归档、QQ 群直传安卓 APK 与 PC 完整包、刷新云端群机器人知识库、发送 QQ 群更新公告**——**严禁**漏掉阿里云 OSS 或做到一半就停下来反问用户「要不要传 QQ 群文件 / 要不要发公告 / 要不要刷机器人知识库」！
 
 > [!IMPORTANT]
 > **零泄露铁律**：本技能文件与所有入库脚本均会随 `.agents/skills/` 同步至 GitHub 公开仓，**严禁**在仓库内任何文件中硬编码真实服务器公网 IP、自定义端口、私钥路径、用户名路径或 Token。私有远端服务器信息一律外置到本机用户目录 `~/.bazaar-deploy.json` 与 `~/.bazaar-quark-release.json`（不入库）。
@@ -24,12 +24,13 @@ description: >-
 
 1. 检查主仓（当前仓库）、安卓仓（同级 `../thebazaar-android`）与机器人仓（同级 `../bazaar-group-bot`）均在 `main` 分支，合并待合入分支并确保无文件锁冲突（关闭运行中的 `TheBazaar` / `BazaarServer` / `BazaarHub`）。
 2. 读取 `Directory.Build.props` 当前版本号 `<Version>`，**严格沿用两段式版本号 `<X.Y>`（如 `16.8`、`16.9`、`17.0`）**（`bump_and_package.py` 三段号会触发前缀重复替换），且**小版本号 `Y` 仅到 `9` 为止，满 `9` 后进位启用新大版本号**（如 `16.9` → `17.0`、`17.9` → `18.0`，严禁出现 `16.10`）。
-3. 若本轮有新增赞助者，必须同步更新全生态 5 处致谢墙并核对测试断言：
-   - `src/BazaarHub/UI/SponsorDialog.cs`
+3. 若本轮有新增赞助者，必须同步更新全生态 5 处致谢墙并核对测试断言（**捐赠名单铁律：只增不减，严禁删除或省略任何一位历代捐赠者**）：
+   - `src/BazaarHub/UI/SponsorDialog.cs`（单一真源 `DonorWallText`）
    - `<ANDROID_REPO>/launcher-java/com/bazaar/selfhosted/BazaarBootstrapActivity.java`
    - `dist/client/README.md`
    - `dist/github-public-repo/README.md`
    - `src/BazaarCore.Tests/Wave1D_PublicSyncGateTests.cs`
+   - **每期 GitHub Release Notes 与 QQ 群更新公告也必须从 `SponsorDialog.cs` 的 `DonorWallText` 原样完整列出历代全部捐赠者名单，绝对禁止为了压缩字数或只提本期新增而漏掉之前的捐赠者！**
 4. 执行发版前静态与离线真服硬门禁（任一非 0 退出立即中止）：
    - `python tools/compat_doctor.py --strict`（必须 `100/100` GREEN；含 Stage 3 统一汉化真源、Stage 5 `ZeroShellArchitectureGate`、防反噬 Rule A–E/H 与 `tools/layer3_parity_manifest.json` 核心稳定域双端矩阵）
    - `python tools/arch_precommit_guard.py --self-test`（静态拦截正反自测 100% PASS）
@@ -138,6 +139,19 @@ python -u .agents/skills/bazaar-release-pipeline/scripts/deploy_remote.py --tag 
 
 ---
 
+## 阶段 6.5：阿里云 OSS 在线更新增量发布与 ECDSA 线上验签（必做，严禁跳过！）
+
+只要本机存在 `tools/oss.local.json` 与 `tools/oss_signing_private.pem`，**必须在阶段 5 产出 `dist/release-v<X.Y>/` 双端包后立即执行阿里云 OSS 增量去重发布**（不推 OSS 则 `v17.1+` 双端大厅点「检查更新」永远看不到新版本！）：
+
+```powershell
+python -u tools/publish_oss.py --version <X.Y> --channel stable --notes "<玩家视角精炼中文更新摘要>"
+```
+
+1. 核验输出：15 类核心产物（含 `大盗扎-win版-v<X.Y>.zip`、`大盗扎-安卓-v<X.Y>.apk`、`BazaarHub.exe`、三客户端 DLL、`BazaarCore.dll`/`BazaarServer.dll`、`historical_cards.pack`、`bazaar_console.html`、底库）无遗漏警告，未变 Blob 自动 HEAD 0 流量去重跳过，`latest.json` 与 `latest.json.sig` 原子刷新成功。
+2. 线上回拉验真：请求线上 `public/releases/stable/latest.json` 与 `latest.json.sig`，校验 `version == "<X.Y>"` 并执行 `python tools/publish_oss.py --verify ...` 确认 ECDSA P-256 签名 100% 通过！
+
+---
+
 ## 阶段 7：夸克网盘版本归档（读取本机 `~/.bazaar-quark-release.json`）
 
 遵循 `quarkclouddrive` 技能规范（每次输入先跑一次 `install.sh` 检查；统一复用 `--session-id` 与原样 `--session-input`；若返回非空 `result.notice.text` 必须在最终回复中完整原样展示）：
@@ -173,12 +187,13 @@ python -u .agents/skills/bazaar-release-pipeline/scripts/deploy_remote.py --tag 
 
 ## 最终验收与汇报门禁（缺一不可）
 
-发版结束汇报必须逐项给出实证，8 项缺一不可：
+发版结束汇报必须逐项给出实证，9 项缺一不可：
 1. 三仓 Commit ID（主仓 / 安卓仓 / 机器人仓）+ 公开仓 Commit & GitHub Release 链接；
 2. 关键产物（PC 完整包、源码包、安卓 Lite APK、`bazaar-server.tar.gz`、三客户端 DLL）大小与 SHA-256；
 3. `compat_doctor --strict` 分数、`dotnet test`（含 Rule F/G/H）通过数、`BazaarHub --self-test`、`test_bot.py`、`runtime_smoke_gate --mode server-only`（W8 ETag + 0 preview 404）结果，以及（若本轮触发 PC 原生 UI / 状态机条件卡口）无焦点 `--mode pc [--lifecycle-day2] --ui-shots` 增量 `0 NRE / 0 PickerSelfHeal / 0 Timeout after 10s / 0 hadPending=1` 与 `read_file` 像素审图结论；
 4. 本机 Steam 安装状态 + 远端 Linux 云服 `/healthz`、`/api/client-update/manifest` 与样例 Mod 验真；
-5. 夸克网盘双端目录上传状态与永久分享链接（及任何非空 `notice.text` 原文）；
-6. **QQ 群双端大包直传回执（`大盗扎-安卓-v<X.Y>.apk` + `大盗扎-win版-v<X.Y>.zip` 均已送达且云端 `outbound` 已清零）**；
-7. 云端 `bazaar-group-bot` 知识库已切至 `v<X.Y>` 在线验真 + QQ 群更新公告调度单号与结单数；
-8. 个人 QQ 完工通知送达状态。
+5. **阿里云 OSS 在线更新发布回执（新传/去重 Blob 数、线上 `public/releases/stable/latest.json` `version==<X.Y>` 与 ECDSA P-256 签名线上回拉验真通过）**；
+6. 夸克网盘双端目录上传状态与永久分享链接（及任何非空 `notice.text` 原文）；
+7. **QQ 群双端大包直传回执（`大盗扎-安卓-v<X.Y>.apk` + `大盗扎-win版-v<X.Y>.zip` 均已送达且云端 `outbound` 已清零）**；
+8. 云端 `bazaar-group-bot` 知识库已切至 `v<X.Y>` 在线验真 + QQ 群更新公告调度单号与结单数（含历代完整捐赠致谢名单核验）；
+9. 个人 QQ 完工通知送达状态。

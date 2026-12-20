@@ -47,6 +47,8 @@ public sealed class ActiveExecutionState
     /// <summary>D1-P1-15：非 CardFired（如 CanCrit 隐藏标签卡多动作链）同次执行内暴击去重状态。</summary>
     public string? LastNonCastCritExecId { get; set; }
     public CardInstance? LastNonCastCritCard { get; set; }
+    /// <summary>S21 TActionGameForceTrigger 递归深度保护计数器。</summary>
+    public int ForceTriggerDepth { get; set; }
 }
 
 /// <summary>
@@ -162,6 +164,8 @@ public sealed class RuleExecutionContext
     public Action<CardInstance, int, CardInstance?>? OnChargeApplied { get; set; }
     public Action<CardInstance, string, double>? OnActionCostSpent { get; set; }
     public Action<CardInstance, CardInstance?>? OnForceUseRequested { get; set; }
+    /// <summary>S21 TActionGameForceTrigger 回调（参数：targetPlayer, triggerNode, sourceCard），将指定触发器定向派发到目标玩家侧。</summary>
+    public Action<PlayerState, RuleNode, CardInstance>? OnForceTriggerRequested { get; set; }
     public Action? OnBeginSandstormRequested { get; set; }
     public Action<CardInstance>? OnQuestCompleted { get; set; }
     public Action<CardInstance, string, double, double, double>? OnQuestUpdated { get; set; }
@@ -312,6 +316,7 @@ public sealed class RuleExecutionContext
         ae.ExecutionContextId = null;
         ae.LastNonCastCritExecId = null;
         ae.LastNonCastCritCard = null;
+        ae.ForceTriggerDepth = 0;
     }
 
     /// <summary>释放池化上下文持有的所有对象引用，避免线程闲置时滞留对局/仓库/卡牌实例。</summary>
@@ -389,6 +394,7 @@ public sealed class RuleExecutionContext
             OnChargeApplied = OnChargeApplied,
             OnActionCostSpent = OnActionCostSpent,
             OnForceUseRequested = OnForceUseRequested,
+            OnForceTriggerRequested = OnForceTriggerRequested,
             OnBeginSandstormRequested = OnBeginSandstormRequested,
             OnQuestCompleted = OnQuestCompleted,
             OnQuestUpdated = OnQuestUpdated,

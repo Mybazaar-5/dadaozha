@@ -158,7 +158,9 @@ public sealed class HeroLevelUpParityTests
                     Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(stepId) }).Error);
 
                     int socketsAfterPick = run.Cards.Values.Count(c => c.Owner == ECombatantId.Player && c.Type == ECardType.SocketEffect);
-                    Assert.Equal(socketsBeforePick + 1, socketsAfterPick);
+                    // G-06b（#5565）：官服现行与 S21 规则下，Jules Lv3 第一次 Chef Brolin 添 1 炉，Lv8 第二次添 2 炉（总计 4 个槽位）
+                    int expectedDelta = isSecondBrolin ? 2 : 1;
+                    Assert.Equal(socketsBeforePick + expectedDelta, socketsAfterPick);
 
                     if (!isSecondBrolin)
                     {
@@ -186,16 +188,16 @@ public sealed class HeroLevelUpParityTests
         }
 
         Assert.Equal(2, lv3SocketsAfter);
-        Assert.True(sawLv8Brolin, "Jules 在 Lv8 应出现第 2 次 Chef Brolin (Level Up) 并成功新增第 3 个冰火槽位");
+        Assert.True(sawLv8Brolin, "Jules 在 Lv8 应出现第 2 次 Chef Brolin (Level Up) 并成功新增 2 个冰火槽位（总计 4 槽）");
 
-        // 校验全部 3 个冰火位位于不同已解锁槽位且互不相邻
+        // 校验全部 4 个冰火位位于不同已解锁槽位且互不相邻
         var slots = run.Cards.Values
             .Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.SocketEffect && c.Socket.HasValue)
             .Select(c => (int)c.Socket!.Value)
             .OrderBy(s => s)
             .ToList();
-        Assert.Equal(3, slots.Count);
-        Assert.Equal(3, slots.Distinct().Count());
+        Assert.Equal(4, slots.Count);
+        Assert.Equal(4, slots.Distinct().Count());
         for (int i = 1; i < slots.Count; i++)
         {
             Assert.True(slots[i] - slots[i - 1] >= 2, $"冰火位应互不相邻，实际槽位: [{string.Join(",", slots)}]");

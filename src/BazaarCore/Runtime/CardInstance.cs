@@ -1,3 +1,4 @@
+using System.Text.Json;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
@@ -149,6 +150,18 @@ public sealed class CardInstance
 
     /// <summary>镜渊倒转仪（Polarity Inverter）实例级永久方向反转标记（互换左右/最左/最右语义、文本与插画水平镜像）。</summary>
     public bool IsDirectionReversed { get; set; }
+
+    /// <summary>禁忌卡牌灵魂缝合持久化数据（记录供体、配方、标签、附魔、属性增量与缝合能力/光环摘要）。</summary>
+    public GraftedCardData? GraftedData { get; set; }
+
+    /// <summary>灵魂缝合附加的运行态能力列表（随 RebuildTierAndEnchantmentData 并入 ActiveAbilities，完整参与 CombatSimulator 结算）。</summary>
+    public List<AbilityDefinition> GraftedAbilities { get; } = new();
+
+    /// <summary>灵魂缝合附加的运行态光环列表（随 RebuildTierAndEnchantmentData 并入 ActiveAuras，完整参与 AuraEngine 结算）。</summary>
+    public List<AuraDefinition> GraftedAuras { get; } = new();
+
+    /// <summary>公开收口方法：重建品阶、附魔、任务与灵魂缝合后的有效属性/能力/光环视图。</summary>
+    public void RebuildEffectiveAbilities() => RebuildTierAndEnchantmentData();
 
     /// <summary>P0-06：变形前原卡销毁/禁用态快照，供 TimedTransformExpiry 到期还原时严守原始状态（防 TransformDestroyed 免费复活）。</summary>
     internal bool PreTransformWasDestroyed { get; set; }
@@ -1869,15 +1882,28 @@ public sealed class CardInstance
                     else
                     {
                         // 物品若未在 Tiers 显式写 "Multicast": 1（如自定义卡或原版 Combat Core），其隐含基础施放次数为 1 而非 0，
-                        // 否则 Shiny 附魔写入 attributes.Multicast=+1 会变成 0+1=1 彻底失效。
-                        double curBase = hasExisting
-                            ? existingBase
-                            : (k.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
-                               && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
-                               && v > 0
-                                ? 1.0
-                                : 0.0);
-                        BaseAttributes[k] = curBase + v;
+                        // 否则 Shiny 附魔写入 attributes.Multicast=+1 会变成 0+1=1 彻底失效；
+                        // 但若同一附魔自身同时带有 TTargetCardSelf 的 Multicast 修改光环（如官方 Combat Core Shiny 的
+                        // Attributes:{Multicast:1} + Aura:Add Multicast 1，或历史包快照残留），则 Attributes.Multicast 仅为基底占位，
+                        // 严禁把 v 再次叠加到隐含基底 1 上（否则出现 1+1+1=3x 或 1+2+1=4x 异常多重）。
+                        bool isMulticastSelfAuraOverlap = k.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
+                            && HasSelfAttributeModifyAura(ench.Auras, "Multicast");
+                        if (isMulticastSelfAuraOverlap)
+                        {
+                            if (!hasExisting && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                                BaseAttributes[k] = 1.0;
+                        }
+                        else
+                        {
+                            double curBase = hasExisting
+                                ? existingBase
+                                : (k.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
+                                   && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                                   && v > 0
+                                    ? 1.0
+                                    : 0.0);
+                            BaseAttributes[k] = curBase + v;
+                        }
                     }
                 }
                 if (perEnchIso != null)
@@ -1970,6 +1996,261 @@ public sealed class CardInstance
                 }
             }
         }
+
+        // 叠加禁忌卡牌灵魂缝合（GraftedData）的属性增量、主被动能力与光环
+        if (GraftedData?.GraftedAttrBonuses is { Count: > 0 } graftBonuses)
+        {
+            foreach (var (gk, gv) in graftBonuses)
+            {
+                if (string.IsNullOrWhiteSpace(gk) || !double.IsFinite(gv) || Math.Abs(gv) < 1e-9)
+                    continue;
+                bool hasExisting = BaseAttributes.TryGetValue(gk, out double existingBase);
+                if (gk.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
+                    && !hasExisting
+                    && gv > 0)
+                {
+                    BaseAttributes[gk] = 1.0 + gv;
+                }
+                else if (gk.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase))
+                {
+                    double nextCd = (hasExisting ? existingBase : 0.0) + gv;
+                    BaseAttributes[gk] = Math.Max(1000.0, nextCd);
+                }
+                else
+                {
+                    BaseAttributes[gk] = (hasExisting ? existingBase : 0.0) + gv;
+                }
+            }
+            AttributeVersion++;
+        }
+        if (GraftedAbilities.Count > 0)
+        {
+            for (int gi = 0; gi < GraftedAbilities.Count; gi++)
+                ActiveAbilities.Add(GraftedAbilities[gi]);
+        }
+        if (GraftedAuras.Count > 0)
+        {
+            for (int gi = 0; gi < GraftedAuras.Count; gi++)
+                ActiveAuras.Add(GraftedAuras[gi]);
+        }
+    }
+
+    private static readonly HashSet<string> GraftExcludedAttributes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "BuyPrice", "SellPrice", "CooldownMax", "AmmoMax", "Ammo",
+        "Multicast", "Tiny", "Disabled", "Destroyed", "Freeze", "Slow", "Haste"
+    };
+
+    /// <summary>
+    /// 禁忌卡牌灵魂缝合唯一权威收口原语：
+    /// 1. 合法标签统一经 <see cref="CardTagContract.TryAcceptVisibleTag"/> 过滤合并（严禁写入 "Tiny" 伪标签）；
+    /// 2. 供体附魔统一经 <see cref="TryApplyEnchantmentUnified"/>（Rule I）按槽位上限合入；
+    /// 3. 供体主动能力重映射为宿主自身 <c>TTriggerOnCardFired</c>（附带单场熔断上限防 A↔B 自充能死循环），被动与光环一并克隆注入 <see cref="GraftedAbilities"/>/<see cref="GraftedAuras"/>；
+    /// 4. 按配方计算冷却与尺寸覆盖：<c>CompactCarrier</c> 取较小尺寸与 <c>max(1000, round(minCd * 1.15))</c>；<c>DualCore</c> 全属性 100% 叠加；<c>MutantCatalyst</c> <c>Multicast +1</c>。
+    /// </summary>
+    public GraftedCardData ApplyGraftedSoul(
+        CardTemplate donorTemplate,
+        string recipeId,
+        int maxEnchantSlots = 2,
+        CardTier donorTier = CardTier.Bronze,
+        IReadOnlyList<string>? donorEnchantments = null,
+        IReadOnlyDictionary<string, double>? donorAttrSnapshot = null)
+    {
+        ArgumentNullException.ThrowIfNull(donorTemplate);
+
+        string normalizedRecipe = recipeId?.Trim() switch
+        {
+            var r when string.Equals(r, GraftedCardData.RecipeCompactCarrier, StringComparison.OrdinalIgnoreCase) => GraftedCardData.RecipeCompactCarrier,
+            var r when string.Equals(r, GraftedCardData.RecipeMutantCatalyst, StringComparison.OrdinalIgnoreCase) => GraftedCardData.RecipeMutantCatalyst,
+            _ => GraftedCardData.RecipeDualCore
+        };
+
+        // 先清除旧缝合态并重建干净底表，确保多次重缝幂等不叠错
+        GraftedData = null;
+        GraftedAbilities.Clear();
+        GraftedAuras.Clear();
+        RebuildTierAndEnchantmentData();
+
+        var donorProbe = new CardInstance(donorTemplate, donorTier);
+        var donorAttrs = new Dictionary<string, double>(donorProbe.BaseAttributes, StringComparer.OrdinalIgnoreCase);
+        if (donorAttrSnapshot != null)
+        {
+            foreach (var (k, v) in donorAttrSnapshot)
+            {
+                if (!string.IsNullOrWhiteSpace(k) && double.IsFinite(v))
+                    donorAttrs[k] = v;
+            }
+        }
+
+        double hostBaseCd = BaseAttributes.GetValueOrDefault("CooldownMax", 0.0);
+        double donorCd = donorAttrs.GetValueOrDefault("CooldownMax", 0.0);
+
+        var data = new GraftedCardData
+        {
+            DonorTemplateId = donorTemplate.Id,
+            DonorTitleZh = !string.IsNullOrWhiteSpace(donorTemplate.Localization?.Title?.Text)
+                ? donorTemplate.Localization!.Title!.Text!
+                : donorTemplate.InternalName,
+            DonorTitleEn = donorTemplate.InternalName,
+            RecipeId = normalizedRecipe
+        };
+
+        // 1. 合法标签经 CardTagContract 唯一闸门合入（绝不将 "Tiny" 等伪标签写入 *Tags）
+        var existingTags = new HashSet<string>(GetOfficialVisibleTags(), StringComparer.OrdinalIgnoreCase);
+        if (donorTemplate.Tags != null)
+        {
+            for (int i = 0; i < donorTemplate.Tags.Count; i++)
+            {
+                string rawTag = donorTemplate.Tags[i];
+                if (!CardTagContract.TryAcceptVisibleTag(rawTag))
+                    continue;
+                string cleanTag = rawTag.Trim();
+                if (!existingTags.Contains(cleanTag))
+                {
+                    AddTag(cleanTag, DurationTarget.Permanent);
+                    existingTags.Add(cleanTag);
+                }
+                if (!data.GraftedTags.Contains(cleanTag, StringComparer.OrdinalIgnoreCase))
+                    data.GraftedTags.Add(cleanTag);
+            }
+        }
+
+        // 2. 供体附魔严格走 TryApplyEnchantmentUnified（Rule I）
+        int safeMaxEnchantSlots = Math.Clamp(maxEnchantSlots, 1, UnlimitedEnchantmentSlots);
+        if (donorEnchantments != null)
+        {
+            for (int i = 0; i < donorEnchantments.Count; i++)
+            {
+                string rawEnch = donorEnchantments[i];
+                if (string.IsNullOrWhiteSpace(rawEnch)) continue;
+                string cleanEnch = rawEnch.Trim();
+                var res = TryApplyEnchantmentUnified(cleanEnch, DurationTarget.Permanent, safeMaxEnchantSlots, preventOverride: false);
+                if (res.Applied
+                    && !string.Equals(cleanEnch, "Tiny", StringComparison.OrdinalIgnoreCase)
+                    && !data.GraftedEnchantments.Contains(cleanEnch, StringComparer.OrdinalIgnoreCase))
+                {
+                    data.GraftedEnchantments.Add(cleanEnch);
+                }
+            }
+        }
+
+        // 3. 配方专属尺寸、冷却、多重施放与数值倍率结算
+        double attrScale = normalizedRecipe == GraftedCardData.RecipeDualCore ? 1.0 : 0.75;
+        if (normalizedRecipe == GraftedCardData.RecipeCompactCarrier)
+        {
+            CardSize smaller = EffectiveSize.SlotCount() <= donorTemplate.CardSize.SlotCount()
+                ? EffectiveSize
+                : donorTemplate.CardSize;
+            SizeOverride = smaller;
+
+            double minCd = (hostBaseCd > 0 && donorCd > 0)
+                ? Math.Min(hostBaseCd, donorCd)
+                : Math.Max(hostBaseCd, donorCd);
+            if (minCd > 0)
+            {
+                double targetCd = Math.Max(1000.0, Math.Round(minCd * 1.15));
+                double cdDelta = targetCd - hostBaseCd;
+                if (Math.Abs(cdDelta) >= 1e-6)
+                    data.GraftedAttrBonuses["CooldownMax"] = cdDelta;
+            }
+        }
+        else
+        {
+            if (hostBaseCd <= 0 && donorCd > 0)
+                data.GraftedAttrBonuses["CooldownMax"] = Math.Max(1000.0, donorCd);
+
+            if (normalizedRecipe == GraftedCardData.RecipeMutantCatalyst)
+                data.GraftedAttrBonuses["Multicast"] = 1.0;
+        }
+
+        foreach (var (attrKey, attrVal) in donorAttrs)
+        {
+            if (string.IsNullOrWhiteSpace(attrKey)
+                || GraftExcludedAttributes.Contains(attrKey)
+                || attrKey.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase)
+                || !double.IsFinite(attrVal)
+                || Math.Abs(attrVal) < 1e-9)
+                continue;
+
+            double scaled = Math.Abs(attrScale - 1.0) < 1e-9
+                ? attrVal
+                : (Math.Abs(attrVal) >= 1.0 ? Math.Round(attrVal * attrScale) : Math.Round(attrVal * attrScale, 3));
+            if (Math.Abs(scaled) >= 1e-9)
+                data.GraftedAttrBonuses[attrKey] = data.GraftedAttrBonuses.GetValueOrDefault(attrKey, 0.0) + scaled;
+        }
+
+        // 4. 克隆并重映射供体主/被动能力与光环（强加单场熔断上限防 A↔B 自充能死循环）
+        var jsonOpts = GameDatabaseLoader.JsonOptions;
+        for (int ai = 0; ai < donorProbe.ActiveAbilities.Count; ai++)
+        {
+            var srcAb = donorProbe.ActiveAbilities[ai];
+            string rawJson = JsonSerializer.Serialize(srcAb, jsonOpts);
+            var clonedAb = JsonSerializer.Deserialize<AbilityDefinition>(rawJson, jsonOpts);
+            if (clonedAb == null) continue;
+
+            string graftedId = $"graft_{donorTemplate.Id}_{srcAb.Id}_{ai}";
+            clonedAb.Id = graftedId;
+
+            bool isFiredTrigger = string.Equals(clonedAb.Trigger?.Type, "TTriggerOnCardFired", StringComparison.OrdinalIgnoreCase);
+            if (isFiredTrigger)
+            {
+                // 主动能力统一重映射到宿主自身 TTriggerOnCardFired
+                clonedAb.Trigger = new RuleNode { Type = "TTriggerOnCardFired" };
+                data.GraftedActiveAbilityIds.Add(graftedId);
+            }
+            else
+            {
+                data.GraftedPassiveAbilityIds.Add(graftedId);
+            }
+
+            // 防 A↔B 自充能/强触发无限死循环熔断：充能/强用类上限 6 次，普通缝合能力上限 25 次
+            bool hasLoopRiskAction = rawJson.Contains("TActionCardCharge", StringComparison.OrdinalIgnoreCase)
+                || rawJson.Contains("TActionCardForceUse", StringComparison.OrdinalIgnoreCase)
+                || rawJson.Contains("TActionCardReload", StringComparison.OrdinalIgnoreCase);
+            int safeLimit = hasLoopRiskAction ? 6 : 25;
+            if (!clonedAb.Limit.HasValue || clonedAb.Limit.Value <= 0 || clonedAb.Limit.Value > safeLimit)
+                clonedAb.Limit = safeLimit;
+
+            GraftedAbilities.Add(clonedAb);
+        }
+
+        for (int aui = 0; aui < donorProbe.ActiveAuras.Count; aui++)
+        {
+            var srcAu = donorProbe.ActiveAuras[aui];
+            string rawJson = JsonSerializer.Serialize(srcAu, jsonOpts);
+            var clonedAu = JsonSerializer.Deserialize<AuraDefinition>(rawJson, jsonOpts);
+            if (clonedAu == null) continue;
+            string graftedAuraId = $"graft_aura_{donorTemplate.Id}_{srcAu.Id}_{aui}";
+            clonedAu.Id = graftedAuraId;
+            GraftedAuras.Add(clonedAu);
+            data.GraftedAuraIds.Add(graftedAuraId);
+        }
+
+        string recipeLabelZh = normalizedRecipe switch
+        {
+            GraftedCardData.RecipeCompactCarrier => "压缩载体",
+            GraftedCardData.RecipeMutantCatalyst => "异变催化",
+            _ => "双核共鸣"
+        };
+        data.GraftedSummaryZh = $"灵魂缝合〔{recipeLabelZh}〕← {data.DonorTitleZh}";
+
+        GraftedData = data;
+        RebuildTierAndEnchantmentData();
+        RefillAmmoToMax();
+        MarkAttributeDirty();
+        return data;
+    }
+
+    private void CopyGraftedStateTo(CardInstance target)
+    {
+        target.GraftedData = GraftedData?.Clone();
+        target.GraftedAbilities.Clear();
+        for (int i = 0; i < GraftedAbilities.Count; i++)
+            target.GraftedAbilities.Add(GraftedAbilities[i]);
+        target.GraftedAuras.Clear();
+        for (int i = 0; i < GraftedAuras.Count; i++)
+            target.GraftedAuras.Add(GraftedAuras[i]);
     }
 
     public double GetPermanentAttributeBase(string attr) => GetPermanentAttributeBase(attr, AttachedStandardPrices);
@@ -3836,6 +4117,130 @@ public sealed class CardInstance
         MarkAttributeDirty();
     }
 
+    private static bool HasSelfAttributeModifyAura(Dictionary<string, AuraDefinition>? auras, string attributeName)
+    {
+        if (auras == null || auras.Count == 0) return false;
+        foreach (var au in auras.Values)
+        {
+            var act = au?.Action;
+            if (act == null || !string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal))
+                continue;
+            if (!string.Equals(act.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal))
+                continue;
+            string attr = act.ResolveCardAttributeName(string.Empty);
+            if (string.Equals(attr, attributeName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// S21 TActionCardMirrorTransform 唯一权威镜像克隆原语：
+    /// 完整克隆源卡实例（mirrorSource）的模板、当前品阶、尺寸/方向/底表覆写、各级属性修正层（含战中 Buff/Tiny）、
+    /// 合法非伪标签、分层附魔（严格经 TryApplyEnchantmentUnified 路由）、任务完成/进度与飞行态，返回全新 InstanceId 镜像副本。
+    /// </summary>
+    public static CardInstance CreateMirrorCopy(
+        CardInstance mirrorSource,
+        DurationTarget maxDuration,
+        int? maxEnchantmentSlots = null,
+        bool copyCombatRuntimeState = true)
+    {
+        ArgumentNullException.ThrowIfNull(mirrorSource);
+
+        var copy = new CardInstance(mirrorSource.Template, mirrorSource.Tier, enchantment: null, instanceId: null, skipInitialRebuild: true)
+        {
+            StartSlot = -1,
+            SizeOverride = mirrorSource.SizeOverride,
+            BaseTagsOverride = mirrorSource.BaseTagsOverride != null ? new List<string>(mirrorSource.BaseTagsOverride) : null,
+            IsDirectionReversed = mirrorSource.IsDirectionReversed,
+            AttachedStandardPrices = mirrorSource.AttachedStandardPrices,
+            IsFlying = copyCombatRuntimeState && mirrorSource.IsFlying
+        };
+
+        bool copyDay = maxDuration != DurationTarget.Permanent
+            || mirrorSource.DayAdd.Count > 0 || mirrorSource.DayMult.Count > 0 || mirrorSource.DayAdditiveMult.Count > 0
+            || mirrorSource.DayTags.Count > 0 || mirrorSource.DayRemovedTags.Count > 0;
+        bool copyHour = maxDuration != DurationTarget.Permanent
+            || mirrorSource.HourAdd.Count > 0 || mirrorSource.HourMult.Count > 0 || mirrorSource.HourAdditiveMult.Count > 0
+            || mirrorSource.HourTags.Count > 0 || mirrorSource.HourRemovedTags.Count > 0;
+        bool copyCombat = copyCombatRuntimeState || maxDuration == DurationTarget.Combat;
+
+        foreach (var (k, v) in mirrorSource.PermanentAdd) copy.PermanentAdd[k] = v;
+        foreach (var (k, v) in mirrorSource.PermanentMult) copy.PermanentMult[k] = v;
+        foreach (var (k, v) in mirrorSource.PermanentAdditiveMult) copy.PermanentAdditiveMult[k] = v;
+        foreach (var t in mirrorSource.ExtraTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) copy.ExtraTags.Add(t); }
+        foreach (var t in mirrorSource.PermanentRemovedTags) copy.PermanentRemovedTags.Add(t);
+
+        if (copyDay)
+        {
+            foreach (var (k, v) in mirrorSource.DayAdd) copy.DayAdd[k] = v;
+            foreach (var (k, v) in mirrorSource.DayMult) copy.DayMult[k] = v;
+            foreach (var (k, v) in mirrorSource.DayAdditiveMult) copy.DayAdditiveMult[k] = v;
+            foreach (var t in mirrorSource.DayTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) copy.DayTags.Add(t); }
+            foreach (var t in mirrorSource.DayRemovedTags) copy.DayRemovedTags.Add(t);
+        }
+        if (copyHour)
+        {
+            foreach (var (k, v) in mirrorSource.HourAdd) copy.HourAdd[k] = v;
+            foreach (var (k, v) in mirrorSource.HourMult) copy.HourMult[k] = v;
+            foreach (var (k, v) in mirrorSource.HourAdditiveMult) copy.HourAdditiveMult[k] = v;
+            foreach (var t in mirrorSource.HourTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) copy.HourTags.Add(t); }
+            foreach (var t in mirrorSource.HourRemovedTags) copy.HourRemovedTags.Add(t);
+        }
+        if (copyCombat)
+        {
+            foreach (var (k, v) in mirrorSource.CombatAdd) copy.CombatAdd[k] = v;
+            foreach (var (k, v) in mirrorSource.CombatMult) copy.CombatMult[k] = v;
+            foreach (var (k, v) in mirrorSource.CombatAdditiveMult) copy.CombatAdditiveMult[k] = v;
+            foreach (var (k, v) in mirrorSource.CombatZeroMultCount) copy.CombatZeroMultCount[k] = v;
+            foreach (var t in mirrorSource.CombatTags) { if (!CardTagContract.IsAttributeBackedStatePseudoTag(t)) copy.CombatTags.Add(t); }
+            foreach (var t in mirrorSource.CombatRemovedTags) copy.CombatRemovedTags.Add(t);
+        }
+
+        // 任务进度与已完成任务镜像
+        foreach (var (k, v) in mirrorSource.QuestProgress) copy.QuestProgress[k] = v;
+        foreach (var c in mirrorSource.CompletedQuests) copy.CompletedQuests.Add(c);
+        if (copyCombat)
+        {
+            foreach (var (k, v) in mirrorSource.CombatQuestProgress) copy.CombatQuestProgress[k] = v;
+            foreach (var c in mirrorSource.CombatCompletedQuests) copy.CombatCompletedQuests.Add(c);
+        }
+
+        // 分层附魔严格走唯一权威入口 TryApplyEnchantmentUnified，由旧到新施加保持主/副顺位一致
+        int slotCap = Math.Clamp(
+            Math.Max(maxEnchantmentSlots ?? 1, mirrorSource.NonTinyEnchantmentCount),
+            1,
+            UnlimitedEnchantmentSlots);
+        var srcLayers = mirrorSource.GetEffectiveEnchantmentLayers();
+        for (int li = srcLayers.Count - 1; li >= 0; li--)
+        {
+            var (eName, eLayer) = srcLayers[li];
+            if (string.IsNullOrEmpty(eName) || string.Equals(eName, "Tiny", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var targetDur = ShorterDuration(eLayer, maxDuration);
+            copy.TryApplyEnchantmentUnified(eName, targetDur, slotCap, preventOverride: false);
+        }
+
+        // 若源卡处于 Tiny 态（包含仅由 BaseAttributes["Tiny"] 驱动的情形），通过属性层补齐（绝不写 *Tags）
+        if (string.Equals(copy.Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
+            && mirrorSource.IsTiny
+            && !copy.IsTiny)
+        {
+            DurationTarget tinyDur = maxDuration == DurationTarget.Combat ? DurationTarget.Combat : DurationTarget.Permanent;
+            copy.ModifyAttribute("Tiny", "Set", 1, tinyDur);
+        }
+
+        mirrorSource.CopyGraftedStateTo(copy);
+        copy.RebuildTierAndEnchantmentData();
+        int effAmmo = copy.EffectiveAmmoMax;
+        if (effAmmo > 0)
+            copy.CurrentAmmo = copyCombatRuntimeState ? Math.Clamp(mirrorSource.CurrentAmmo, 0, effAmmo) : effAmmo;
+        else
+            copy.CurrentAmmo = 0;
+        copy.MarkAttributeDirty();
+        return copy;
+    }
+
     private List<string>? CaptureNativeOutputAttributes()
     {
         List<string>? list = null;
@@ -4151,6 +4556,7 @@ public sealed class CardInstance
             foreach (var c in CompletedQuests) copy.CompletedQuests.Add(c);
         copy.WasTransformed = WasTransformed;
         copy.IsDirectionReversed = IsDirectionReversed;
+        CopyGraftedStateTo(copy);
 
         bool hadRuntimeTiny = BaseAttributes.TryGetValue("Tiny", out var runtimeTinyVal) && runtimeTinyVal > 0;
         copy.RebuildTierAndEnchantmentData();
@@ -4180,6 +4586,7 @@ public sealed class CardInstance
             TransformedFromInstanceId = null,
             WasTransformed = WasTransformed,
             IsDirectionReversed = IsDirectionReversed,
+            SizeOverride = SizeOverride,
             AttachedStandardPrices = AttachedStandardPrices
         };
 
@@ -4215,6 +4622,7 @@ public sealed class CardInstance
             foreach (var (k, v) in QuestProgress) copy.QuestProgress[k] = v;
         if (CompletedQuests.Count > 0)
             foreach (var c in CompletedQuests) copy.CompletedQuests.Add(c);
+        CopyGraftedStateTo(copy);
 
         bool hadRuntimeTiny = BaseAttributes.TryGetValue("Tiny", out var runtimeTinyVal) && runtimeTinyVal > 0;
         copy.RebuildTierAndEnchantmentData();
@@ -4291,6 +4699,7 @@ public sealed class CardInstance
             foreach (var (k, v) in QuestProgress) copy.QuestProgress[k] = v;
         if (CompletedQuests.Count > 0)
             foreach (var c in CompletedQuests) copy.CompletedQuests.Add(c);
+        CopyGraftedStateTo(copy);
 
         // 跳过构造期重复重建，仅在此处一次性 Rebuild（并按需执行 ResetForCombat）
         copy.RebuildTierAndEnchantmentData();

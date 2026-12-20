@@ -2,6 +2,7 @@ using System.Text.Json;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
+using BazaarCore.Mods;
 using BazaarCore.Runtime;
 using BazaarGameShared.Domain.Core;
 using BazaarGameShared.Domain.Core.Types;
@@ -102,6 +103,9 @@ public sealed class EncounterStepEngine
     private readonly ShopEngine _shop;
     private readonly RunRandom _rr;
 
+    /// <summary>V4 历史版本热切换回调（由 RunEngine 注入，用于在 VersionRerollRightmost 改写 HistoricalCardOverrides 后即时刷新仓库与全盘重绑）。</summary>
+    public Action? OnHistoricalOverridesMutated { get; set; }
+
     public EncounterStepEngine(
         RunState run,
         CardPool pool,
@@ -150,12 +154,23 @@ public sealed class EncounterStepEngine
         var poolTpl = _pool.Get(stepTplId);
 
         // 1. 校验选项卡费用
+        string? stepSpecialAction = coreTpl?.SpecialAction;
         int buyPrice = _run.SelectionRules.SelectionIsFree
             ? 0
             : stepEntry.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, 0);
         int currentGold = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
         if (buyPrice > 0 && currentGold < buyPrice)
             return EncounterStepResult.Fail($"金币不足：需要 {buyPrice} 金币，当前仅有 {currentGold} 金币");
+
+        // V4 时空回溯档案馆 H3 摇号机前置费用校验（2 → 4 → 8 → 16 → 32...）
+        if (string.Equals(stepSpecialAction, "VersionRerollRightmost", StringComparison.OrdinalIgnoreCase))
+        {
+            int rerollFee = HistoricalChaosService.ComputeVersionRerollCost(_run.VersionRerollCount);
+            if (currentGold < rerollFee)
+                return EncounterStepResult.Fail($"金币不足：摇号重掷需要 {rerollFee} 金币，当前仅有 {currentGold} 金币");
+            if (HistoricalChaosService.FindRightmostHandItem(_run, excludeVersionAnchor: true) == null)
+                return EncounterStepResult.Fail("当前手牌区没有可重摇历史版本的物品，请先放入物品或离开摇号机");
+        }
 
         // 2. 构建权威 PlayerState 与真实 SelectionCards（P2-18：移除虚拟空壳 shelfState，由 TargetResolver 原生消费 ctx.SelectionCards），并校验 SelectionRequirements
         var (playerState, ownedByCore, initialHandSet, initialStashSet, initialSkillSet, initialSocketSet) = BuildSyncedPlayerState();
@@ -453,10 +468,22 @@ public sealed class EncounterStepEngine
             }
         }
 
+        // G-06b（#5565）：厨师 Jules 8 级 Chef Brolin 应发放 2 个高温炉 / 2 个冷藏箱。
+        // S21 DB 已自带 9c832828 -> 03a51934 (Add 2 Stoves, Limit=2) / 7d1e8b19 (Add 2 Coolers, Limit=2)；
+        // 兼容当前旧版 GameData.db（Lv8 复用 7a4f9be7 -> b8252f75 Add Stove / 90f42a83 Add Cooler，Limit=1）：
+        // 若 Jules 在 Level >= 8 通过升级 Chef Brolin (7a4f9be7) 仅生成 1 个炉灶/冷藏箱，则按相同隔离规则补发第 2 个同类插座。
+        TryGrantJulesLv8SecondSocketIfNeeded(stepTplId, playerState, initialSocketSet, stepRng, result);
+
         // 4. 将 PlayerState 变动（含 Hour/Day/Aura 全部 9 层）无损回写 RunState，并生成完整增量事件与变更日志
         SyncPlayerAttributesBack(playerState, prevEffectivePlayerAttrs, result, grantExperienceWithSource, stepEntry.InstanceId);
         SyncOwnedCardsBack(playerState, ownedByCore, initialHandSet, initialStashSet, initialSkillSet, initialSocketSet, prevCardSnapshot, result, stepEntry.InstanceId, transformBatches);
         SyncShelfChangesBack(shelfByCore, result);
+
+        // 4b. V4 四大奇境 12 种 SpecialAction 权威执行（统一在此收口，覆盖 RunEngine 与直接单测调用）
+        if (!string.IsNullOrWhiteSpace(stepSpecialAction))
+        {
+            ExecuteWonderlandSpecialAction(stepSpecialAction.Trim(), stepEntry, stepTplId, stepRng, result);
+        }
 
         // 5. 结算 ExperienceAwardUponSelection（对齐小时基础 XP 闸门，防止与母遭遇 PendingEncounterExitXp 或 AdvanceHourOrDay 重复发）
         //    ERunState.LevelUp 升级奖励步独立结算，不消耗新小时基础 XP 配额
@@ -491,16 +518,37 @@ public sealed class EncounterStepEngine
             }
         }
 
-        // 6. P1-01：消费官方 NewSetIdOnExit（替换遭遇集 GUID）写入 ActiveReplacementSetId，移除误按卡牌 GUID 查询的死代码
+        // 6. P1-01 & V4：消费官方/Mod NewSetIdOnExit（替换遭遇集 GUID/ID）写入 ActiveReplacementSetId，登记防重与舞台特效
         string? exitReplacementSetId = coreTpl?.NewSetIdOnExit ?? poolTpl?.NewSetIdOnExit;
         if (!string.IsNullOrWhiteSpace(exitReplacementSetId) && !result.ExitedReplacementSet)
         {
             _run.ActiveReplacementSetId = exitReplacementSetId;
-            if (ShopEngine.TryGetReplacementSet(exitReplacementSetId, out var repSet) && repSet != null)
+            if (!_run.CompletedExpeditionSetIds.Contains(exitReplacementSetId, StringComparer.OrdinalIgnoreCase))
+                _run.CompletedExpeditionSetIds.Add(exitReplacementSetId);
+            if (!string.IsNullOrWhiteSpace(_run.ParentEncounterTemplateId)
+                && !_run.CompletedExpeditionSetIds.Contains(_run.ParentEncounterTemplateId, StringComparer.OrdinalIgnoreCase))
+            {
+                _run.CompletedExpeditionSetIds.Add(_run.ParentEncounterTemplateId);
+            }
+            if (_shop.TryGetInstanceOrGlobalReplacementSet(exitReplacementSetId, out var repSet) && repSet != null)
             {
                 if (!string.IsNullOrWhiteSpace(repSet.ExpeditionRoomId))
                     _run.ActiveExpeditionId = repSet.ExpeditionRoomId;
                 _run.ActiveExpeditionVariant = repSet.Variant;
+            }
+            // 同步 Mod 替换集声明的默认舞台特效（如 UpperYellowFog / RetroSepiaFilter）
+            var modRepDef = _shop.ModReplacementSets?.FirstOrDefault(s =>
+                string.Equals(s.SetId, exitReplacementSetId, StringComparison.OrdinalIgnoreCase));
+            if (modRepDef?.StageEffects is { Count: > 0 })
+            {
+                bool stageUpdated = false;
+                foreach (string eff in modRepDef.StageEffects)
+                {
+                    if (_run.AddStageEffect(eff))
+                        stageUpdated = true;
+                }
+                if (stageUpdated)
+                    _run.VisualBindingsRevision++;
             }
             result.ChangeLogs.Add($"ReplacementSet->{exitReplacementSetId}");
         }
@@ -1330,6 +1378,12 @@ public sealed class EncounterStepEngine
         var ci = entry.CoreCard;
         if (entry.Socket.HasValue) ci.StartSlot = (int)entry.Socket.Value;
 
+        // G-01 服务端侧（#28）：重建刚创建的 CoreCard 时，先按单卡自光环基线（含主动卡隐含 Multicast=1 与 Shiny/Golden 等自身附魔光环）
+        // 计算无 PermanentAdd 时的期望展示终值，彻底杜绝把 Shiny +1 或隐含基数 1 烘烤进 PermanentAdd 导致 Multi=x4 膨胀。
+        Dictionary<string, double>? freshSelfAuraBaselines = null;
+        if (createdFresh)
+            freshSelfAuraBaselines = CaptureFreshCardSelfAuraBaselines(ci, entry.Type);
+
         // P1-31：跳过 Ammo/价格/任务完成数等派生属性，并在反推 PermanentAdd 时完整扣除 PermanentMult/Hour/Day/Aura 各层，
         // 严禁把光环/临时层差值永久焊死进 PermanentAdd 导致断线重连叠层膨胀。
         foreach (var (ak, av) in entry.Attributes)
@@ -1365,6 +1419,19 @@ public sealed class EncounterStepEngine
             {
                 continue;
             }
+            if (CardInstance.IsOutputMagnitudeAttribute(key) && !ci.HasNativeOutputAttribute(key))
+                continue;
+
+            if (createdFresh)
+            {
+                double expectedBaseline = freshSelfAuraBaselines != null && freshSelfAuraBaselines.TryGetValue(key, out double selfBase)
+                    ? selfBase
+                    : ShopEngine.ResolveImplicitBaseAttribute(ci, key);
+                if (Math.Abs(av - expectedBaseline) > 1e-6)
+                    ci.PermanentAdd[key] = av - expectedBaseline;
+                continue;
+            }
+
             double totalMult = ci.PermanentMult.GetValueOrDefault(key, 1.0)
                              * ci.HourMult.GetValueOrDefault(key, 1.0)
                              * ci.DayMult.GetValueOrDefault(key, 1.0)
@@ -1375,14 +1442,116 @@ public sealed class EncounterStepEngine
             effectiveBase -= ci.HourAdd.GetValueOrDefault(key, 0.0)
                            + ci.DayAdd.GetValueOrDefault(key, 0.0)
                            + ci.AuraAdd.GetValueOrDefault(key, 0.0);
-            if (CardInstance.IsOutputMagnitudeAttribute(key) && !ci.HasNativeOutputAttribute(key))
-                continue;
-            double baseV = ci.BaseAttributes.GetValueOrDefault(key, 0);
+            double baseV = ShopEngine.ResolveImplicitBaseAttribute(ci, key);
             double desiredPermAdd = effectiveBase - baseV;
             if (Math.Abs(desiredPermAdd - ci.PermanentAdd.GetValueOrDefault(key, 0.0)) > 1e-6)
                 ci.PermanentAdd[key] = desiredPermAdd;
         }
         return ci;
+    }
+
+    private Dictionary<string, double>? CaptureFreshCardSelfAuraBaselines(CardInstance ci, ECardType cardType)
+    {
+        if (ci.ActiveAuras.Count == 0 && string.IsNullOrEmpty(ci.Enchantment) && ci.ExtraEnchantments.Count == 0)
+            return null;
+
+        int origSlot = ci.StartSlot;
+        var preview = PlayerStateFactory.CreateForQuery(
+            run: _run,
+            playerId: "step_rebuild_preview",
+            displayName: "step_rebuild_preview",
+            previewCards: new[] { ci },
+            copyExclusionSet: false,
+            applyLayeredPlayerState: true);
+        if (cardType == ECardType.Skill)
+            preview.Skills.Add(ci);
+        else if (cardType == ECardType.SocketEffect)
+            preview.SocketEffects.Add(ci);
+        else
+            preview.Hand.TryAddAuto(ci);
+
+        AuraEngine.RecalculateAuras(preview, null, RuleScope.OutOfCombat, (int)_run.Day, (int)_run.Hour, _repo);
+        var baselines = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        foreach (string k in ci.EnumeratePresentAttributeKeys())
+            baselines[k] = ci.GetAttribute(k, _repo.GameMode.StandardPrices);
+        if (!baselines.ContainsKey("Multicast"))
+            baselines["Multicast"] = ci.GetAttribute("Multicast", _repo.GameMode.StandardPrices);
+
+        ci.AuraAdd.Clear();
+        ci.AuraMult.Clear();
+        ci.AuraAdditiveMult.Clear();
+        ci.EnchantmentAuraAdd.Clear();
+        ci.EnchantmentAuraMult.Clear();
+        ci.EnchantmentAuraAdditiveMult.Clear();
+        ci.StartSlot = origSlot;
+        return baselines;
+    }
+
+    private const string ChefBrolinLevelUpId = "7a4f9be7-9132-45a2-9885-6f2ce40a59be";
+    private const string AddStoveStepId = "b8252f75-a642-4db9-9c8a-2870bf77ae47";
+    private const string AddCoolerStepId = "90f42a83-a3db-47dc-a8b0-6f62bffa62d5";
+    private const string StoveSocketEffectId = "c017c0dd-af3c-47e0-b510-3661d9dcd7f2";
+    private const string CoolerSocketEffectId = "d5515ae3-b98d-4272-8add-82f441969ffe";
+
+    private void TryGrantJulesLv8SecondSocketIfNeeded(
+        string stepTplId,
+        PlayerState playerState,
+        HashSet<CardInstance> initialSocketSet,
+        Random stepRng,
+        EncounterStepResult result)
+    {
+        if (_run.Hero != EHero.Jules || _run.JulesLv8DualSocketGranted)
+            return;
+
+        int playerLevel = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1);
+        int effectiveUpgradeLevel = Math.Max(1, playerLevel - Math.Max(0, _run.PendingLevelUps));
+        if (effectiveUpgradeLevel < 8)
+            return;
+
+        bool isFromBrolinLevelUp = string.Equals(_run.ParentEncounterTemplateId, ChefBrolinLevelUpId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(_run.CurrentEncounterId, ChefBrolinLevelUpId, StringComparison.OrdinalIgnoreCase);
+        if (!isFromBrolinLevelUp)
+            return;
+
+        string? socketTemplateId = null;
+        if (string.Equals(stepTplId, AddStoveStepId, StringComparison.OrdinalIgnoreCase))
+            socketTemplateId = StoveSocketEffectId;
+        else if (string.Equals(stepTplId, AddCoolerStepId, StringComparison.OrdinalIgnoreCase))
+            socketTemplateId = CoolerSocketEffectId;
+        else
+            return;
+
+        int newlyAddedSockets = 0;
+        foreach (var se in playerState.SocketEffects)
+        {
+            if (!se.IsDestroyed && !initialSocketSet.Contains(se))
+                newlyAddedSockets++;
+        }
+        if (newlyAddedSockets >= 2)
+        {
+            _run.JulesLv8DualSocketGranted = true;
+            return;
+        }
+        if (newlyAddedSockets <= 0)
+            return;
+
+        var socketTpl = _repo.GetCard(socketTemplateId);
+        if (socketTpl == null)
+            return;
+
+        var secondSocket = new CardInstance(socketTpl, socketTpl.DefaultTier);
+        PlayerLayerModifierBridge.SetAttachedStandardPrices(secondSocket, _repo.GameMode.StandardPrices);
+        if (SocketPlacementHelper.TryPlaceSocketEffect(
+                playerState,
+                secondSocket,
+                avoidAdjacent: true,
+                stepRng,
+                out _,
+                strictIsolated: false))
+        {
+            _run.JulesLv8DualSocketGranted = true;
+            result.ChangeLogs.Add($"JulesLv8DualSocket:+{socketTpl.InternalName}@S{secondSocket.StartSlot}");
+        }
     }
 
     private CardInstance BuildStepCardInstance(RunState.CardEntry entry, BazaarCore.Models.CardTemplate? coreTpl)
@@ -1398,8 +1567,12 @@ public sealed class EncounterStepEngine
         var ci = new CardInstance(tpl, ShopEngine.ToCoreTier(entry.Tier), entry.Enchantment?.ToString(), entry.InstanceId);
         foreach (var (ak, av) in entry.Attributes)
         {
+            if (ak is ECardAttributeType.Ammo or ECardAttributeType.BuyPrice or ECardAttributeType.SellPrice)
+                continue;
             string key = ak.ToString();
-            ci.PermanentAdd[key] = av - ci.BaseAttributes.GetValueOrDefault(key, 0);
+            double baseVal = ShopEngine.ResolveImplicitBaseAttribute(ci, key);
+            if (Math.Abs(av - baseVal) > 1e-6)
+                ci.PermanentAdd[key] = av - baseVal;
         }
         return ci;
     }
@@ -2750,5 +2923,661 @@ public sealed class EncounterStepEngine
             Limit = spawnContext.Limit,
             Behaviors = spawnContext.Behaviors,
         };
+    }
+
+    // ── V4 四大奇境 12 种 SpecialAction 权威执行中枢 ───────────────────────────
+
+    private int ResolveSpecialActionSlotIndex(RunState.CardEntry stepEntry, string stepTplId, string specialAction)
+    {
+        if (!string.IsNullOrWhiteSpace(stepTplId))
+        {
+            if (stepTplId.EndsWith("_0", StringComparison.Ordinal)) return 0;
+            if (stepTplId.EndsWith("_1", StringComparison.Ordinal)) return 1;
+            if (stepTplId.EndsWith("_2", StringComparison.Ordinal)) return 2;
+        }
+        int idx = 0;
+        for (int i = 0; i < _run.SelectionSet.Count; i++)
+        {
+            string selId = _run.SelectionSet[i];
+            if (string.Equals(selId, stepEntry.InstanceId, StringComparison.Ordinal))
+                return idx;
+            if (_run.Cards.TryGetValue(selId, out var ce))
+            {
+                string? sa = _repo.GetCard(RunState.ResolveCoreTemplateId(ce))?.SpecialAction;
+                if (string.Equals(sa, specialAction, StringComparison.OrdinalIgnoreCase))
+                    idx++;
+            }
+        }
+        return idx;
+    }
+
+    private void SyncCardEntryFieldsFromCore(RunState.CardEntry entry)
+    {
+        var core = entry.CoreCard;
+        if (core == null) return;
+        entry.Size = ResolveEffectiveCardSize(core, entry.Type);
+        entry.Tier = ShopEngine.ParseTier(core.Tier.ToString());
+        EnchantmentConvergenceHub.SyncEntryFromCore(
+            _run,
+            entry,
+            emitDiffEvents: false,
+            events: null);
+        entry.Tags.Clear();
+        foreach (string t in core.GetOfficialVisibleTags())
+        {
+            if (Enum.TryParse<ECardTag>(t, ignoreCase: true, out var parsedTag))
+                entry.Tags.Add(parsedTag);
+        }
+        foreach (string key in core.EnumeratePresentAttributeKeys())
+        {
+            if (Enum.TryParse<ECardAttributeType>(key, ignoreCase: true, out var ca))
+            {
+                double val = core.GetAttribute(key, _repo.GameMode.StandardPrices);
+                if (double.IsFinite(val))
+                    entry.Attributes[ca] = (int)Math.Round(val);
+            }
+        }
+        int sellPrice = _run.ResolveAuthoritativeSellPrice(entry, _repo.GameMode.StandardPrices);
+        entry.Attributes[ECardAttributeType.SellPrice] = sellPrice;
+    }
+
+    private void ExecuteWonderlandSpecialAction(
+        string specialAction,
+        RunState.CardEntry stepEntry,
+        string stepTplId,
+        Random stepRng,
+        EncounterStepResult result)
+    {
+        int slotIdx = ResolveSpecialActionSlotIndex(stepEntry, stepTplId, specialAction);
+
+        switch (specialAction)
+        {
+            case "TagBlindChoice":
+                ExecuteTagBlindChoice(slotIdx, result);
+                break;
+            case "PreviewAndSwapThreeItems":
+                ExecutePreviewAndSwapThreeItems(slotIdx, result);
+                break;
+            case "LockHandUntilPvp":
+                ApplyHandLockUntilPvp(result);
+                break;
+            case "TrialFaultModule":
+                ExecuteTrialFaultModule(stepTplId, slotIdx, result);
+                break;
+            case "VersionRerollRightmost":
+                ExecuteVersionRerollRightmost(stepRng, result);
+                break;
+            case "PinRightmostHistoricalForever":
+                ExecutePinRightmostHistoricalForever(result);
+                break;
+            case "ChooseGraftRecipe":
+                ExecuteChooseGraftRecipe(stepTplId, slotIdx, result);
+                break;
+            case "ExecuteSoulGraft":
+                ExecuteSoulGraftAction(result);
+                break;
+            case "ShrinkLeftmostBigItem":
+                ExecuteShrinkLeftmostBigItem(result);
+                break;
+            case "UpgradeStashItems":
+                ExecuteUpgradeStashItems(stepRng, result);
+                break;
+            case "DoubleStashSellPrice":
+                ExecuteDoubleStashSellPrice(result);
+                break;
+            case "GrantHeroItemsToStash":
+                ExecuteGrantHeroItemsToStash(stepRng, result);
+                break;
+        }
+    }
+
+    private void ExecuteTagBlindChoice(int slotIdx, EncounterStepResult result)
+    {
+        string chosenTag = _run.PendingTagBlindChoices.Count > 0
+            ? _run.PendingTagBlindChoices[Math.Clamp(slotIdx, 0, _run.PendingTagBlindChoices.Count - 1)]
+            : "Weapon";
+        _run.ActiveTagFilter = chosenTag;
+        _run.AddStageEffect("UpperYellowFog");
+        _run.VisualBindingsRevision++;
+        result.ChangeLogs.Add($"TagBlindChoice:{chosenTag}");
+    }
+
+    private void ApplyHandLockUntilPvp(EncounterStepResult result)
+    {
+        _run.HandLockedUntilPvpDay = _run.Day;
+        _run.HandLockedBannerZh = "手牌已焊死 · 完成今日对决后解锁";
+        _run.AddStageEffect("BoardLockedChains");
+        _run.VisualBindingsRevision++;
+        result.ChangeLogs.Add($"LockHandUntilPvp:Day{_run.Day}");
+    }
+
+    private void ExecutePreviewAndSwapThreeItems(int slotIdx, EncounterStepResult result)
+    {
+        if (_run.PendingHandSwapPlans.Count > 0)
+        {
+            var plan = _run.PendingHandSwapPlans[Math.Clamp(slotIdx, 0, _run.PendingHandSwapPlans.Count - 1)];
+            if (plan.InvolvedInstanceIds.Count > 0 && plan.InvolvedInstanceIds.Count == plan.TargetSlots.Count)
+            {
+                _run.HandGrid.UnlockedMask = _run.UnlockedSlots;
+                _run.StashGrid.UnlockedMask = 1023;
+
+                var entriesToPlace = new List<(RunState.CardEntry Entry, int TargetSlot)>(plan.InvolvedInstanceIds.Count);
+                for (int i = 0; i < plan.InvolvedInstanceIds.Count; i++)
+                {
+                    string instId = plan.InvolvedInstanceIds[i];
+                    if (!_run.Cards.TryGetValue(instId, out var ce) || ce.Owner != ECombatantId.Player || ce.Type != ECardType.Item)
+                        continue;
+                    if (ce.CoreCard != null)
+                    {
+                        _run.HandGrid.Remove(ce.CoreCard);
+                        _run.StashGrid.Remove(ce.CoreCard);
+                    }
+                    entriesToPlace.Add((ce, Math.Clamp(plan.TargetSlots[i], 0, 9)));
+                }
+
+                // 按目标槽位升序安全回放至 HandGrid，确保跨尺寸零叠格
+                foreach (var (ce, targetSlot) in entriesToPlace.OrderBy(x => x.TargetSlot))
+                {
+                    var core = ce.CoreCard ?? new CardInstance(
+                        _repo.GetCard(RunState.ResolveCoreTemplateId(ce)) ?? new CardTemplate { Id = ce.TemplateId.ToString(), Size = ce.Size.ToString() },
+                        ShopEngine.ToCoreTier(ce.Tier),
+                        ce.Enchantment?.ToString(),
+                        ce.InstanceId);
+                    ce.BindAlignedCoreCard(core);
+
+                    bool placed = _run.HandGrid.TryPlaceWithDisplaceOrSwap(core, targetSlot)
+                        || _run.HandGrid.TryAddAuto(core);
+                    if (placed)
+                    {
+                        ce.Section = EInventorySection.Hand;
+                        ce.Socket = (EContainerSocketId)Math.Clamp(core.StartSlot, 0, 9);
+                        result.ModifiedCardIds.Add(ce.InstanceId);
+                        result.Events.Add(new GameSimEventCardMoved(ce.InstanceId, ECombatantId.Player, EInventorySection.Hand, ce.Socket.Value));
+                    }
+                    else if (_run.StashGrid.TryAddAuto(core))
+                    {
+                        ce.Section = EInventorySection.Stash;
+                        ce.Socket = (EContainerSocketId)Math.Clamp(core.StartSlot, 0, 9);
+                        result.ModifiedCardIds.Add(ce.InstanceId);
+                        result.Events.Add(new GameSimEventCardMoved(ce.InstanceId, ECombatantId.Player, EInventorySection.Stash, ce.Socket.Value));
+                    }
+                }
+
+                // 同步网格内全部已有卡片的权威坐标
+                foreach (var c in _run.HandGrid.Cards)
+                {
+                    if (_run.Cards.TryGetValue(c.InstanceId, out var ce))
+                    {
+                        ce.Section = EInventorySection.Hand;
+                        ce.Socket = (EContainerSocketId)Math.Clamp(c.StartSlot, 0, 9);
+                    }
+                }
+                result.NeedsTailStateSync = true;
+                result.ChangeLogs.Add($"SwapThreeItems:Plan{slotIdx}");
+            }
+        }
+
+        _run.PendingHandSwapPlans.Clear();
+        ApplyHandLockUntilPvp(result);
+    }
+
+    private void ExecuteTrialFaultModule(string stepTplId, int slotIdx, EncounterStepResult result)
+    {
+        string moduleId;
+        if (stepTplId.Contains("ouroboros", StringComparison.OrdinalIgnoreCase))
+            moduleId = "ouroboros";
+        else if (stepTplId.Contains("lag_burst", StringComparison.OrdinalIgnoreCase) || stepTplId.Contains("lag", StringComparison.OrdinalIgnoreCase))
+            moduleId = "lag_burst";
+        else if (stepTplId.Contains("ghost_echo", StringComparison.OrdinalIgnoreCase) || stepTplId.Contains("echo", StringComparison.OrdinalIgnoreCase))
+            moduleId = "ghost_echo";
+        else
+            moduleId = slotIdx switch { 1 => "lag_burst", 2 => "ghost_echo", _ => "ouroboros" };
+
+        _run.TrialFaultModuleId = moduleId;
+        if (moduleId == "lag_burst")
+            _run.OpeningLagBurstMs = 1000;
+        _run.VisualBindingsRevision++;
+        result.ChangeLogs.Add($"TrialFaultModule:{moduleId}");
+    }
+
+    private void ExecuteVersionRerollRightmost(Random stepRng, EncounterStepResult result)
+    {
+        int fee = HistoricalChaosService.ComputeVersionRerollCost(_run.VersionRerollCount);
+        _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, -fee, minBase: 0);
+        result.StepActionGoldLost += fee;
+        _run.VersionRerollCount++;
+
+        var rightmost = HistoricalChaosService.FindRightmostHandItem(_run, excludeVersionAnchor: true);
+        if (rightmost != null)
+        {
+            string rightTid = RunState.ResolveCoreTemplateId(rightmost);
+            string? prevSk = _run.CustomRules.HistoricalCardOverrides != null
+                && _run.CustomRules.HistoricalCardOverrides.TryGetValue(rightTid, out string? existingSk)
+                ? existingSk
+                : null;
+
+            var catalog = _shop.HistoricalCatalog;
+            if (catalog is { IsLoaded: true }
+                && HistoricalChaosService.TryPickRandomHistoricalRevision(catalog, rightTid, prevSk, stepRng, out string? newSk, out string? verLabel)
+                && !string.IsNullOrWhiteSpace(newSk))
+            {
+                _run.CustomRules.HistoricalCardOverrides ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                _run.CustomRules.HistoricalCardOverrides[rightTid] = newSk!;
+
+                if (OnHistoricalOverridesMutated != null)
+                {
+                    OnHistoricalOverridesMutated();
+                }
+                else if (catalog.TryBuildPatch(rightTid, newSk!, out var patch) && patch != null && rightmost.CoreCard != null)
+                {
+                    var patchedTpl = patch.ApplyToTemplate(rightmost.CoreCard.Template, HistoricalCardCatalog.SyntheticModId);
+                    var clampedTier = SpawnQueryEngine.ClampToSupportedTier(patchedTpl, rightmost.CoreCard.Tier);
+                    var rebound = new CardInstance(patchedTpl, clampedTier, rightmost.CoreCard.Enchantment, rightmost.InstanceId);
+                    rebound.StartSlot = rightmost.CoreCard.StartSlot;
+                    int slot = rightmost.Socket.HasValue ? (int)rightmost.Socket.Value : Math.Clamp(rebound.StartSlot, 0, 9);
+                    _run.HandGrid.Remove(rightmost.CoreCard);
+                    if (!_run.HandGrid.TryPlaceOrShift(rebound, slot))
+                        _run.HandGrid.TryAddAuto(rebound);
+                    rightmost.BindAlignedCoreCard(rebound);
+                    rightmost.Socket = (EContainerSocketId)Math.Clamp(rebound.StartSlot, 0, 9);
+                    SyncCardEntryFieldsFromCore(rightmost);
+                }
+
+                result.ModifiedCardIds.Add(rightmost.InstanceId);
+                result.ChangeLogs.Add($"VersionRerollRightmost:{rightTid}->{newSk}({verLabel}),Cost={fee}");
+            }
+            else
+            {
+                result.ChangeLogs.Add($"VersionRerollRightmost:NoHistory({rightTid}),Cost={fee}");
+            }
+        }
+
+        // 强制保持可重复摇号，且实时刷新下一轮翻倍费用与版本号预览
+        result.IsReselectable = true;
+        result.ShouldProgressHour = false;
+        result.NeedsTailStateSync = true;
+        _shop.RefreshDynamicWonderlandStepPreviewsForCurrentShelf();
+        _run.VisualBindingsRevision++;
+    }
+
+    private void ExecutePinRightmostHistoricalForever(EncounterStepResult result)
+    {
+        bool pinned = HistoricalChaosService.TryPinRightmostHistoricalForever(_run, _repo, out var pinnedEntry, out string msg);
+        if (pinned && pinnedEntry != null)
+        {
+            SyncCardEntryFieldsFromCore(pinnedEntry);
+            result.ModifiedCardIds.Add(pinnedEntry.InstanceId);
+            result.NeedsTailStateSync = true;
+            _run.VisualBindingsRevision++;
+        }
+        else
+        {
+            result.StepActionGoldGained += 10;
+        }
+        result.ChangeLogs.Add($"PinRightmostHistoricalForever:{msg}");
+    }
+
+    private void ExecuteChooseGraftRecipe(string stepTplId, int slotIdx, EncounterStepResult result)
+    {
+        string recipeId;
+        if (stepTplId.Contains("compact", StringComparison.OrdinalIgnoreCase))
+            recipeId = GraftedCardData.RecipeCompactCarrier;
+        else if (stepTplId.Contains("mutant", StringComparison.OrdinalIgnoreCase))
+            recipeId = GraftedCardData.RecipeMutantCatalyst;
+        else if (stepTplId.Contains("dual", StringComparison.OrdinalIgnoreCase))
+            recipeId = GraftedCardData.RecipeDualCore;
+        else
+            recipeId = slotIdx switch
+            {
+                0 => GraftedCardData.RecipeCompactCarrier,
+                2 => GraftedCardData.RecipeMutantCatalyst,
+                _ => GraftedCardData.RecipeDualCore,
+            };
+
+        _run.ActiveGraftRecipeId = recipeId;
+        result.ChangeLogs.Add($"ChooseGraftRecipe:{recipeId}");
+    }
+
+    private void ExecuteSoulGraftAction(EncounterStepResult result)
+    {
+        var handItems = _run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Item && c.Section == EInventorySection.Hand)
+            .OrderBy(c => c.Socket.HasValue ? (int)c.Socket.Value : 99)
+            .ThenBy(c => c.InstanceId, StringComparer.Ordinal)
+            .ToList();
+
+        if (handItems.Count < 2)
+        {
+            _run.AddPlayerGold(15);
+            result.StepActionGoldGained += 15;
+            result.ChangeLogs.Add("ExecuteSoulGraft:InsufficientItems:+15g");
+            return;
+        }
+
+        var host = handItems[0];
+        var donor = handItems[^1];
+
+        var hostCore = host.CoreCard ?? new CardInstance(
+            _repo.GetCard(RunState.ResolveCoreTemplateId(host)) ?? new CardTemplate { Id = host.TemplateId.ToString(), Size = host.Size.ToString() },
+            ShopEngine.ToCoreTier(host.Tier),
+            host.Enchantment?.ToString(),
+            host.InstanceId);
+        host.BindAlignedCoreCard(hostCore);
+
+        var donorCore = donor.CoreCard ?? new CardInstance(
+            _repo.GetCard(RunState.ResolveCoreTemplateId(donor)) ?? new CardTemplate { Id = donor.TemplateId.ToString(), Size = donor.Size.ToString() },
+            ShopEngine.ToCoreTier(donor.Tier),
+            donor.Enchantment?.ToString(),
+            donor.InstanceId);
+
+        string recipeId = !string.IsNullOrWhiteSpace(_run.ActiveGraftRecipeId)
+            ? _run.ActiveGraftRecipeId!
+            : GraftedCardData.RecipeDualCore;
+
+        var donorEnchs = donorCore.GetAllEnchantments()
+            .Where(e => !string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var donorAttrSnapshot = new Dictionary<string, double>(donorCore.BaseAttributes, StringComparer.OrdinalIgnoreCase);
+        foreach (var (k, v) in donorCore.PermanentAdd)
+            donorAttrSnapshot[k] = donorAttrSnapshot.GetValueOrDefault(k, 0.0) + v;
+
+        int maxSlots = Math.Max(2, _run.GetMaxEnchantmentSlots());
+        var graftedData = hostCore.ApplyGraftedSoul(
+            donorCore.Template,
+            recipeId,
+            maxEnchantSlots: maxSlots,
+            donorTier: donorCore.Tier,
+            donorEnchantments: donorEnchs.Count > 0 ? donorEnchs : null,
+            donorAttrSnapshot: donorAttrSnapshot);
+
+        // H4 击败失控缝合体获得稳定器后，免疫压缩载具冷却负面惩罚
+        if (_run.GraftStabilizerOwned
+            && graftedData.GraftedAttrBonuses.TryGetValue("CooldownMax", out double cdDelta)
+            && cdDelta > 0)
+        {
+            if (string.Equals(recipeId, GraftedCardData.RecipeCompactCarrier, StringComparison.OrdinalIgnoreCase))
+            {
+                double hostBaseCd = hostCore.Template.Tiers != null
+                    && hostCore.Template.Tiers.TryGetValue(hostCore.Tier.ToString(), out var htd)
+                    && htd.Attributes.TryGetValue("CooldownMax", out double hcd) ? hcd : 0.0;
+                double donorBaseCd = donorAttrSnapshot.GetValueOrDefault("CooldownMax", 0.0);
+                double minCd = (hostBaseCd > 0 && donorBaseCd > 0) ? Math.Min(hostBaseCd, donorBaseCd) : Math.Max(hostBaseCd, donorBaseCd);
+                double stabilizedDelta = minCd > 0 ? Math.Max(1000.0, minCd) - hostBaseCd : 0.0;
+                if (stabilizedDelta < 0)
+                    graftedData.GraftedAttrBonuses["CooldownMax"] = stabilizedDelta;
+                else
+                    graftedData.GraftedAttrBonuses.Remove("CooldownMax");
+            }
+            else
+            {
+                graftedData.GraftedAttrBonuses.Remove("CooldownMax");
+            }
+            hostCore.GraftedData = graftedData.Clone();
+            hostCore.RebuildEffectiveAbilities();
+        }
+
+        // 用中文本地化名称覆盖 DonorTitleZh 以便双端悬浮窗展示地道中文标题与双段说明
+        string? donorTitleZh = _repo.Localization?.GetLocalizedTitle(donorCore.Template);
+        if (!string.IsNullOrWhiteSpace(donorTitleZh))
+        {
+            graftedData.DonorTitleZh = donorTitleZh!;
+            string recipeLabelZh = recipeId switch
+            {
+                GraftedCardData.RecipeCompactCarrier => "极致压缩载具",
+                GraftedCardData.RecipeMutantCatalyst => "变异催化剂",
+                _ => "双核完全体"
+            };
+            graftedData.GraftedSummaryZh = $"灵魂缝合〔{recipeLabelZh}〕← {donorTitleZh}";
+            hostCore.GraftedData = graftedData.Clone();
+        }
+
+        host.GraftedData = graftedData.Clone();
+
+        // 移除副卡供体 B 并按新尺寸重放主卡 A（处理 CompactCarrier 缩格）
+        _run.HandGrid.Remove(donorCore);
+        _run.StashGrid.Remove(donorCore);
+        _run.Cards.Remove(donor.InstanceId);
+        result.Events.Add(new GameSimEventCardDisposed(donor.InstanceId, ECardDisposalReason.Cleared));
+
+        int hostPrefSlot = host.Socket.HasValue ? (int)host.Socket.Value : Math.Clamp(hostCore.StartSlot, 0, 9);
+        _run.HandGrid.Remove(hostCore);
+        if (!_run.HandGrid.TryPlaceOrShift(hostCore, hostPrefSlot) && !_run.HandGrid.TryAddAuto(hostCore))
+            _run.StashGrid.TryAddAuto(hostCore);
+        host.Section = _run.HandGrid.Cards.Contains(hostCore) ? EInventorySection.Hand : EInventorySection.Stash;
+        host.Socket = (EContainerSocketId)Math.Clamp(hostCore.StartSlot, 0, 9);
+
+        SyncCardEntryFieldsFromCore(host);
+        EnchantmentConvergenceHub.RegisterEntryEnchantmentState(_run, host, bumpRevisionIfMultiEnchant: true);
+        result.ModifiedCardIds.Add(host.InstanceId);
+        result.NeedsTailStateSync = true;
+        _run.VisualBindingsRevision++;
+        result.ChangeLogs.Add($"ExecuteSoulGraft:{host.InstanceId}x{donor.InstanceId}({recipeId})");
+    }
+
+    private void ExecuteShrinkLeftmostBigItem(EncounterStepResult result)
+    {
+        var handItems = _run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Item && c.Section == EInventorySection.Hand)
+            .OrderBy(c => c.Socket.HasValue ? (int)c.Socket.Value : 99)
+            .ThenBy(c => c.InstanceId, StringComparer.Ordinal)
+            .ToList();
+
+        if (handItems.Count == 0)
+        {
+            _run.AddPlayerGold(10);
+            result.StepActionGoldGained += 10;
+            result.ChangeLogs.Add("ShrinkLeftmostBigItem:EmptyHand:+10g");
+            return;
+        }
+
+        var bigTarget = handItems.FirstOrDefault(e =>
+            (e.CoreCard != null && e.CoreCard.EffectiveSize > CardSize.Small)
+            || e.Size > ECardSize.Small);
+
+        if (bigTarget != null && bigTarget.CoreCard != null)
+        {
+            var core = bigTarget.CoreCard;
+            core.SizeOverride = core.EffectiveSize == CardSize.Large ? CardSize.Medium : CardSize.Small;
+            core.MarkAttributeDirty();
+            int prefSlot = bigTarget.Socket.HasValue ? (int)bigTarget.Socket.Value : Math.Clamp(core.StartSlot, 0, 9);
+            _run.HandGrid.Remove(core);
+            if (!_run.HandGrid.TryPlaceOrShift(core, prefSlot))
+                _run.HandGrid.TryAddAuto(core);
+            bigTarget.Socket = (EContainerSocketId)Math.Clamp(core.StartSlot, 0, 9);
+            SyncCardEntryFieldsFromCore(bigTarget);
+            result.ModifiedCardIds.Add(bigTarget.InstanceId);
+            result.NeedsTailStateSync = true;
+            _run.VisualBindingsRevision++;
+            result.ChangeLogs.Add($"ShrinkLeftmostBigItem:{bigTarget.InstanceId}->{core.EffectiveSize}");
+            return;
+        }
+
+        // 全 1 格小卡兜底：最左侧物品升 1 阶 + 冷却 -10%
+        var leftmost = handItems[0];
+        if (leftmost.CoreCard != null)
+        {
+            var core = leftmost.CoreCard;
+            if (core.CanUpgrade())
+            {
+                var nextTier = CardInstance.GetNextUpgradeTier(core.Tier);
+                core.SetTier(nextTier, isTemporary: false);
+                leftmost.Tier = ShopEngine.ParseTier(core.Tier.ToString());
+                result.Events.Add(new GameSimEventCardUpgraded(leftmost.InstanceId, leftmost.Tier));
+            }
+            core.PermanentMult["CooldownMax"] = core.PermanentMult.GetValueOrDefault("CooldownMax", 1.0) * 0.90;
+            core.MarkAttributeDirty();
+            SyncCardEntryFieldsFromCore(leftmost);
+            result.ModifiedCardIds.Add(leftmost.InstanceId);
+            result.NeedsTailStateSync = true;
+            result.ChangeLogs.Add($"ShrinkLeftmostBigItem:AllSmallFallback:{leftmost.InstanceId}:Tier={leftmost.Tier},CD-10%");
+        }
+    }
+
+    private void ExecuteUpgradeStashItems(Random stepRng, EncounterStepResult result)
+    {
+        var stashItems = _run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Item && c.Section == EInventorySection.Stash)
+            .OrderBy(c => c.Socket.HasValue ? (int)c.Socket.Value : 99)
+            .ThenBy(c => c.InstanceId, StringComparer.Ordinal)
+            .ToList();
+
+        if (stashItems.Count == 0)
+        {
+            // 空包兜底：赠 1 件黄金流派卡进背包 + 10 金币
+            _run.AddPlayerGold(10);
+            result.StepActionGoldGained += 10;
+            GrantItemsDirectToStash(1, CardTier.Gold, stepRng, result);
+            result.ChangeLogs.Add("UpgradeStashItems:EmptyStashFallback:+1GoldItem+10g");
+            return;
+        }
+
+        var upgradeable = stashItems
+            .Where(e => e.CoreCard != null && e.CoreCard.CanUpgrade())
+            .ToList();
+        if (upgradeable.Count == 0)
+        {
+            // 背包全满阶兜底：+12 金币
+            _run.AddPlayerGold(12);
+            result.StepActionGoldGained += 12;
+            result.ChangeLogs.Add("UpgradeStashItems:AllMaxTier:+12g");
+            return;
+        }
+
+        for (int i = upgradeable.Count - 1; i > 0; i--)
+        {
+            int j = stepRng.Next(i + 1);
+            (upgradeable[i], upgradeable[j]) = (upgradeable[j], upgradeable[i]);
+        }
+
+        int upgradedCount = Math.Min(3, upgradeable.Count);
+        for (int i = 0; i < upgradedCount; i++)
+        {
+            var entry = upgradeable[i];
+            var core = entry.CoreCard!;
+            var nextTier = CardInstance.GetNextUpgradeTier(core.Tier);
+            core.SetTier(nextTier, isTemporary: false);
+            SyncCardEntryFieldsFromCore(entry);
+            result.ModifiedCardIds.Add(entry.InstanceId);
+            result.Events.Add(new GameSimEventCardUpgraded(entry.InstanceId, entry.Tier));
+        }
+        result.NeedsTailStateSync = true;
+        result.ChangeLogs.Add($"UpgradeStashItems:{upgradedCount}");
+    }
+
+    private void ExecuteDoubleStashSellPrice(EncounterStepResult result)
+    {
+        var stashItems = _run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && c.Type == ECardType.Item && c.Section == EInventorySection.Stash)
+            .ToList();
+
+        if (stashItems.Count == 0)
+        {
+            _run.AddPlayerGold(8);
+            result.StepActionGoldGained += 8;
+            result.ChangeLogs.Add("DoubleStashSellPrice:EmptyStashFallback:+8g");
+            return;
+        }
+
+        int doubled = 0;
+        foreach (var entry in stashItems)
+        {
+            int curSell = _run.ResolveAuthoritativeSellPrice(entry, _repo.GameMode.StandardPrices);
+            int addBonus = Math.Max(1, curSell);
+            if (entry.CoreCard != null)
+            {
+                entry.CoreCard.PermanentAdd["SellPrice"] = entry.CoreCard.PermanentAdd.GetValueOrDefault("SellPrice", 0.0) + addBonus;
+                entry.CoreCard.MarkAttributeDirty();
+                SyncCardEntryFieldsFromCore(entry);
+            }
+            else
+            {
+                entry.Attributes[ECardAttributeType.SellPrice] = curSell + addBonus;
+            }
+            result.ModifiedCardIds.Add(entry.InstanceId);
+            doubled++;
+        }
+        result.NeedsTailStateSync = true;
+        result.ChangeLogs.Add($"DoubleStashSellPrice:{doubled}");
+    }
+
+    private void ExecuteGrantHeroItemsToStash(Random stepRng, EncounterStepResult result)
+    {
+        var dayTier = _run.Day <= 3 ? CardTier.Bronze : (_run.Day <= 6 ? CardTier.Silver : CardTier.Gold);
+        int granted = GrantItemsDirectToStash(2, dayTier, stepRng, result);
+        result.ChangeLogs.Add($"GrantHeroItemsToStash:{granted}");
+    }
+
+    private int GrantItemsDirectToStash(int count, CardTier targetTier, Random rng, EncounterStepResult result)
+    {
+        string hero = _run.Hero.ToString();
+        var pool = _pool.ShopItems(hero)
+            .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false))
+            .ToList();
+        if (pool.Count == 0)
+        {
+            pool = _pool.OfType("Item")
+                .Where(t => _pool.IsPlayerSpawnable(t, allowGuidOnly: false))
+                .ToList();
+        }
+        if (pool.Count == 0) return 0;
+
+        int granted = 0;
+        _run.StashGrid.UnlockedMask = 1023;
+        _run.HandGrid.UnlockedMask = _run.UnlockedSlots;
+        for (int i = 0; i < count && pool.Count > 0; i++)
+        {
+            int idx = rng.Next(pool.Count);
+            var poolTpl = pool[idx];
+            pool.RemoveAt(idx);
+            var coreTpl = _repo.GetCard(poolTpl.Id);
+            if (coreTpl == null) continue;
+
+            var clampedTier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, targetTier);
+            string instId = _shop.NewId("itm");
+            var core = new CardInstance(coreTpl, clampedTier, enchantment: null, instanceId: instId);
+
+            EInventorySection targetSec;
+            if (_run.StashGrid.TryAddAuto(core))
+            {
+                targetSec = EInventorySection.Stash;
+            }
+            else if (_run.HandGrid.TryAddAuto(core))
+            {
+                targetSec = EInventorySection.Hand;
+            }
+            else
+            {
+                // 满仓自动折卖
+                int sell = ShopEngine.PriceFor(ShopEngine.ParseSize(core.EffectiveSize.ToString()), ShopEngine.ParseTier(clampedTier.ToString()), _repo.GameMode.StandardPrices).Sell;
+                if (sell > 0)
+                {
+                    _run.AddPlayerGold(sell);
+                    result.OverflowAutoSellGold += sell;
+                }
+                continue;
+            }
+
+            var entry = _shop.CreateEntryFromCoreInstance(core, isFree: true, explicitInstanceId: instId);
+            entry.Owner = ECombatantId.Player;
+            entry.IsFreeCandidate = false;
+            entry.Section = targetSec;
+            entry.Socket = (EContainerSocketId)Math.Clamp(core.StartSlot, 0, 9);
+            entry.State = ECardState.Alive;
+            _run.Cards[entry.InstanceId] = entry;
+            result.SpawnedCards.Add(entry);
+            result.Events.Add(new GameSimEventCardSpawned(
+                entry.InstanceId,
+                entry.TemplateId.ToString(),
+                entry.Type,
+                ECombatantId.Player,
+                entry.Section,
+                entry.Socket));
+            granted++;
+        }
+
+        if (granted > 0)
+            result.NeedsTailStateSync = true;
+        return granted;
     }
 }

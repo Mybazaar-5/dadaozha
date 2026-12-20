@@ -347,6 +347,10 @@ public sealed class AppOpenChestsResponseDto
     public ClientChestOpenResponseDto[] Chests { get; set; } = Array.Empty<ClientChestOpenResponseDto>();
     public StateDeltaResponseDto State { get; set; } = new();
     public ChestOpenSummaryDto? summary { get; set; }
+    /// <summary>G-12（#5754）：同步下发开箱后账号最新剩余未开宝箱数量，便于客户端与自建服面板立即对齐。</summary>
+    public int remainingChests { get; set; }
+    /// <summary>G-12（#5754）：同步下发完整最新未开宝箱结构，与 /api/Chests/unopened 口径严格一致。</summary>
+    public UnopenedChestsDto? unopenedChests { get; set; }
 }
 
 public sealed class AppClaimAllRewardsResponseDto

@@ -4220,12 +4220,24 @@ internal sealed class GameDriver : MonoBehaviour
         return null;
     }
 
+    private static object ReadOptionalLegacyStaticField(Type t, string fieldName)
+    {
+        if (t == null || string.IsNullOrEmpty(fieldName)) return null;
+        foreach (var fi in t.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+        {
+            if (string.Equals(fi.Name, fieldName, StringComparison.Ordinal))
+                return fi.GetValue(null);
+        }
+        return null;
+    }
+
     internal static int ReadClientBundledChestCount()
     {
         try
         {
             var cacheType = AccessTools.TypeByName("TheBazaar.ClientCache");
-            var chestsObs = cacheType?.GetField("Chests", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+            // S20 旧版 ClientCache.Chests（S21 PTR 已迁出宝箱缓存）
+            var chestsObs = ReadOptionalLegacyStaticField(cacheType, "Chests");
             var chestsVal = chestsObs?.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(chestsObs);
             if (chestsVal == null) return -1;
             var countObj = GetProp(chestsVal, "bundledUnopenedCount");
@@ -4241,10 +4253,11 @@ internal sealed class GameDriver : MonoBehaviour
         var runCfgVal = GetProp(runCfg, "Value");
         string selectedHero = GetProp(runCfgVal, "Hero")?.ToString() ?? "";
 
-        var itemsObs = cacheType?.GetField("CollectionItems", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+        // S20 旧版 ClientCache 字段（S21 PTR 中已迁入 SDK / AccountSummary，此处安全可选读取）
+        var itemsObs = ReadOptionalLegacyStaticField(cacheType, "CollectionItems");
         var itemsArr = GetProp(itemsObs, "Value") as Array;
 
-        var ownedObs = cacheType?.GetField("OwnedHeroes", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+        var ownedObs = ReadOptionalLegacyStaticField(cacheType, "OwnedHeroes");
         var ownedArr = GetProp(ownedObs, "Value") as IEnumerable;
         var ownedList = new List<string>();
         if (ownedArr != null)
@@ -4256,7 +4269,7 @@ internal sealed class GameDriver : MonoBehaviour
             }
         }
 
-        var loadoutsObs = cacheType?.GetField("HeroLoadouts", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+        var loadoutsObs = ReadOptionalLegacyStaticField(cacheType, "HeroLoadouts");
         var loadoutsVal = GetProp(loadoutsObs, "Value");
 
         var cm = ResolveGameService("TheBazaar.CollectionManager");

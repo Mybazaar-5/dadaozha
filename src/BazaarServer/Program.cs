@@ -348,6 +348,7 @@ sessionStore.SessionEvicted += evictedSession =>
 // 统一复用 ServerRuntimeSnapshotProvider 随 ModSetHash 原子维护的目录 DTO（消除启动期与回调重复重建）
 object GetCurrentCatalog() => runtimeSnapshots.Current.CatalogDto;
 
+BazaarSdkV2Endpoints.Map(app);
 TempoNetEndpoints.Map(app);
 GameServerEndpoints.Map(app);
 BazaarServer.Tournament.TournamentEndpoints.Map(app, lobbyStore);

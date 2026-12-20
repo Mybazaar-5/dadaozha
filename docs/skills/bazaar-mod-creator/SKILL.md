@@ -120,4 +120,74 @@ description: >-
 - **方向反转光环与水平镜像**：支持方向反转原语（`FlipArtHorizontal` 仅做材质 UV 水平镜像，绝不翻转整卡 `Transform.localScale.x`，并通过实例级视觉绑定互换左/右方向中文文案，零污染全局词典）。
 - **卡牌高阶卖出原语（`customSellEffect`，仅限 `Item` 类型卡牌，Gate #4 强校验）**：
   - `"ExactCloneLeftmostItem"`：卖出时完整深拷贝当前场上最左侧物品（保留全部属性/附魔/品质）并安全入格，自带满格防吞卡保护；
-  - `"ReverseHandDirections"`：卖出时仅对当前场上 `Hand` 中具备左右/最左/最右语义的物品实例永久反转左右语义、中文文案与贴图水平镜像（严格排除 `Stash` 背包，零污染全局词典）。
+  - `"ReverseHandDirections"`：卖出时仅对当前场上 `Hand` 中具备左右/最左/最右语义的物品实例永久反转左右语义、中文文案与贴图水平镜像（严格排除 `Stash` 背包，零污染全局词典）；
+  - `"ShrinkAllHandItems"`：卖出时永久将当前场上所有大型/中型物品缩格为 1 格小卡（仅作用于当前在场物品，安全释放棋盘格位）。
+
+## V4 奇境探险导演台与新原语规范
+
+> Web 工坊「4 奇遇与联动事件」已升级为**「🗺️ 奇境探险可视化导演台」**（内置 3 套 5 步向导模板 + H1~H5 时间轴 + 自动避让 Day 6/9/10），同时在「2 制作与修改卡牌」新增**「🕰️ 从历史图鉴克隆旧版卡」**弹窗。所有新字段均受 `bazaar-mod.schema.json` 与 10 道安全铁闸强校验。
+
+### A. 多探险替换集与排期防撞池（`CustomReplacementSetDefinition`）
+在 `events/*.json` 的 `replacementSets` 数组中定义多小时探险流程：
+- `setId`：必须带 `<mod-id>:` 前缀（如 `my-mod:set_yellow_fog`）。
+- `entranceEncounterId`：入口事件 ID（须指向本包已定义的真实事件，Gate #6 强校验）。
+- `scheduleMode`：三种官方排期模式：
+  - `FixedDay`：配合 `forcedDay` 在固定某天出现；
+  - `RotatingExpeditionPool`（推荐）：与其它奇境按权重在 `dayPool` 内轮换排期，彻底防撞车；
+  - `RandomFromDayPool`：从 `dayPool` 中随机挑一天触发。
+- `forcedDay` & `dayPool`（**绝对避让红线**）：
+  - **严禁将官方远征日 `6`、`9`、`10` 写入 `forcedDay` 或 `dayPool`**（Gate #1 硬拦截）；
+  - 仅使用 `dayPool` 轮换/随机时，允许将 `forcedDay` 设为 `0`；
+  - **Day 12 为镜中世界日**，自定义奇境建议选 `[4, 5, 7, 8, 11, 13]` 等空档日或放入 `RotatingExpeditionPool` 轮换。
+- `weight`（默认 `1.0`）、`oncePerRun`（默认 `true`）、`endlessRepeatIntervalDays`（无尽模式复刷间隔天数，`0` 不复刷）、`forcedHour`（默认 `1`）、`slot`（默认 `4`）、`freeEntrance`（默认 `true`）。
+- `hours`（`1`~`5` 小时映射）：每小时数组条目**只能**包含 `{ "templateId": "<mod-id>:...", "expectedType": "EventEncounter|CombatEncounter|PedestalEncounter|EncounterStep" }` —— **严禁把 `bossType`、`weight` 等事件属性误塞进 `hours` 条目内**！动态 Boss 属性必须写在对应事件的 `CustomEventDefinition` 上。
+
+### B. 领域舞台特效白名单（`stageEffects`）
+可挂载于 `replacementSets[*].stageEffects`（整段探险生效）或单个 `events[*].stageEffects`（仅该事件生效），离开奇境/退回大厅后双端自动 100% 清除，绝不拦点击：
+- `UpperYellowFog`：金黄迷雾遮蔽上半区（盲打氛围）
+- `BlindBoxCards`：盲盒背面商店（货架盖卡背，仅显示尺寸、品阶与售价，买下翻正揭晓）
+- `BoardLockedChains`：手牌锁链焊死警示条（提示完成今日对决后解锁）
+- `OpeningLagOverlay`：进战前短暂弹出 `同步中 (0.0 FPS)...` 复古倒计时气泡
+- `RetroSepiaFilter`：四周复古暖棕暗角滤镜
+
+### C. 事件战斗规则、商店规则、动态 Boss 与 12 种奇境动作
+在 `CustomEventDefinition` 中直接声明以下字段（无需硬编码）：
+1. **动态 Boss 类型（`bossType` + `bossHpMultiplier`）**：
+   - 留空：使用 `combatMonster` 静态野怪；
+   - `DayStartPlayerMirror`：开天镜像（复制玩家当天开局完整阵容）；
+   - `PoolGhostBoss`：同天池镜像（抽取同天玩家池镜像迎战，支持 `combatRules` 魔改）；
+   - `DayScaledEncounterBoss`：动态天数缩放野怪（随当前天数自适应血量与战力）；
+   - `bossHpMultiplier`：可选血量倍率（如 `1.15` 表示 +15% 生命）。
+2. **奇境战斗特殊规则（`combatRules`）**：
+   - `openingLagBurstMs`（`0~3000`，如 `1000`）与 `openingLagPlayerBoostPct`（`0~200`，如 `45`）：开战蓄压齐爆窗口内我方伤害/护盾/灼烧/剧毒自动增幅；
+   - `bossSwapPlayerIntervalMs`（`0~15000`，如 `2000`）与 `bossSwapChargeMs`（`0~5000`，如 `1000`）：Boss 战中定时随机互换玩家 2 件在场物品（仅作用于本场克隆态，绝不污染存档）并给 Boss 自充能；
+   - `poolGhostDayOffset`（`-2~3`）：同天池镜像天数偏移；
+   - `poolGhostRandomizeHistorical`（bool）：全盘古董镜像（敌方镜像随机套用历史版本）；
+   - `poolGhostShrinkAllToSmall`（bool）：全员微缩（敌方镜像物品全缩为 1 格）；
+   - `poolGhostAutoGraftTopTwo`（bool）：现场缝合怪（敌方镜像自动缝合最左侧 2 件物品）；
+   - `circularBoardTrial`（bool）：本场开启环形棋盘（最左与最右物品互为相邻）；
+   - `halfChargedMulticastIntervalMs`（`0~15000`，如 `3000`）：定时挑取冷却过半的在场物品额外连发 ×2。
+3. **奇境商店特殊规则（`shopRules`）**：
+   - `filterTagChoicePool`（`string[]`）：限定货架或盲选标签池（如 `["Weapon","Tool","Friend"]`）；
+   - `blindBoxCards`（bool）：货架启用盲盒背面展示（建议搭配 `stageEffects: ["BlindBoxCards"]`）；
+   - `freeRerolls`（int）：免费刷新商店次数；
+   - `discountPct`（`0~80`）：商品折扣百分比；
+   - `purchaseDirectToStash`（bool）：购买物品直入背包（无视手牌锁死或满格）；
+   - `preRollHistoricalRevisions`（bool）：货架预刷拥有历史版本的怀旧老卡；
+   - `crossHeroRatio`（`0~1`）：跨英雄商品占比。
+4. **12 种奇境特殊动作（`specialAction` 白名单）**：
+   - `TagBlindChoice`（标签盲选）、`PreviewAndSwapThreeItems`（三件预展置换）、`LockHandUntilPvp`（焊死手牌至今日 PvP 结束）、`TrialFaultModule`（故障模块试炼）、`VersionRerollRightmost`（重摇最右物品历史版本）、`PinRightmostHistoricalForever`（永久定格最右物品历史版本）、`ChooseGraftRecipe`（选择灵魂缝合配方：`CompactCarrier` / `DualCore` / `MutantCatalyst`）、`ExecuteSoulGraft`（执行灵魂缝合）、`ShrinkLeftmostBigItem`（永久缩小最左侧大卡）、`UpgradeStashItems`（批量升级背包物品）、`DoubleStashSellPrice`（背包物品售价翻倍）、`GrantHeroItemsToStash`（跨英雄物品直入背包）。
+
+### D. V15 新增 5 大安全沙盒原语（`mechanics/*.json`）
+在声明式机制钩子步骤（`hooks[*].steps`）中除原有 18 种操作外，现支持以下 5 个受熔断与预算保护的新原语：
+- `EnableCircularBoard`：开启己方环形棋盘（最左与最右物品互为相邻），可用 `amount` 配首尾相邻联动充能毫秒（如 `{"op":"EnableCircularBoard","amount":{"const":400}}`，建议挂在 `OnFightStart`）；
+- `EnableLagBurst`：开启延迟发包齐爆增幅（`amount` 增幅百分比、`delayMs` 蓄压窗口、`intervalMs` 周期复发间隔，建议挂在 `OnFightStart`）；
+- `TriggerHalfChargedMulticast`：从己方场上挑取冷却进度 ≥ 50% 的物品额外连发 ×2（`count` 件数、`amount` 连发倍数，**避坑红线**：挂在高频钩子时必须配置 `internalCooldownMs >= 1000` 或 `maxTriggersPerCombat`，严禁无限制连环触发！）；
+- `ProjectStashToHand`：开战时把只读背包快照内物品的合法标签并集 + 最高核心数值按比例投影给自身或相邻物品（`targetSpec` 目标、`amount` 投影百分比默认 `50`，建议挂在 `OnFightStart`）；
+- `ProxyFireStashCard`：从只读背包快照中随机挑取物品隔空触发其主动效果 1 次（`count` 件数，**避坑红线**：自带单场熔断上限，配合 `ScheduleDelayed` / `Repeat` 或 `OnCardFired` 时务必保留 ≥ 2000ms 间隔或 `internalCooldownMs`）。
+
+### E. 历史图鉴一键克隆与版本乱战词条
+- **历史图鉴克隆 API**：
+  - 搜索历史老卡与各版本差异：`GET /api/workshop/historical-cards?q=<关键词>&limit=30`（支持 `/api/workshop/historical-cards/{templateId}` 拉取完整版本列表）；
+  - 一键克隆为独立零借壳怀旧新卡：`POST /api/workshop/historical-cards/clone`（JSON：`{ templateId, stateKey, modId, customId }`），返回可直接写入当前 Mod `cards/*.json` 的完整 `CustomCardDefinition`，便于玩家和 AI 零代码把旧版大气采样仪、狞猫、冰厨等老卡导入工坊继续魔改。
+- **版本乱战突变词条（`version_chaos`）**：自定义玩法模式（`modes/*.json`）可在 `mutatorIds` 中直接引用 `"version_chaos"` 开启每日历史版本随机切换 + 赠送版本定格锚玩法。

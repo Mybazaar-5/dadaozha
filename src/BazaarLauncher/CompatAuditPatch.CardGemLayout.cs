@@ -65,7 +65,8 @@ internal static partial class CompatAuditPatch
             _gemBaseHlgField = gemBaseType.GetField("_horizontalLayoutGroup", anyInst);
             _gemBaseVisibleDictField = gemBaseType.GetField("visibleCardGems", anyInst);
             _gemCtrlArrayField = gemCtrlGroupType.GetField("GemControllers", anyInst);
-            _gemSpriteArrayField = gemSpriteGroupType.GetField("GemControllers", anyInst);
+            _gemSpriteArrayField = gemSpriteGroupType.GetField("_spriteGemControllers", anyInst)
+                ?? gemSpriteGroupType.GetField("GemControllers", anyInst);
             _gemCtrlSetGemSizeMethod = gemCtrlType.GetMethod(
                 "SetGemSize",
                 anyInst,

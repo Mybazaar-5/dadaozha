@@ -2050,4 +2050,316 @@ public sealed class WorkshopValidatorService
         return (pkg != null, pkg);
     }
 
+    // ── V4 创意工坊历史版本图鉴检索与零借壳克隆为独立自定义卡 ──────────────────
+
+    /// <summary>检索历史版本图鉴目录，返回匹配卡牌及简要版本列表。</summary>
+    public object SearchHistoricalCards(string? query, int limit = 30)
+    {
+        var catalog = _modHost.HistoricalCatalog;
+        int safeLimit = Math.Clamp(limit, 1, 100);
+        if (!catalog.IsLoaded)
+        {
+            return new
+            {
+                ok = true,
+                loaded = false,
+                total = 0,
+                limit = safeLimit,
+                items = Array.Empty<object>(),
+                messageZh = "当前服务器尚未加载历史版本数据包（historical_cards.pack）。"
+            };
+        }
+
+        string q = (query ?? string.Empty).Trim().ToLowerInvariant();
+        var entries = catalog.GetEntries();
+        var matched = new List<HistoricalIndexEntryDto>(Math.Min(128, entries.Count));
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var e = entries[i];
+            if (e == null || string.IsNullOrWhiteSpace(e.TemplateId)) continue;
+            if (!e.HasHistory && e.VersionCount <= 1) continue;
+            if (q.Length > 0)
+            {
+                bool hit = (e.TitleZh?.ToLowerInvariant().Contains(q, StringComparison.Ordinal) == true)
+                    || (e.TitleEn?.ToLowerInvariant().Contains(q, StringComparison.Ordinal) == true)
+                    || (e.SearchFolded?.ToLowerInvariant().Contains(q, StringComparison.Ordinal) == true)
+                    || e.TemplateId.ToLowerInvariant().Contains(q, StringComparison.Ordinal)
+                    || (e.PrimaryHero?.ToLowerInvariant().Contains(q, StringComparison.Ordinal) == true);
+                if (!hit) continue;
+            }
+            matched.Add(e);
+        }
+
+        var page = matched
+            .Take(safeLimit)
+            .Select(e =>
+            {
+                List<object>? briefRevisions = null;
+                if (catalog.TryGetCardDetail(e.TemplateId, out var detail) && detail?.Revisions is { Count: > 0 })
+                {
+                    briefRevisions = detail.Revisions
+                        .Where(r => r != null && (r.IsCurrent || r.IsPlayable))
+                        .Select(r => (object)new
+                        {
+                            stateKey = r.StateKey,
+                            versionTag = r.VersionTag,
+                            versionRange = r.VersionRange,
+                            versionLabel = !string.IsNullOrWhiteSpace(r.VersionRange) ? r.VersionRange : (!string.IsNullOrWhiteSpace(r.VersionTag) ? r.VersionTag : r.StateKey),
+                            isCurrent = r.IsCurrent,
+                            isRework = r.IsRework,
+                            isPlayable = r.IsPlayable,
+                            startingTier = r.StartingTier,
+                            size = r.Size,
+                            cooldownText = r.CooldownText,
+                            diffSummary = r.DiffSummary
+                        })
+                        .ToList();
+                }
+
+                return new
+                {
+                    templateId = e.TemplateId,
+                    id = e.TemplateId,
+                    titleZh = e.TitleZh,
+                    titleEn = e.TitleEn,
+                    nameZh = e.TitleZh,
+                    nameEn = e.TitleEn,
+                    primaryHero = e.PrimaryHero,
+                    versionCount = (int)e.VersionCount,
+                    revisionCount = briefRevisions?.Count ?? (int)e.VersionCount,
+                    hasHistory = e.HasHistory,
+                    revisions = briefRevisions
+                };
+            })
+            .ToList();
+
+        return new
+        {
+            ok = true,
+            loaded = true,
+            total = matched.Count,
+            limit = safeLimit,
+            items = page
+        };
+    }
+
+    /// <summary>返回单张卡牌的全部历史版本详情（stateKey / versionLabel / diffSummary 等）。</summary>
+    public object? GetHistoricalCardDetail(string templateId)
+    {
+        var catalog = _modHost.HistoricalCatalog;
+        if (!catalog.IsLoaded || string.IsNullOrWhiteSpace(templateId))
+            return null;
+
+        string cleanTid = templateId.Trim();
+        if (!catalog.TryGetCardDetail(cleanTid, out var detail) || detail == null)
+            return null;
+
+        var revisions = detail.Revisions
+            .Where(r => r != null && (r.IsCurrent || r.IsPlayable))
+            .Select(r => new
+            {
+                stateKey = r.StateKey,
+                versionTag = r.VersionTag,
+                versionRange = r.VersionRange,
+                versionLabel = !string.IsNullOrWhiteSpace(r.VersionRange) ? r.VersionRange : (!string.IsNullOrWhiteSpace(r.VersionTag) ? r.VersionTag : r.StateKey),
+                isCurrent = r.IsCurrent,
+                isRework = r.IsRework,
+                isPlayable = r.IsPlayable,
+                startingTier = r.StartingTier,
+                size = r.Size,
+                tags = r.Tags,
+                cooldownText = r.CooldownText,
+                ammoText = r.AmmoText,
+                multicastText = r.MulticastText,
+                critText = r.CritText,
+                diffSummary = r.DiffSummary
+            })
+            .ToList();
+
+        var cardObj = new
+        {
+            templateId = detail.TemplateId,
+            titleZh = detail.TitleZh,
+            titleEn = detail.TitleEn,
+            nameZh = detail.TitleZh,
+            nameEn = detail.TitleEn,
+            heroes = detail.Heroes,
+            revisionCount = revisions.Count,
+            revisions
+        };
+
+        return new
+        {
+            ok = true,
+            templateId = detail.TemplateId,
+            titleZh = detail.TitleZh,
+            titleEn = detail.TitleEn,
+            nameZh = detail.TitleZh,
+            nameEn = detail.TitleEn,
+            heroes = detail.Heroes,
+            revisionCount = revisions.Count,
+            revisions,
+            card = cardObj
+        };
+    }
+
+    /// <summary>
+    /// 从历史版本图鉴提取指定旧版的完整属性/能力/光环/附魔，转换为零借壳原生 <see cref="CustomCardDefinition"/> 草稿返回给工坊前端。
+    /// 绝不写入已废弃的 <c>baseVisualTemplateId</c>，强制带 <c>&lt;modId&gt;:</c> 命名空间前缀与防撞 slug。
+    /// </summary>
+    public (bool Ok, int StatusCode, string? Error, object? Payload) CloneHistoricalCardAsCustomDraft(
+        string? templateId,
+        string? stateKey,
+        string? modId,
+        string? requestedCustomId)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+            return (false, 400, "缺少必填字段 templateId。", null);
+
+        string cleanTid = templateId.Trim();
+        var baseRepo = _modHost.BaseRepository;
+        var baseTpl = baseRepo.GetCard(cleanTid);
+        if (baseTpl == null)
+            return (false, 404, $"未找到对应的原版卡牌模板：{cleanTid}", null);
+
+        var catalog = _modHost.HistoricalCatalog;
+        string cleanModId = !string.IsNullOrWhiteSpace(modId) && ModValidator.IsValidModId(modId.Trim())
+            ? modId.Trim()
+            : "my-mod";
+        string cleanStateKey = (stateKey ?? string.Empty).Trim();
+
+        CardTemplate effectiveTpl = baseTpl;
+        HistoricalRevisionRecordDto? matchedRev = null;
+        string versionLabel = "经典版";
+
+        if (catalog.IsLoaded && catalog.TryGetCardDetail(cleanTid, out var detail) && detail != null)
+        {
+            matchedRev = !string.IsNullOrWhiteSpace(cleanStateKey)
+                ? detail.Revisions.FirstOrDefault(r => r != null && string.Equals(r.StateKey, cleanStateKey, StringComparison.OrdinalIgnoreCase))
+                : detail.Revisions.FirstOrDefault(r => r != null && !r.IsCurrent && r.IsPlayable);
+
+            if (matchedRev != null)
+            {
+                cleanStateKey = matchedRev.StateKey;
+                versionLabel = !string.IsNullOrWhiteSpace(matchedRev.VersionRange)
+                    ? matchedRev.VersionRange
+                    : (!string.IsNullOrWhiteSpace(matchedRev.VersionTag) ? matchedRev.VersionTag : matchedRev.StateKey);
+            }
+
+            if (!string.IsNullOrWhiteSpace(cleanStateKey)
+                && !string.Equals(cleanStateKey, "current", StringComparison.OrdinalIgnoreCase)
+                && catalog.TryBuildPatch(cleanTid, cleanStateKey, out var histPatch)
+                && histPatch != null)
+            {
+                effectiveTpl = histPatch.ApplyToTemplate(baseTpl, HistoricalCardCatalog.SyntheticModId);
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(cleanStateKey))
+        {
+            versionLabel = cleanStateKey;
+        }
+
+        // 生成带 <modId>: 前缀与防撞 slug 的合法 CustomId（同时兼容带/不带 <modId>: 前缀的调用方传参）
+        string resolvedCustomId;
+        if (!string.IsNullOrWhiteSpace(requestedCustomId))
+        {
+            string trimmedReq = requestedCustomId.Trim();
+            int colonIdx = trimmedReq.LastIndexOf(':');
+            string rawTail = colonIdx >= 0 ? trimmedReq[(colonIdx + 1)..] : trimmedReq;
+            string safeTail = MakeSlug(rawTail);
+            if (string.IsNullOrWhiteSpace(safeTail)) safeTail = $"retro_{MakeSlug(effectiveTpl.InternalName)}";
+            resolvedCustomId = $"{cleanModId}:{safeTail}";
+        }
+        else
+        {
+            string baseSlug = MakeSlug(effectiveTpl.InternalName);
+            string revSlug = MakeSlug(string.IsNullOrWhiteSpace(cleanStateKey) ? "retro" : cleanStateKey);
+            if (revSlug.Length > 14) revSlug = revSlug[..14].TrimEnd('_');
+            resolvedCustomId = $"{cleanModId}:{baseSlug}_{revSlug}";
+        }
+
+        var loc = baseRepo.Localization;
+        string baseTitleZh = !string.IsNullOrWhiteSpace(matchedRev?.TitleZh)
+            ? matchedRev!.TitleZh
+            : (loc?.GetLocalizedTitle(effectiveTpl) ?? effectiveTpl.DisplayTitle);
+        string baseTitleEn = !string.IsNullOrWhiteSpace(matchedRev?.TitleEn)
+            ? matchedRev!.TitleEn
+            : effectiveTpl.InternalName;
+        string descZh = loc?.GetLocalizedText(effectiveTpl.Localization?.Description)
+            ?? effectiveTpl.Localization?.Description?.Text
+            ?? $"从历史版本（{versionLabel}）克隆的怀旧衍生卡。";
+
+        var activeTips = new List<string>();
+        var passiveTips = new List<string>();
+        if (matchedRev?.Tiers != null
+            && matchedRev.Tiers.TryGetValue(effectiveTpl.StartingTier ?? "Bronze", out var tierSnap)
+            && tierSnap != null
+            && (tierSnap.ActiveTooltipsZh.Count > 0 || tierSnap.PassiveTooltipsZh.Count > 0))
+        {
+            activeTips.AddRange(tierSnap.ActiveTooltipsZh.Where(s => !string.IsNullOrWhiteSpace(s)));
+            passiveTips.AddRange(tierSnap.PassiveTooltipsZh.Where(s => !string.IsNullOrWhiteSpace(s)));
+        }
+        else if (effectiveTpl.Localization?.Tooltips != null)
+        {
+            foreach (var tip in effectiveTpl.Localization.Tooltips)
+            {
+                string txt = loc?.GetLocalizedText(tip.Content) ?? tip.Content?.Text ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(txt)) continue;
+                if (string.Equals(tip.TooltipType, "Passive", StringComparison.OrdinalIgnoreCase))
+                    passiveTips.Add(txt);
+                else
+                    activeTips.Add(txt);
+            }
+        }
+
+        var draft = new CustomCardDefinition
+        {
+            CustomId = resolvedCustomId,
+            // 严守零借壳铁律：不设置过时的 BaseVisualTemplateId（保持默认 null）
+            Type = effectiveTpl.Type,
+            Size = effectiveTpl.Size,
+            StartingTier = effectiveTpl.StartingTier,
+            SpawningEligibility = "Always",
+            Heroes = effectiveTpl.Heroes.Count > 0 ? new List<string>(effectiveTpl.Heroes) : [HeroNames.Common],
+            Tags = effectiveTpl.Tags.Where(CardTagContract.IsOfficialVisibleCardTag).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+            HiddenTags = new List<string>(effectiveTpl.HiddenTags),
+            TitleZh = $"{baseTitleZh}（{versionLabel}）",
+            TitleEn = $"{baseTitleEn} ({versionLabel})",
+            DescZh = string.IsNullOrWhiteSpace(descZh) ? $"基于历史版本「{baseTitleZh}（{versionLabel}）」克隆的独立自定义卡。" : descZh,
+            ActiveTooltipsZh = activeTips,
+            PassiveTooltipsZh = passiveTips,
+            Attributes = effectiveTpl.Attributes != null ? new Dictionary<string, double>(effectiveTpl.Attributes, StringComparer.OrdinalIgnoreCase) : null,
+            Tiers = effectiveTpl.Tiers != null
+                ? effectiveTpl.Tiers.ToDictionary(
+                    kv => kv.Key,
+                    kv => new TierData
+                    {
+                        Attributes = new Dictionary<string, double>(kv.Value.Attributes, StringComparer.OrdinalIgnoreCase),
+                        AbilityIds = new List<string>(kv.Value.AbilityIds),
+                        AuraIds = new List<string>(kv.Value.AuraIds),
+                        TooltipIds = new List<int>(kv.Value.TooltipIds)
+                    },
+                    StringComparer.OrdinalIgnoreCase)
+                : null,
+            Enchantments = effectiveTpl.Enchantments,
+            Abilities = new Dictionary<string, AbilityDefinition>(effectiveTpl.Abilities),
+            Auras = new Dictionary<string, AuraDefinition>(effectiveTpl.Auras),
+            Quests = effectiveTpl.Quests
+        };
+        draft.NormalizeTierBindings();
+        draft.NormalizeTooltipPlaceholders();
+
+        return (true, 200, null, new
+        {
+            ok = true,
+            templateId = cleanTid,
+            stateKey = cleanStateKey,
+            versionLabel,
+            customId = draft.CustomId,
+            card = draft,
+            cloneDraftTemplate = draft,
+            messageZh = $"已成功将「{baseTitleZh}（{versionLabel}）」克隆为零借壳独立怀旧卡「{draft.CustomId}」！",
+        });
+    }
+
 }

@@ -527,6 +527,22 @@ public sealed class CustomCardDefinition
     [JsonPropertyName("difficultySlot")]
     public string? ModDifficultySlot { get; set; }
 
+    /// <summary>V4 领域舞台视觉效果白名单键列表。</summary>
+    [JsonPropertyName("stageEffects")]
+    public List<string>? StageEffects { get; set; }
+
+    /// <summary>V4 遭遇专属战斗规则覆写。</summary>
+    [JsonPropertyName("combatRules")]
+    public EncounterCombatRules? CombatRules { get; set; }
+
+    /// <summary>V4 遭遇专属商店规则覆写。</summary>
+    [JsonPropertyName("shopRules")]
+    public EncounterShopRules? ShopRules { get; set; }
+
+    /// <summary>V4 奇境事件/步骤专属特殊动作原语。</summary>
+    [JsonPropertyName("specialAction")]
+    public string? SpecialAction { get; set; }
+
     /// <summary>用于 Gate #1 静态检测非引擎废字段（如奇遇步骤中虚构的 effects / costGold）。</summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
@@ -1337,6 +1353,10 @@ public sealed class CustomCardDefinition
             ModBossHpMultiplier = BossHpMultiplier,
             ModBossBonusSkillIds = BossBonusSkillIds is { Count: > 0 } ? new List<string>(BossBonusSkillIds) : null,
             Presentation = string.IsNullOrWhiteSpace(Presentation) ? null : Presentation.Trim(),
+            StageEffects = StageEffects is { Count: > 0 } ? new List<string>(StageEffects) : null,
+            CombatRules = CombatRules?.Clone(),
+            ShopRules = ShopRules?.Clone(),
+            SpecialAction = string.IsNullOrWhiteSpace(SpecialAction) ? null : SpecialAction.Trim(),
             ModSpawnWeight = ModSpawnWeight.HasValue && double.IsFinite(ModSpawnWeight.Value)
                 ? Math.Max(0.0, ModSpawnWeight.Value)
                 : null,
@@ -1532,6 +1552,22 @@ public sealed class CustomEventDefinition
     [JsonPropertyName("presentation")]
     public string? Presentation { get; set; }
 
+    /// <summary>V4 领域舞台视觉效果白名单键列表。</summary>
+    [JsonPropertyName("stageEffects")]
+    public List<string>? StageEffects { get; set; }
+
+    /// <summary>V4 遭遇专属战斗规则覆写。</summary>
+    [JsonPropertyName("combatRules")]
+    public EncounterCombatRules? CombatRules { get; set; }
+
+    /// <summary>V4 遭遇专属商店规则覆写。</summary>
+    [JsonPropertyName("shopRules")]
+    public EncounterShopRules? ShopRules { get; set; }
+
+    /// <summary>V4 奇境事件/步骤专属特殊动作原语。</summary>
+    [JsonPropertyName("specialAction")]
+    public string? SpecialAction { get; set; }
+
     /// <summary>用于 Gate #1 静态检测事件对象上的非引擎废字段。</summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
@@ -1640,6 +1676,10 @@ public sealed class CustomEventDefinition
             RewardVictory = RewardVictory,
             RewardDefeat = RewardDefeat,
             Presentation = string.IsNullOrWhiteSpace(Presentation) ? null : Presentation.Trim(),
+            StageEffects = StageEffects is { Count: > 0 } ? new List<string>(StageEffects) : null,
+            CombatRules = CombatRules?.Clone(),
+            ShopRules = ShopRules?.Clone(),
+            SpecialAction = string.IsNullOrWhiteSpace(SpecialAction) ? null : SpecialAction.Trim(),
             ModSpawnWeight = effectiveWeight,
             ModMinDay = MinDay > 1 ? MinDay : null,
             ModMaxDay = MaxDay is >= 1 and < 99 ? MaxDay : null,
@@ -1701,6 +1741,26 @@ public sealed class CustomReplacementSetDefinition
     /// <summary>入口是否免费传奇选项（默认 true，无需门票）。</summary>
     [JsonPropertyName("freeEntrance")]
     public bool FreeEntrance { get; set; } = true;
+
+    /// <summary>V4 候选触发天数轮换池（允许 forcedDay == 0 仅用 dayPool；严禁包含官方远征日 6/9/10）。</summary>
+    [JsonPropertyName("dayPool")]
+    public List<int>? DayPool { get; set; }
+
+    /// <summary>V4 探险调度模式：FixedDay | RotatingExpeditionPool | RandomFromDayPool。</summary>
+    [JsonPropertyName("scheduleMode")]
+    public string? ScheduleMode { get; set; }
+
+    /// <summary>V4 轮换池抽签相对权重（默认 1.0）。</summary>
+    [JsonPropertyName("weight")]
+    public double Weight { get; set; } = 1.0;
+
+    /// <summary>V4 每局是否最多触发一次（默认 true）。</summary>
+    [JsonPropertyName("oncePerRun")]
+    public bool OncePerRun { get; set; } = true;
+
+    /// <summary>V4 整条探险默认领域舞台特效列表（UpperYellowFog / BlindBoxCards / BoardLockedChains / OpeningLagOverlay / RetroSepiaFilter）。</summary>
+    [JsonPropertyName("stageEffects")]
+    public List<string>? StageEffects { get; set; }
 
     /// <summary>Hour 2..5（或 2..6）各小时替换遭遇条目映射。</summary>
     [JsonPropertyName("hours")]
@@ -2411,6 +2471,12 @@ public sealed class CardPatchDefinition
     /// <summary>深拷贝原版模板并增量合并补丁差量，产出全新不可变覆写模板（不修改原版实例）。</summary>
     public CardTemplate ApplyToTemplate(CardTemplate sourceCard, string modId)
     {
+        if (!string.IsNullOrWhiteSpace(VersionBadge)
+            || string.Equals(modId, HistoricalCardCatalog.SyntheticModId, StringComparison.OrdinalIgnoreCase))
+        {
+            HistoricalPatchSanitizer.Sanitize(this);
+        }
+
         // 通过 JSON 往返深拷贝确保 Tier/Ability/Aura/Enchantment 零引用共享污染
         string raw = JsonSerializer.Serialize(sourceCard, CloneOptions);
         var cloned = JsonSerializer.Deserialize<CardTemplate>(raw, CloneOptions)
@@ -2673,6 +2739,50 @@ public sealed class CardPatchDefinition
                 if (existingEnchKey != null && !string.Equals(existingEnchKey, ek.Trim(), StringComparison.Ordinal))
                     cloned.Enchantments.Remove(existingEnchKey);
                 cloned.Enchantments[ek.Trim()] = clonedEnch;
+            }
+        }
+
+        // 历史补丁一致性收口：
+        // 1) 若历史补丁在 Tiers 中引入了 AmmoMax > 0（如老版本 4s 弹药火炸弹 Fire Bomb [v5.0.0]），确保 HiddenTags 包含 "Ammo"；
+        // 2) 若历史补丁以动态自光环计算输出属性（如 Cannon [8.0]/[13.0] 的 BurnApplyAmount = 10% Damage），且 TierAttributeOverrides 未显式提供该输出属性，
+        //    则将继承自当前版的残留静态底值归零（保留属性键供 HasNonAuraAttribute 识别，但不与动态光环重复叠加）。
+        if (!string.IsNullOrWhiteSpace(VersionBadge)
+            || string.Equals(modId, HistoricalCardCatalog.SyntheticModId, StringComparison.OrdinalIgnoreCase))
+        {
+            bool anyTierHasAmmo = cloned.Tiers != null
+                && cloned.Tiers.Values.Any(td => td?.Attributes != null
+                    && td.Attributes.TryGetValue("AmmoMax", out double am) && am > 0);
+            if (anyTierHasAmmo && !cloned.HiddenTags.Any(t => string.Equals(t, "Ammo", StringComparison.OrdinalIgnoreCase)))
+                cloned.HiddenTags.Add("Ammo");
+
+            if (AurasOverride is { Count: > 0 } && cloned.Tiers is { Count: > 0 })
+            {
+                foreach (var au in AurasOverride.Values)
+                {
+                    var act = au?.Action;
+                    if (act == null || !string.Equals(act.Type, "TAuraActionCardModifyAttribute", StringComparison.Ordinal))
+                        continue;
+                    if (!string.Equals(act.Target?.Type, "TTargetCardSelf", StringComparison.Ordinal))
+                        continue;
+                    if (!string.Equals(act.Operation ?? "Add", "Add", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var vn = act.GetValueNode(GameDatabaseLoader.JsonOptions);
+                    if (vn == null || vn.Type == null || !vn.Type.StartsWith("TReferenceValue", StringComparison.Ordinal))
+                        continue;
+                    string dynAttr = act.ResolveCardAttributeName(string.Empty);
+                    if (!Runtime.CardInstance.IsOutputMagnitudeAttribute(dynAttr))
+                        continue;
+                    bool patchExplicitlySetsAttr = TierAttributeOverrides != null
+                        && TierAttributeOverrides.Values.Any(t => t != null && t.ContainsKey(dynAttr));
+                    if (patchExplicitlySetsAttr)
+                        continue;
+
+                    foreach (var td in cloned.Tiers.Values)
+                    {
+                        if (td?.Attributes != null && td.Attributes.ContainsKey(dynAttr))
+                            td.Attributes[dynAttr] = 0.0;
+                    }
+                }
             }
         }
 

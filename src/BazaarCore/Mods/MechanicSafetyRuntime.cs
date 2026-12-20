@@ -70,6 +70,13 @@ public interface ICombatMutationApi
     void QueuePostCombatRemoveCard(CardInstance card, string? reason, string mechanicId);
     void QueuePostCombatModifyAttr(CardInstance card, string attribute, string operation, double value, string mechanicId, bool grantIfMissing = false);
 
+    // ── V4 奇境探险沙盒原语 ──
+    void ProjectStashToHand(PlayerState ownerPlayer, CardInstance selfCard, IReadOnlyList<CardInstance>? explicitTargets = null, double ratio = 0.5);
+    void ProxyFireStashCard(PlayerState ownerPlayer, CardInstance selfCard, int? periodicIntervalMs = null);
+    void TriggerHalfChargedMulticast(PlayerState ownerPlayer, CardInstance selfCard, int? periodicIntervalMs = null);
+    void EnableCircularBoard(PlayerState ownerPlayer, int adjacentWrapChargeMs = 0);
+    void EnableLagBurst(PlayerState ownerPlayer, int burstMs = 1000, double boostPct = 45.0, int periodicIntervalMs = 0);
+
     IReadOnlyList<CardInstance> ResolveTargets(
         MechanicTargetSpec spec,
         CardInstance selfCard,
@@ -103,6 +110,17 @@ public sealed class CombatMechanicHostCallbacks
     public required Func<string?, bool> IsValidVfxKey { get; init; }
     /// <summary>可选：当机制计数器同步写入 Custom_* 属性槽发生变更时通知模拟器发射轻脉冲事件。</summary>
     public Action<CardInstance, string, double>? OnCardCounterSynced { get; init; }
+
+    /// <summary>可选（V4）：四维背包穿透共享——将背包只读快照的合法 Tags 与核心输出属性按比例投影到自身及指定/相邻手牌。</summary>
+    public Action<PlayerState, CardInstance, IReadOnlyList<CardInstance>?, double>? ProjectStashToHand { get; init; }
+    /// <summary>可选（V4）：四维背包隔空代打——立即或按周期从背包随机挑 1 件物品隔空触发其主动能力 1 次。</summary>
+    public Action<PlayerState, CardInstance, int?>? ProxyFireStashCard { get; init; }
+    /// <summary>可选（V4）：冷却过半多重触发——立即或按周期从己方场上挑 1 件冷却进度 >= 50% 的物品立即额外 ×2 释放。</summary>
+    public Action<PlayerState, CardInstance, int?>? TriggerHalfChargedMulticast { get; init; }
+    /// <summary>可选（V4）：启用己方环形棋盘首尾相邻（并可选配置相邻触发时首尾各充能毫秒）。</summary>
+    public Action<PlayerState, int>? EnableCircularBoard { get; init; }
+    /// <summary>可选（V4）：启用己方开局/周期延迟发包齐爆窗口增幅。</summary>
+    public Action<PlayerState, int, double, int>? EnableLagBurst { get; init; }
 }
 
 /// <summary>
@@ -906,6 +924,55 @@ public sealed class CombatMechanicRuntime : ICombatMutationApi
     {
         if (targetCard == null || targetCard.IsDisabled || targetCard.IsDestroyed) return;
         _host.ForceUseCard(targetCard, sourceCard);
+    }
+
+    public void ProjectStashToHand(PlayerState ownerPlayer, CardInstance selfCard, IReadOnlyList<CardInstance>? explicitTargets = null, double ratio = 0.5)
+    {
+        if (ownerPlayer == null || selfCard == null) return;
+        double safeRatio = double.IsFinite(ratio) ? Math.Clamp(ratio, 0.05, 1.0) : 0.5;
+        _host.ProjectStashToHand?.Invoke(ownerPlayer, selfCard, explicitTargets, safeRatio);
+    }
+
+    public void ProxyFireStashCard(PlayerState ownerPlayer, CardInstance selfCard, int? periodicIntervalMs = null)
+    {
+        if (ownerPlayer == null || selfCard == null) return;
+        int? safeInterval = periodicIntervalMs.HasValue && periodicIntervalMs.Value > 0
+            ? Math.Clamp(periodicIntervalMs.Value, 1000, 30000)
+            : null;
+        _host.ProxyFireStashCard?.Invoke(ownerPlayer, selfCard, safeInterval);
+    }
+
+    public void TriggerHalfChargedMulticast(PlayerState ownerPlayer, CardInstance selfCard, int? periodicIntervalMs = null)
+    {
+        if (ownerPlayer == null || selfCard == null) return;
+        int? safeInterval = periodicIntervalMs.HasValue && periodicIntervalMs.Value > 0
+            ? Math.Clamp(periodicIntervalMs.Value, 1000, 30000)
+            : null;
+        _host.TriggerHalfChargedMulticast?.Invoke(ownerPlayer, selfCard, safeInterval);
+    }
+
+    public void EnableCircularBoard(PlayerState ownerPlayer, int adjacentWrapChargeMs = 0)
+    {
+        if (ownerPlayer == null) return;
+        int safeChargeMs = Math.Clamp(adjacentWrapChargeMs, 0, 3000);
+        if (_host.EnableCircularBoard != null)
+        {
+            _host.EnableCircularBoard(ownerPlayer, safeChargeMs);
+        }
+        else
+        {
+            ownerPlayer.Hand.IsCircular = true;
+            _host.RecalculateAuras();
+        }
+    }
+
+    public void EnableLagBurst(PlayerState ownerPlayer, int burstMs = 1000, double boostPct = 45.0, int periodicIntervalMs = 0)
+    {
+        if (ownerPlayer == null) return;
+        int safeBurst = Math.Clamp(burstMs, 100, 3000);
+        double safeBoost = double.IsFinite(boostPct) ? Math.Clamp(boostPct, 0.0, 200.0) : 45.0;
+        int safePeriodic = periodicIntervalMs > 0 ? Math.Clamp(periodicIntervalMs, 1000, 30000) : 0;
+        _host.EnableLagBurst?.Invoke(ownerPlayer, safeBurst, safeBoost, safePeriodic);
     }
 
     public void EmitCustomEvent(string eventName, PlayerState actorPlayer, CardInstance? sourceCard, CardInstance? targetCard = null, double payloadValue = 0)

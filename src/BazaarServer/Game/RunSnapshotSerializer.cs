@@ -100,6 +100,8 @@ public static class RunSnapshotSerializer
         public bool PendingClearExpeditionAfterLoot { get; set; }
         public bool PendingAdvanceDayAfterMirrorLoot { get; set; }
         public bool PendingRerollNextChoiceEncounters { get; set; }
+        public bool ZeroHourReturnAfterCombat { get; set; }
+        public bool JulesLv8DualSocketGranted { get; set; }
         public int RngSeed { get; set; }
         public int MasterSeed { get; set; }
         public string? SeedText { get; set; }
@@ -136,6 +138,26 @@ public static class RunSnapshotSerializer
         public string? ActiveExpeditionVariant { get; set; }
         public List<string> ExpeditionVisitedRoomIds { get; set; } = new();
         public string? CurrentBoardId { get; set; }
+
+        // V4 奇境探险与版本乱战持久化字段
+        public uint? HandLockedUntilPvpDay { get; set; }
+        public string? HandLockedBannerZh { get; set; }
+        public List<string>? ActiveStageEffects { get; set; }
+        public string? ActiveStageBannerZh { get; set; }
+        public List<string>? BlindBoxInstanceIds { get; set; }
+        public string? ActiveTagFilter { get; set; }
+        public List<string>? CompletedExpeditionSetIds { get; set; }
+        public List<string>? PinnedHistoricalTemplates { get; set; }
+        public int VersionRerollCount { get; set; }
+        public string? ActiveGraftRecipeId { get; set; }
+        public bool GraftStabilizerOwned { get; set; }
+        public string? TrialFaultModuleId { get; set; }
+        public int OpeningLagBurstMs { get; set; }
+        public bool IsGoldenNostalgiaDay { get; set; }
+        public string? DailyVersionChaosSummaryZh { get; set; }
+        public List<string>? PendingTagBlindChoices { get; set; }
+        public List<RunState.PlannedHandSwapOption>? PendingHandSwapPlans { get; set; }
+        public int PendingShopFreeRerollsRemaining { get; set; }
         public List<string> ExclusionSet { get; set; } = new();
         public bool ExclusionSetInitialized { get; set; }
         public Dictionary<string, int> OpponentAttributes { get; set; } = new();
@@ -290,6 +312,7 @@ public static class RunSnapshotSerializer
         public Dictionary<string, double> QuestProgress { get; set; } = new();
         public List<string> CompletedQuests { get; set; } = new();
         public string? TransformReplacementTemplateId { get; set; }
+        public GraftedCardData? GraftedData { get; set; }
     }
 
     /// <summary>P0-15：两阶段反序列化第一阶段轻量快照头 DTO（零 Cards 反序列化、零 GameDataRepository 访问）。</summary>
@@ -490,6 +513,8 @@ public static class RunSnapshotSerializer
             PendingClearExpeditionAfterLoot = run.PendingClearExpeditionAfterLoot,
             PendingAdvanceDayAfterMirrorLoot = run.PendingAdvanceDayAfterMirrorLoot,
             PendingRerollNextChoiceEncounters = run.PendingRerollNextChoiceEncounters,
+            ZeroHourReturnAfterCombat = run.ZeroHourReturnAfterCombat,
+            JulesLv8DualSocketGranted = run.JulesLv8DualSocketGranted,
             RngSeed = run.RngSeed,
             MasterSeed = run.MasterSeed,
             SeedText = run.SeedText,
@@ -516,6 +541,32 @@ public static class RunSnapshotSerializer
             ActiveExpeditionId = run.ActiveExpeditionId,
             ActiveExpeditionVariant = run.ActiveExpeditionVariant,
             CurrentBoardId = run.CurrentBoardId,
+            HandLockedUntilPvpDay = run.HandLockedUntilPvpDay,
+            HandLockedBannerZh = run.HandLockedBannerZh,
+            ActiveStageEffects = run.ActiveStageEffects.Count > 0 ? new List<string>(run.ActiveStageEffects) : null,
+            ActiveStageBannerZh = run.ActiveStageBannerZh,
+            BlindBoxInstanceIds = run.BlindBoxInstanceIds.Count > 0 ? run.BlindBoxInstanceIds.ToList() : null,
+            ActiveTagFilter = run.ActiveTagFilter,
+            CompletedExpeditionSetIds = run.CompletedExpeditionSetIds.Count > 0 ? new List<string>(run.CompletedExpeditionSetIds) : null,
+            PinnedHistoricalTemplates = run.PinnedHistoricalTemplates.Count > 0 ? run.PinnedHistoricalTemplates.ToList() : null,
+            VersionRerollCount = run.VersionRerollCount,
+            ActiveGraftRecipeId = run.ActiveGraftRecipeId,
+            GraftStabilizerOwned = run.GraftStabilizerOwned,
+            TrialFaultModuleId = run.TrialFaultModuleId,
+            OpeningLagBurstMs = run.OpeningLagBurstMs,
+            IsGoldenNostalgiaDay = run.IsGoldenNostalgiaDay,
+            DailyVersionChaosSummaryZh = run.DailyVersionChaosSummaryZh,
+            PendingTagBlindChoices = run.PendingTagBlindChoices.Count > 0 ? new List<string>(run.PendingTagBlindChoices) : null,
+            PendingHandSwapPlans = run.PendingHandSwapPlans.Count > 0
+                ? run.PendingHandSwapPlans.Select(p => new RunState.PlannedHandSwapOption
+                {
+                    OptionIndex = p.OptionIndex,
+                    SummaryZh = p.SummaryZh,
+                    InvolvedInstanceIds = new List<string>(p.InvolvedInstanceIds),
+                    TargetSlots = new List<int>(p.TargetSlots),
+                }).ToList()
+                : null,
+            PendingShopFreeRerollsRemaining = run.PendingShopFreeRerollsRemaining,
         };
 
         foreach (var kv in run.ActiveShelfDiscounts)
@@ -848,6 +899,8 @@ public static class RunSnapshotSerializer
             MasterSeed = dto.MasterSeed,
             SeedText = dto.SeedText,
             IsCustomSeededRun = dto.IsCustomSeededRun,
+            ZeroHourReturnAfterCombat = dto.ZeroHourReturnAfterCombat,
+            JulesLv8DualSocketGranted = dto.JulesLv8DualSocketGranted,
             PinnedLineupName = dto.PinnedLineupName,
             StreamOccurrenceStamp = dto.StreamOccurrenceStamp,
             NextInstanceSeq = Math.Max(0, dto.NextInstanceSeq),
@@ -867,7 +920,71 @@ public static class RunSnapshotSerializer
             ActiveExpeditionId = dto.ActiveExpeditionId,
             ActiveExpeditionVariant = dto.ActiveExpeditionVariant,
             CurrentBoardId = dto.CurrentBoardId,
+            HandLockedUntilPvpDay = dto.HandLockedUntilPvpDay,
+            HandLockedBannerZh = dto.HandLockedBannerZh,
+            ActiveStageBannerZh = dto.ActiveStageBannerZh,
+            ActiveTagFilter = dto.ActiveTagFilter,
+            VersionRerollCount = Math.Max(0, dto.VersionRerollCount),
+            ActiveGraftRecipeId = dto.ActiveGraftRecipeId,
+            GraftStabilizerOwned = dto.GraftStabilizerOwned,
+            TrialFaultModuleId = dto.TrialFaultModuleId,
+            OpeningLagBurstMs = Math.Clamp(dto.OpeningLagBurstMs, 0, 5000),
+            IsGoldenNostalgiaDay = dto.IsGoldenNostalgiaDay,
+            DailyVersionChaosSummaryZh = dto.DailyVersionChaosSummaryZh,
+            PendingShopFreeRerollsRemaining = Math.Max(0, dto.PendingShopFreeRerollsRemaining),
         };
+
+        if (dto.ActiveStageEffects != null)
+        {
+            foreach (string eff in dto.ActiveStageEffects)
+                run.AddStageEffect(eff);
+        }
+        if (dto.BlindBoxInstanceIds != null)
+        {
+            foreach (string bid in dto.BlindBoxInstanceIds)
+            {
+                if (!string.IsNullOrWhiteSpace(bid))
+                    run.BlindBoxInstanceIds.Add(bid.Trim());
+            }
+        }
+        if (dto.CompletedExpeditionSetIds != null)
+        {
+            foreach (string cid in dto.CompletedExpeditionSetIds)
+            {
+                if (!string.IsNullOrWhiteSpace(cid) && !run.CompletedExpeditionSetIds.Contains(cid.Trim(), StringComparer.OrdinalIgnoreCase))
+                    run.CompletedExpeditionSetIds.Add(cid.Trim());
+            }
+        }
+        if (dto.PinnedHistoricalTemplates != null)
+        {
+            foreach (string pid in dto.PinnedHistoricalTemplates)
+            {
+                if (!string.IsNullOrWhiteSpace(pid))
+                    run.PinnedHistoricalTemplates.Add(pid.Trim());
+            }
+        }
+        if (dto.PendingTagBlindChoices != null)
+        {
+            foreach (string tag in dto.PendingTagBlindChoices)
+            {
+                if (!string.IsNullOrWhiteSpace(tag))
+                    run.PendingTagBlindChoices.Add(tag.Trim());
+            }
+        }
+        if (dto.PendingHandSwapPlans != null)
+        {
+            foreach (var plan in dto.PendingHandSwapPlans)
+            {
+                if (plan == null) continue;
+                run.PendingHandSwapPlans.Add(new RunState.PlannedHandSwapOption
+                {
+                    OptionIndex = plan.OptionIndex,
+                    SummaryZh = plan.SummaryZh ?? string.Empty,
+                    InvolvedInstanceIds = plan.InvolvedInstanceIds != null ? new List<string>(plan.InvolvedInstanceIds) : new List<string>(),
+                    TargetSlots = plan.TargetSlots != null ? new List<int>(plan.TargetSlots) : new List<int>(),
+                });
+            }
+        }
 
         if (dto.RecentPvpOpponentHeroes != null)
         {
@@ -1554,6 +1671,7 @@ public static class RunSnapshotSerializer
 
             cDto.TransformReplacementTemplateId = core.TransformReplacementTemplateId;
         }
+        cDto.GraftedData = (card.CoreCard?.GraftedData ?? card.GraftedData)?.Clone();
 
         return cDto;
     }
@@ -1585,6 +1703,7 @@ public static class RunSnapshotSerializer
             State = cDto.State,
             IsFreeCandidate = cDto.IsFreeCandidate,
             IsPocketFoldApplied = cDto.IsPocketFoldApplied,
+            GraftedData = cDto.GraftedData?.Clone(),
         };
 
         if (cDto.Heroes != null)
@@ -2376,6 +2495,12 @@ public static class RunSnapshotSerializer
         if (!string.IsNullOrEmpty(cDto.TransformReplacementTemplateId))
         {
             core.TransformReplacementTemplateId = cDto.TransformReplacementTemplateId;
+        }
+
+        // V4 禁忌卡牌灵魂缝合无损重建（恢复 GraftedData / GraftedAbilities / GraftedAuras / GraftedAttrBonuses）
+        if (cDto.GraftedData != null)
+        {
+            RunState.RestoreGraftedStateOnCoreCard(core, cDto.GraftedData, repo);
         }
 
         core.StartSlot = cDto.Socket.HasValue ? (int)cDto.Socket.Value : cDto.StartSlot;

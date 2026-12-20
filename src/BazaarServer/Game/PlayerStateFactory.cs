@@ -2,6 +2,7 @@ using BazaarCore.Combat;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
+using BazaarCore.Mods;
 using BazaarCore.Runtime;
 using BazaarGameShared.Domain.Core.Types;
 using BazaarServer.Data;
@@ -479,6 +480,220 @@ public static class PlayerStateFactory
     /// </summary>
     public static bool IsDayStartPlayerMirrorEncounter(CardTemplate? encTpl)
         => string.Equals(encTpl?.ModBossType, "DayStartPlayerMirror", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Layer 1 统一判定遭遇模板是否为池镜像 Boss（<c>PoolGhostBoss</c>），供四大奇境 Boss 战与军师预览同源复用。
+    /// </summary>
+    public static bool IsPoolGhostBossEncounter(CardTemplate? encTpl)
+        => string.Equals(encTpl?.ModBossType, "PoolGhostBoss", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// V4 四维背包支援：将玩家当前 Stash 全部 Item 深拷贝为只读快照写入 <see cref="PlayerState.CombatStashSnapshot"/>，
+    /// 供 <c>ProjectStashToHand</c> 与 <c>ProxyFireStashCard</c> 在战斗中零污染安全读取。
+    /// </summary>
+    public static void AttachCombatStashSnapshot(PlayerState ps)
+    {
+        ArgumentNullException.ThrowIfNull(ps);
+        if (ps.Stash.Cards.Count == 0)
+        {
+            ps.CombatStashSnapshot = Array.Empty<CardInstance>();
+            return;
+        }
+        var snapshot = new List<CardInstance>(ps.Stash.Cards.Count);
+        for (int i = 0; i < ps.Stash.Cards.Count; i++)
+        {
+            var card = ps.Stash.Cards[i];
+            if (card == null || !string.Equals(card.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
+                continue;
+            snapshot.Add(card.CloneNonCombatState(card.InstanceId));
+        }
+        ps.CombatStashSnapshot = snapshot;
+    }
+
+    /// <summary>
+    /// V4 奇境探险 <c>PoolGhostBoss</c> 唯一构造工厂：
+    /// 从 <see cref="PvpGhostPool"/> 按 <c>day + combatRules.PoolGhostDayOffset</c> 抽取温和/高分镜像作为 Boss 底盘，
+    /// 并完整执行全部 <see cref="EncounterCombatRules"/> 扩展改造（随机切历史版本、全部缩为 Small 1 格微缩怪胎、顶配两卡现场灵魂缝合）。
+    /// </summary>
+    public static PlayerState BuildPoolGhostBossPlayer(
+        CardTemplate encTpl,
+        int runDay,
+        PvpGhostPool? ghosts,
+        GameDataRepository repo,
+        int combatSeed,
+        HistoricalCardCatalog? historicalCatalog,
+        Func<PlayerState>? fallbackBuilder,
+        out Dictionary<string, GraftedCardData>? opponentGraftedOut,
+        out Dictionary<string, string>? opponentHistoricalOut)
+    {
+        ArgumentNullException.ThrowIfNull(encTpl);
+        ArgumentNullException.ThrowIfNull(repo);
+
+        opponentGraftedOut = null;
+        opponentHistoricalOut = null;
+
+        var rules = encTpl.CombatRules;
+        int targetDay = Math.Clamp(runDay + (rules?.PoolGhostDayOffset ?? 0), 1, 99);
+        var rng = new Random(HashCode.Combine(combatSeed, targetDay, encTpl.Id, "pool_ghost_boss"));
+
+        PvpGhostPool.GhostBoard? pickedGhost = null;
+        if (ghosts != null)
+        {
+            pickedGhost = ghosts.PickTieredOpponentForDay(targetDay, maxTier: 1, rng, repo, minTier: 1)
+                ?? ghosts.PickTieredOpponentForDay(targetDay, maxTier: 2, rng, repo)
+                ?? ghosts.PickOpponent(targetDay, 0, 0, rng, repo);
+        }
+
+        PlayerState boss;
+        if (pickedGhost != null)
+        {
+            boss = PvpGhostPool.ToPlayerState(pickedGhost, repo);
+            boss.IsMonster = true;
+        }
+        else
+        {
+            boss = fallbackBuilder?.Invoke() ?? CreateForMonster(
+                playerId: "pool_ghost_boss",
+                displayName: encTpl.Localization?.Title?.Text ?? "奇境守护者",
+                hero: "Common",
+                initialHealthMax: Math.Max(200, runDay * 220),
+                level: Math.Max(1, runDay));
+            boss.IsMonster = true;
+        }
+
+        string title = encTpl.Localization?.Title?.Text ?? encTpl.InternalName;
+        if (!string.IsNullOrWhiteSpace(title))
+            boss.DisplayName = title;
+
+        if (encTpl.ModBossHpMultiplier is > 0.1 && Math.Abs(encTpl.ModBossHpMultiplier.Value - 1.0) > 1e-6)
+        {
+            double baseHp = boss.Attributes.TryGetValue("HealthMax", out double hpAttr) && double.IsFinite(hpAttr) && hpAttr > 0
+                ? hpAttr
+                : Math.Max(1.0, boss.HealthMax);
+            int scaledHp = Math.Max(1, SafeMath.ToSafeInt(Math.Round(baseHp * encTpl.ModBossHpMultiplier.Value), 1, EndlessTowerScaler.MaxEnemyHealthCap));
+            boss.Attributes["HealthMax"] = scaledHp;
+            boss.CurrentHealth = scaledHp;
+        }
+
+        // 扩展 1：PoolGhostRandomizeHistorical — 对手整盘拥有历史版本的卡牌随机切换至历史版本
+        if (rules?.PoolGhostRandomizeHistorical == true && historicalCatalog is { IsLoaded: true })
+        {
+            var itemsCopy = boss.Hand.Cards.ToList();
+            for (int i = 0; i < itemsCopy.Count; i++)
+            {
+                var orig = itemsCopy[i];
+                if (!historicalCatalog.TryGetCardDetail(orig.Template.Id, out var detail) || detail == null)
+                    continue;
+                var playableRevs = detail.Revisions
+                    .Where(r => r != null && !r.IsCurrent && r.IsPlayable && !string.IsNullOrWhiteSpace(r.StateKey))
+                    .ToList();
+                if (playableRevs.Count == 0)
+                    continue;
+
+                var chosenRev = playableRevs[rng.Next(playableRevs.Count)];
+                if (!historicalCatalog.TryBuildPatch(orig.Template.Id, chosenRev.StateKey, out var patch) || patch == null)
+                    continue;
+
+                var patchedTpl = patch.ApplyToTemplate(orig.Template, HistoricalCardCatalog.SyntheticModId);
+                var clampedTier = SpawnQueryEngine.ClampToSupportedTier(patchedTpl, orig.Tier);
+                var replaced = new CardInstance(patchedTpl, clampedTier, orig.Enchantment, orig.InstanceId);
+                int slot = orig.StartSlot;
+                boss.Hand.Remove(orig);
+                if (!boss.Hand.TryPlaceOrShift(replaced, Math.Clamp(slot, 0, 9)))
+                    boss.Hand.TryAddAuto(replaced);
+
+                opponentHistoricalOut ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                opponentHistoricalOut[replaced.InstanceId] = $"hist:{orig.Template.Id}@{chosenRev.StateKey}";
+            }
+        }
+
+        // 扩展 2：PoolGhostShrinkAllToSmall — 对手大/中卡全部微缩为 1 格，若腾出空位则补齐 1 格小件形成微缩满盘
+        if (rules?.PoolGhostShrinkAllToSmall == true && boss.Hand.Cards.Count > 0)
+        {
+            var existingItems = boss.Hand.Cards.ToList();
+            foreach (var it in existingItems)
+                boss.Hand.Remove(it);
+            for (int i = 0; i < existingItems.Count; i++)
+            {
+                existingItems[i].SizeOverride = CardSize.Small;
+                boss.Hand.TryAddAuto(existingItems[i]);
+            }
+
+            int freeSlots = boss.Hand.CountFreeUnlockedSlots();
+            if (freeSlots > 0)
+            {
+                var usedIds = new HashSet<string>(boss.Hand.Cards.Select(c => c.Template.Id), StringComparer.OrdinalIgnoreCase);
+                var fillPool = repo.AlwaysSpawnableItems
+                    .Where(t => !usedIds.Contains(t.Id) && !MonsterPool.IsExcludedDevOrTestMonsterName(t.InternalName))
+                    .ToList();
+                var targetTier = targetDay <= 3 ? CardTier.Bronze : (targetDay <= 6 ? CardTier.Silver : (targetDay <= 9 ? CardTier.Gold : CardTier.Diamond));
+                int addCap = Math.Min(freeSlots, 3);
+                for (int a = 0; a < addCap && fillPool.Count > 0; a++)
+                {
+                    int idx = rng.Next(fillPool.Count);
+                    var pick = fillPool[idx];
+                    fillPool.RemoveAt(idx);
+                    var clamped = SpawnQueryEngine.ClampToSupportedTier(pick, targetTier);
+                    var extra = new CardInstance(pick, clamped, null, $"pgb_mini_{targetDay}_{a}_{rng.Next(10000)}");
+                    extra.SizeOverride = CardSize.Small;
+                    if (!boss.Hand.TryAddAuto(extra))
+                        break;
+                }
+            }
+        }
+
+        // 扩展 3：PoolGhostAutoGraftTopTwo — 现场将对手价值最高的两件物品灵魂缝合为一张紫金缝合大哥
+        if (rules?.PoolGhostAutoGraftTopTwo == true && boss.Hand.Cards.Count >= 2)
+        {
+            static double ScoreItemForGraft(CardInstance ci)
+            {
+                double tierScore = ((int)ci.Tier + 1) * 100.0;
+                double widthScore = ci.SlotWidth * 20.0;
+                double activeScore = ci.ActiveAbilities.Count * 15.0;
+                double enchScore = ci.NonTinyEnchantmentCount * 40.0;
+                return tierScore + widthScore + activeScore + enchScore;
+            }
+
+            var ranked = boss.Hand.Cards
+                .OrderByDescending(ScoreItemForGraft)
+                .ThenBy(c => c.StartSlot)
+                .ToList();
+            var host = ranked[0];
+            var donor = ranked[1];
+            int graftMaxSlots = Math.Max(2, boss.MaxEnchantmentSlots);
+            var donorEnchs = donor.GetAllEnchantments()
+                .Where(e => !string.IsNullOrWhiteSpace(e) && !string.Equals(e, "Tiny", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            var grafted = host.ApplyGraftedSoul(
+                donor.Template,
+                GraftedCardData.RecipeDualCore,
+                maxEnchantSlots: graftMaxSlots,
+                donorTier: donor.Tier,
+                donorEnchantments: donorEnchs.Count > 0 ? donorEnchs : null,
+                donorAttrSnapshot: donor.BaseAttributes);
+            boss.Hand.Remove(donor);
+            opponentGraftedOut ??= new Dictionary<string, GraftedCardData>(StringComparer.Ordinal);
+            opponentGraftedOut[host.InstanceId] = grafted.Clone();
+        }
+
+        if (encTpl.ModBossBonusSkillIds is { Count: > 0 })
+        {
+            var existingSk = new HashSet<string>(boss.Skills.Select(s => s.Template.Id), StringComparer.OrdinalIgnoreCase);
+            int bonusIdx = boss.Skills.Count;
+            foreach (var bonusSkId in encTpl.ModBossBonusSkillIds)
+            {
+                if (string.IsNullOrWhiteSpace(bonusSkId) || !existingSk.Add(bonusSkId.Trim())) continue;
+                var skTpl = repo.GetCard(bonusSkId.Trim());
+                if (skTpl == null) continue;
+                var tier = SpawnQueryEngine.ClampToSupportedTier(skTpl, CardTier.Legendary);
+                boss.Skills.Add(new CardInstance(skTpl, tier, null, $"pgb_bonus_sk_{bonusIdx++}"));
+            }
+        }
+
+        boss.Skills.RemoveAll(s => MonsterPool.IsBlockedDebugOrBlankArtSkill(s.Template));
+        boss.PrepareForCombat();
+        return boss;
+    }
 
     /// <summary>
     /// Layer 1 唯一「镜中之我（DayStartPlayerMirror）」战斗修正器构造入口（供 <see cref="RunEngine"/> 与

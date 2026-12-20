@@ -215,6 +215,20 @@ internal static class NativeOptionsDadaozhaSection
         return null;
     }
 
+    internal static FieldInfo FindOptionalLegacyField(Type t, string fieldName)
+    {
+        if (t == null || string.IsNullOrEmpty(fieldName)) return null;
+        for (Type cur = t; cur != null; cur = cur.BaseType)
+        {
+            foreach (var fi in cur.GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                if (string.Equals(fi.Name, fieldName, StringComparison.Ordinal))
+                    return fi;
+            }
+        }
+        return null;
+    }
+
     private static void EnsureReflectionInitialized()
     {
         if (_reflectionInitialized) return;
@@ -234,9 +248,10 @@ internal static class NativeOptionsDadaozhaSection
                 _optTermsButtonField = AccessTools.Field(optType, "TermsButton");
                 _optPrivacyButtonField = AccessTools.Field(optType, "PrivacyButton");
                 _optChangeUsernameButtonField = AccessTools.Field(optType, "_changeUsernameButton");
-                _optResetTutorialField = AccessTools.Field(optType, "ResetTutorial");
+                // S20 旧版按钮（S21 PTR 已移除 ResetTutorial）
+                _optResetTutorialField = FindOptionalLegacyField(optType, "ResetTutorial");
 
-                var toggleFields = new List<FieldInfo>(11);
+                var toggleFields = new List<FieldInfo>(14);
                 void AddToggleField(FieldInfo fi)
                 {
                     if (fi != null) toggleFields.Add(fi);
@@ -251,7 +266,11 @@ internal static class NativeOptionsDadaozhaSection
                 AddToggleField(AccessTools.Field(optType, "SkipVideoToggle"));
                 AddToggleField(AccessTools.Field(optType, "DisableCameraShakeToggle"));
                 AddToggleField(AccessTools.Field(optType, "MotionSensitivityToggle"));
-                AddToggleField(AccessTools.Field(optType, "_inGameClock"));
+                // S21 PTR 将原 _inGameClock 拆分为 12h / 24h / 关闭三态开关，同步兼容旧版 S20
+                AddToggleField(AccessTools.Field(optType, "_inGameClockTwelveHourToggle"));
+                AddToggleField(AccessTools.Field(optType, "_inGameClockTwentyFourHourToggle"));
+                AddToggleField(AccessTools.Field(optType, "_inGameClockDisabledToggle"));
+                AddToggleField(FindOptionalLegacyField(optType, "_inGameClock"));
                 _optToggleFields = toggleFields.ToArray();
             }
 
@@ -1472,9 +1491,10 @@ internal static class NativeOptionsDadaozhaSection
                     CustomGameplayUI.Instance?.ShowToastBanner(val ? "已启用优化简体中文翻译" : "已关闭优化简体中文翻译");
                 });
 
-            // 军师助手总开关 + 6 项分开关
+            // 军师助手总开关 + 7 项分开关
             AddAdvisorToggle(grp, "开启局内军师助手", () => BazaarLauncherPlugin.AdvisorHudEnabled);
             AddAdvisorToggle(grp, "显示野怪胜率与任务提示", () => BazaarLauncherPlugin.AdvisorShowMonsterWinRate);
+            AddAdvisorToggle(grp, "显示事件详情预览", () => BazaarLauncherPlugin.AdvisorShowEventPreview);
             AddAdvisorToggle(grp, "显示背包物品提醒", () => BazaarLauncherPlugin.AdvisorShowStashDigest);
             AddAdvisorToggle(grp, "显示伤害与防御曲线", () => BazaarLauncherPlugin.AdvisorShowCurvePanel);
             AddAdvisorToggle(grp, "悬停预览购买提升", () => BazaarLauncherPlugin.AdvisorShowHoverPreviewCurve);
@@ -2759,7 +2779,8 @@ internal static class NativeOptionsDadaozhaSection
                     try
                     {
                         Type cacheType = GameInspector.FindTypeSafe("TheBazaar.ClientCache", "ClientCache");
-                        object rankObs = cacheType?.GetField("Rank", anyStatic)?.GetValue(null);
+                        // S20 旧版 ClientCache.Rank（S21 PTR 中已移除并迁入 AccountSummary/SDK）
+                        object rankObs = FindOptionalLegacyField(cacheType, "Rank")?.GetValue(null);
                         rankObs?.GetType().GetMethod("FlushIfDirty", anyInst, null, Type.EmptyTypes, null)?.Invoke(rankObs, null);
 
                         Type mmType = GameInspector.FindTypeSafe("TheBazaar.UI.MainMenu.MainMenuBaseView", "MainMenuBaseView");

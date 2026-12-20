@@ -262,6 +262,7 @@
           <span>② 中间改名字、点选英雄/标签、自由添加效果</span>
           <span>→</span>
           <span>③ 点右上角<b>「保存」</b>，再去<b>第 5 步「安全检测与上线」</b>立即进游戏体验！</span>
+          <button type="button" class="btn btn-gold btn-xs" id="btnOpenHistoricalCloneModal" style="margin-left:auto;">🕰️ 从历史图鉴克隆旧版卡</button>
         </div>
         <div class="three-col-studio">
           <!-- 左栏：原版白名单检索 + 本 Mod 已有卡/补丁 -->
@@ -365,12 +366,21 @@
                     <option value="Legendary">传说起步 (Legendary)</option>
                   </select>
                 </label>
-                <label class="field span-2">
+                <label class="field">
                   <span>获取方式（是否进普通商店，或设为特殊事件/卡牌联动限定）</span>
                   <select id="ceSpawnEligibility">
                     <option value="Always">商店正常刷新（常规商店与随机奖励均可出现）</option>
                     <option value="GuidOnly">仅限特殊场景联动获得（商店不刷，仅由指定奇遇/野怪/卡牌效果产出）</option>
                     <option value="Never">暂不投放（禁用，仅测试用）</option>
+                  </select>
+                </label>
+                <label class="field" id="ceCustomSellEffectField">
+                  <span>特殊卖出效果（仅物品卡可用）</span>
+                  <select id="ceCustomSellEffect">
+                    <option value="">无特殊卖出效果</option>
+                    <option value="ExactCloneLeftmostItem">卖出时克隆最左侧物品（保留品质与附魔）</option>
+                    <option value="ReverseHandDirections">卖出时永久反转全场左右方向与卡面</option>
+                    <option value="ShrinkAllHandItems">卖出时永久缩小全场大卡为 1 格小卡</option>
                   </select>
                 </label>
                 <div class="span-2 hidden guid-only-banner" id="ceGuidOnlyBanner">
@@ -1060,6 +1070,121 @@
                   <span>奇遇剧情说明 *</span>
                   <input type="text" id="evDescZh" placeholder="描述玩家进入这个奇遇时看到的剧情..." />
                 </label>
+                <label class="field">
+                  <span>离开后切入探险流程（可选）</span>
+                  <select id="evNewSetIdOnExit">
+                    <option value="">（不切换探险流程）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>奇境特殊动作（可选）</span>
+                  <select id="evSpecialAction">
+                    <option value="">（无特殊动作）</option>
+                    <option value="TagBlindChoice">🏷️ 标签盲选（三选一随机标签货架）</option>
+                    <option value="PreviewAndSwapThreeItems">🔄 三件预展置换（预览并互换三件物品）</option>
+                    <option value="LockHandUntilPvp">⛓️ 焊死手牌直至今日对决结束</option>
+                    <option value="TrialFaultModule">⚡ 故障模块试炼（试用异常强力模块）</option>
+                    <option value="VersionRerollRightmost">🕰️ 重摇最右物品的历史老版本</option>
+                    <option value="PinRightmostHistoricalForever">📌 永久定格最右物品的历史版本</option>
+                    <option value="ChooseGraftRecipe">📜 选择灵魂缝合配方</option>
+                    <option value="ExecuteSoulGraft">🧬 执行禁忌灵魂缝合（合并两件物品）</option>
+                    <option value="ShrinkLeftmostBigItem">🔬 永久缩小最左侧大件物品为 1 格</option>
+                    <option value="UpgradeStashItems">⬆️ 批量升级背包内所有物品</option>
+                    <option value="DoubleStashSellPrice">💰 背包内物品售价永久翻倍</option>
+                    <option value="GrantHeroItemsToStash">🎒 发放跨英雄物品直入背包</option>
+                  </select>
+                </label>
+                <div class="field span-2">
+                  <span>领域舞台特效（进本事件时开启，离开立刻清除，不遮挡点击）</span>
+                  <div class="pill-picker" id="evStageEffectsPills"></div>
+                </div>
+                <label class="field">
+                  <span>动态 Boss 生成方式（战斗事件有效）</span>
+                  <select id="evBossType">
+                    <option value="">默认静态野怪（使用固定野怪阵容）</option>
+                    <option value="DayStartPlayerMirror">开天镜像（复制玩家当天开局阵容）</option>
+                    <option value="PoolGhostBoss">同天池镜像（抽同天玩家镜像迎战）</option>
+                    <option value="DayScaledEncounterBoss">动态天数缩放（随当前天数自动调强度）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Boss 血量倍率（留空默认 1.0）</span>
+                  <input type="number" id="evBossHpMultiplier" min="0.1" max="10" step="0.05" placeholder="例如：1.25 表示 +25% 血量" />
+                </label>
+
+                <div class="sub-block span-2 v4-rules-card" id="evCombatRulesSection">
+                  <div class="sub-block-title">
+                    <span>⚔️ 奇境战斗特殊规则（选填，留空或填 0 则不生效）</span>
+                  </div>
+                  <div class="form-grid">
+                    <label class="field">
+                      <span>开战卡顿蓄压爆发时长（毫秒，0~3000）</span>
+                      <input type="number" id="evCrOpeningLagBurstMs" min="0" max="3000" step="100" placeholder="如 1000 表示 1 秒齐爆" />
+                    </label>
+                    <label class="field">
+                      <span>齐爆期间我方伤害/护盾增幅（%，0~200）</span>
+                      <input type="number" id="evCrOpeningLagPlayerBoostPct" min="0" max="200" step="5" placeholder="如 45 表示 +45%" />
+                    </label>
+                    <label class="field">
+                      <span>Boss 战中随机交换我方 2 件物品间隔（毫秒，0~15000）</span>
+                      <input type="number" id="evCrBossSwapPlayerIntervalMs" min="0" max="15000" step="500" placeholder="如 2000 表示每 2 秒换位" />
+                    </label>
+                    <label class="field">
+                      <span>Boss 每次换位自充能时长（毫秒，0~5000）</span>
+                      <input type="number" id="evCrBossSwapChargeMs" min="0" max="5000" step="100" placeholder="如 1000 表示充能 1 秒" />
+                    </label>
+                    <label class="field">
+                      <span>同天池镜像天数偏移（-2 ~ +3）</span>
+                      <input type="number" id="evCrPoolGhostDayOffset" min="-2" max="3" step="1" placeholder="默认 0（同天）" />
+                    </label>
+                    <label class="field">
+                      <span>冷却过半物品连发间隔（毫秒，0~15000）</span>
+                      <input type="number" id="evCrHalfChargedIntervalMs" min="0" max="15000" step="500" placeholder="如 3000 表示每 3 秒连发" />
+                    </label>
+                    <div class="field span-2">
+                      <div class="v4-check-grid">
+                        <label class="inline-check"><input type="checkbox" id="evCrPoolGhostHistorical" /> 全盘古董镜像（敌方镜像随机套用历史版本）</label>
+                        <label class="inline-check"><input type="checkbox" id="evCrPoolGhostShrinkAll" /> 全员微缩（敌方镜像所有物品缩成 1 格小卡）</label>
+                        <label class="inline-check"><input type="checkbox" id="evCrPoolGhostAutoGraft" /> 现场缝合怪（敌方镜像自动缝合前两件物品）</label>
+                        <label class="inline-check"><input type="checkbox" id="evCrCircularBoardTrial" /> 环形棋盘试炼（最左与最右物品互为相邻）</label>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="sub-block span-2 v4-rules-card" id="evShopRulesSection">
+                  <div class="sub-block-title">
+                    <span>🛒 奇境商店特殊规则（选填，留空或填 0 则按普通事件处理）</span>
+                  </div>
+                  <div class="form-grid">
+                    <div class="field span-2">
+                      <span>候选标签筛选池（点击下方标签快捷勾选，或直接用逗号填写）</span>
+                      <div class="pill-picker" id="evSrFilterTagPills"></div>
+                      <input type="text" id="evSrFilterTagPool" placeholder="例如：Weapon, Tool, Friend（留空不限标签）" style="margin-top:6px;" />
+                    </div>
+                    <label class="field">
+                      <span>免费刷新次数（0~20）</span>
+                      <input type="number" id="evSrFreeRerolls" min="0" max="20" step="1" placeholder="默认 0" />
+                    </label>
+                    <label class="field">
+                      <span>商品折扣百分比（0~80%）</span>
+                      <input type="number" id="evSrDiscountPct" min="0" max="80" step="5" placeholder="例如：20 表示八折" />
+                    </label>
+                    <label class="field">
+                      <span>跨英雄商品占比（0 ~ 1）</span>
+                      <input type="number" id="evSrCrossHeroRatio" min="0" max="1" step="0.1" placeholder="例如：0.5 表示一半跨英雄" />
+                    </label>
+                    <div class="field">
+                      <span>商店玩法开关</span>
+                      <div class="v4-check-grid single-col">
+                        <label class="inline-check"><input type="checkbox" id="evSrBlindBoxCards" /> 盲盒背面货架（买前仅见尺寸与品阶）</label>
+                        <label class="inline-check"><input type="checkbox" id="evSrPurchaseDirectToStash" /> 购入直接进背包（无视手牌锁死/满格）</label>
+                        <label class="inline-check"><input type="checkbox" id="evSrPreRollHistorical" /> 货架预刷历史老版本卡牌</label>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
                 <details class="advanced-json span-2">
                   <summary>高级编号、双语、独立背景图与野怪战斗配置（一般无需修改）</summary>
                   <div class="form-grid" style="margin-top:8px;">
@@ -1133,18 +1258,119 @@
           </div>
         </div>
       
-        <div class="card-panel" style="margin-top:14px;">
+        <div class="card-panel wonderland-director-panel" id="wonderlandDirectorPanel" style="margin-top:14px;">
           <div class="panel-header panel-header-tight">
             <div>
-              <h2>🪞 多步神庙替换集（ReplacementSets）与镜中世界原语</h2>
+              <h2>🗺️ 奇境探险可视化导演台</h2>
             </div>
             <div class="btn-row">
-              <button type="button" class="btn btn-outline btn-sm" id="btnAddSampleReplacementSet">+ 插入 6 步神庙模板</button>
-              <button type="button" class="btn btn-gold btn-sm" id="btnApplyReplacementSetsJson">✅ 同步替换集到工作区</button>
+              <button type="button" class="btn btn-gold btn-sm" id="btnNewReplacementSet">+ 新建探险流程</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btnTplYellowFog" title="一键生成 5 步黄雾盲打奇境与配套事件">🌫️ 5步黄雾盲打奇境</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btnTplRetroArchive" title="一键生成 5 步时光回溯档案馆与配套事件">🕰️ 5步时光回溯档案馆</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btnTplGraftWorkshop" title="一键生成 5 步禁忌缝合工坊与配套事件">🧬 5步禁忌缝合工坊</button>
             </div>
           </div>
-          <p class="muted panel-subtitle">兼容「镜中世界」全部新原语：多步神庙小时流（<code>replacementSets</code>，注意 <code>forcedDay</code> 避开官方 Day 6/9/10 第 4 槽）、开天镜像 Boss（<code>bossType: "DayStartPlayerMirror"</code>）与方向反转光环。</p>
-          <textarea id="wsReplacementSetsJson" rows="6" spellcheck="false" style="width:100%;font-family:monospace;" placeholder="[]"></textarea>
+          <p class="muted panel-subtitle">可视化编排整套多小时奇境探险流程：选定触发天数（自动避开官方第 6/9/10 天远征日）、勾选领域舞台特效，并在下方 H1 → H5 时间轴里逐小时排布事件与终局 Boss。</p>
+
+          <div class="grid-two-col narrow-left wonderland-director-grid">
+            <div class="director-sidebar">
+              <div class="mine-section-head">
+                <span>🗺️ 本扩展包探险列表</span>
+              </div>
+              <div class="scroll-list compact" id="rsListContainer"></div>
+            </div>
+
+            <div class="director-editor">
+              <div class="empty-hero compact-hero" id="rsEditorEmpty">
+                <div class="empty-hero-icon">🗺️</div>
+                <h3>还没有探险流程，点击右上角一键套用向导模板或新建空白流程</h3>
+                <p>内置 3 套成品探险骨架（黄雾盲打 / 时光回溯 / 禁忌缝合），一键即可自动补齐配套事件并排入 H1~H5 时间轴。</p>
+              </div>
+
+              <div id="rsEditorForm" class="hidden">
+                <div class="panel-header compact">
+                  <h3 id="rsEditorHeading" style="color:var(--gold-light);margin:0;">编辑探险流程</h3>
+                  <button type="button" class="btn btn-danger btn-xs" id="btnDeleteReplacementSet">删除此探险</button>
+                </div>
+
+                <div class="form-grid">
+                  <label class="field">
+                    <span>探险编号（需带扩展包前缀，如 <code>my-mod:set_fog</code>）*</span>
+                    <input type="text" id="rsSetId" placeholder="my-mod:set_wonderland" />
+                  </label>
+                  <label class="field">
+                    <span>入口事件（玩家第 1 小时看到的进入点）</span>
+                    <select id="rsEntranceEncounterId">
+                      <option value="">（请选择本扩展包里的入口事件）</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>触发排期模式</span>
+                    <select id="rsScheduleMode">
+                      <option value="FixedDay">固定某一天必遇 (FixedDay)</option>
+                      <option value="RotatingExpeditionPool">轮换防撞池 · 推荐 (RotatingExpeditionPool)</option>
+                      <option value="RandomFromDayPool">从候选天数随机出现 (RandomFromDayPool)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>指定固定日（填 0 表示改用下方候选日，禁填 6/9/10）</span>
+                    <input type="number" id="rsForcedDay" min="0" max="99" value="0" />
+                    <small class="rs-warn hidden" id="rsForcedDayWarn"></small>
+                  </label>
+
+                  <div class="field span-2">
+                    <span>候选触发日（点击勾选；Day 6/9/10 自动避让官方远征日，Day 12 为镜中世界日）</span>
+                    <div class="day-pool-pills" id="rsDayPoolPills"></div>
+                  </div>
+
+                  <label class="field">
+                    <span>抽签权重（数字越大越容易轮到）</span>
+                    <input type="number" id="rsWeight" min="0" step="0.1" value="1" />
+                  </label>
+                  <label class="field">
+                    <span>无尽模式每隔几天复刷（0 表示不复刷）</span>
+                    <input type="number" id="rsEndlessRepeatIntervalDays" min="0" max="99" value="0" />
+                  </label>
+                  <label class="field">
+                    <span>入口出现小时 &amp; 槽位</span>
+                    <div class="inline-pair">
+                      <input type="number" id="rsForcedHour" min="1" max="5" value="1" title="触发小时（通常为 1）" />
+                      <span class="muted">时 / 第</span>
+                      <input type="number" id="rsSlot" min="1" max="4" value="4" title="右侧探险槽位通常为 4" />
+                      <span class="muted">槽</span>
+                    </div>
+                  </label>
+                  <div class="field" style="justify-content:center;">
+                    <div class="v4-check-grid single-col">
+                      <label class="inline-check"><input type="checkbox" id="rsOncePerRun" checked /> 每局最多触发一次</label>
+                      <label class="inline-check"><input type="checkbox" id="rsFreeEntrance" checked /> 入口免费进入（不收门票）</label>
+                    </div>
+                  </div>
+
+                  <div class="field span-2">
+                    <span>全局领域舞台特效（整段探险期间生效，出奇境立即自动清除）</span>
+                    <div class="pill-picker" id="rsStageEffectsPills"></div>
+                  </div>
+                </div>
+
+                <!-- H1 -> H5 五小时可视化时间轴卡片 -->
+                <div class="sub-block">
+                  <div class="sub-block-title">
+                    <span>⏱️ H1 → H2 → H3 → H4 → H5 五小时探险时间轴（直接下拉添删每小时遭遇，Boss 类型请在对应事件里设置）</span>
+                  </div>
+                  <div class="rs-timeline-grid" id="rsTimelineGrid"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <details class="advanced-json" style="margin-top:12px;">
+            <summary>高级 JSON 双向同步视图（老习惯备份 / 批量粘贴用，与上方可视化导演台实时联动）</summary>
+            <textarea id="wsReplacementSetsJson" rows="6" spellcheck="false" style="width:100%;font-family:monospace;margin-top:6px;" placeholder="[]"></textarea>
+            <div class="btn-row" style="margin-top:6px;">
+              <button type="button" class="btn btn-gold btn-xs" id="btnApplyReplacementSetsJson">✅ 应用 JSON 修改到导演台</button>
+            </div>
+          </details>
         </div>
       </section>
 
@@ -1680,6 +1906,26 @@ python tools/mod_sdk_cli.py unpack dist/mods/my-forge.bazaarmod.zip --into mods/
       </div>
       <p class="muted" id="vaModalSub" style="margin:6px 0 12px;">点击任意词缀右侧「+ 扒取加入当前编辑卡」，可直接把该原版机制移植进您正在编辑的新卡或魔改卡，并支持在句式拼装器里二次改造！</p>
       <div id="vaAffixList" class="scroll-list" style="max-height:58vh;"></div>
+    </div>
+  </div>
+
+  <!-- 从历史图鉴一键克隆旧版卡模态框 -->
+  <div class="modal-backdrop hidden" id="historicalCloneModal">
+    <div class="modal-card modal-xl">
+      <div class="panel-header compact">
+        <div>
+          <span class="mode-pill mode-new">历史版本图鉴</span>
+          <h3 style="display:inline-block;margin-left:8px;">🕰️ 从历史图鉴克隆旧版卡</h3>
+        </div>
+        <button type="button" class="btn btn-subtle btn-xs" id="btnCloseHistoricalClone">✕ 关闭</button>
+      </div>
+      <p class="muted" style="margin:4px 0 10px;">搜索历史图鉴中的经典老卡（如大气采样仪、狞猫、冰厨等），查看每个历史版本的改动摘要，一键克隆成独立怀旧新卡继续加强魔改！</p>
+      <div class="inline-pair" style="margin-bottom:10px;">
+        <input type="text" id="hcSearchInput" placeholder="输入中文或英文名搜索历史老卡（如 大气采样仪 / 狞猫 / 冰厨 / Cutlass）..." />
+        <button type="button" class="btn btn-gold btn-sm" id="btnHcSearch">🔍 搜索历史卡</button>
+      </div>
+      <div class="search-meta" id="hcStatusText">输入关键词或直接点搜索，浏览可克隆的历史版本卡牌。</div>
+      <div id="hcResultsList" class="scroll-list" style="max-height:58vh;"></div>
     </div>
   </div>
 

@@ -1391,6 +1391,14 @@ public static class OutOfCombatController
                     result.DispatchedPlayerAttributeChangeEvents.Add(attr);
                 }
                 DispatchOutOfCombat(evName, src, tgt, subj ?? actor, attr, prev, cur);
+            },
+            OnForceTriggerRequested = (targetPlayer, trigNode, srcCard) =>
+            {
+                if (dispatchDepth >= MaxDispatchDepth || trigNode == null || string.IsNullOrEmpty(trigNode.Type))
+                    return;
+                if (!ReferenceEquals(targetPlayer, player))
+                    return;
+                DispatchOutOfCombat(trigNode.Type, srcCard, null, targetPlayer, trigNode.AttributeType ?? trigNode.AttributeChanged, 0, 0);
             }
         };
 
