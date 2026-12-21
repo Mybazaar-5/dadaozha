@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Threading.Tasks;
 using BazaarLauncher.Core;
+using BazaarLauncher.Modules.DesktopR16;
 using BazaarModSdk;
 using BepInEx.Configuration;
 using HarmonyLib;
@@ -144,6 +145,10 @@ internal static class NativeOptionsDadaozhaSection
         {
             string modeHint = state.AutoEquipAllFoilSkins ? "已全解锁并自动装备" : "已全解锁";
             return $"当前已拥有 {state.OwnedFoilCardSkins} / {state.TotalFoilCardSkins} 张闪卡 · {modeHint}";
+        }
+        if (state.AutoEquipAllFoilSkins)
+        {
+            return $"当前已拥有 {state.OwnedFoilCardSkins} / {state.TotalFoilCardSkins} 张闪卡 · 自动装备已拥有闪卡";
         }
         return $"当前已拥有 {state.OwnedFoilCardSkins} / {state.TotalFoilCardSkins} 张闪卡";
     }
@@ -1482,6 +1487,23 @@ internal static class NativeOptionsDadaozhaSection
         {
             Transform grp = CreateTransparentGroup(parent, "Group_PreviewAdvisor", UnifiedGroupTitles[2], withTopDivider: true);
 
+            // Code178-R8：野怪原版预览与左右独立样式（金框 / 翠栏 / 铜章 / 棱格 / 简报）
+            AddToggle(grp, "恢复原版野怪预览",
+                Desktop.GetOriginalMonsterPreview,
+                Desktop.SetOriginalMonsterPreview);
+
+            var stylePresetOpts = new (int Value, string Label)[Desktop.StylePresetNames.Length];
+            for (int i = 0; i < Desktop.StylePresetNames.Length; i++)
+            {
+                stylePresetOpts[i] = (i, Desktop.StylePresetNames[i]);
+            }
+            AddDropdown(grp, "AdvisorPreset178", "军师样式", stylePresetOpts,
+                () => Desktop.GetStylePreset(right: false),
+                n => Desktop.SetStylePreset(right: false, n));
+            AddDropdown(grp, "DetailPreset178", "详情样式", stylePresetOpts,
+                () => Desktop.GetStylePreset(right: true),
+                n => Desktop.SetStylePreset(right: true, n));
+
             // 优化简体中文翻译
             AddToggle(grp, "优化简体中文翻译",
                 IsL10nOverlayEnabled,
@@ -1523,7 +1545,7 @@ internal static class NativeOptionsDadaozhaSection
                 OnUnlockAllFoilToggled);
 
             _togAutoEquipFoil = CreateNativeToggle(grp, "TogAutoEquipFoil",
-                "自动装备已解锁闪卡",
+                "自动装备已拥有闪卡",
                 false,
                 OnAutoEquipFoilToggled);
 
@@ -2572,15 +2594,13 @@ internal static class NativeOptionsDadaozhaSection
         private void OnUnlockAllFoilToggled(bool val)
         {
             if (_foilSyncBusy) return;
-            bool nextAutoEquip = val && _foilState.AutoEquipAllFoilSkins;
-            PostFoilSkinsStateAsync(val, nextAutoEquip);
+            PostFoilSkinsStateAsync(val, _foilState.AutoEquipAllFoilSkins, changedUnlock: true);
         }
 
         private void OnAutoEquipFoilToggled(bool val)
         {
             if (_foilSyncBusy) return;
-            bool nextUnlock = val || _foilState.UnlockAllFoilCardSkins;
-            PostFoilSkinsStateAsync(nextUnlock, val);
+            PostFoilSkinsStateAsync(_foilState.UnlockAllFoilCardSkins, val, changedUnlock: false);
         }
 
         private void OnLocalRankDisplayToggled(bool val)
@@ -2619,7 +2639,7 @@ internal static class NativeOptionsDadaozhaSection
             });
         }
 
-        private void PostFoilSkinsStateAsync(bool unlockAll, bool autoEquip)
+        private void PostFoilSkinsStateAsync(bool unlockAll, bool autoEquip, bool changedUnlock)
         {
             _foilSyncBusy = true;
             if (_lblFoilStatus != null) _lblFoilStatus.text = "正在保存闪卡设置...";
@@ -2639,10 +2659,14 @@ internal static class NativeOptionsDadaozhaSection
                     {
                         _foilState = next;
                         ApplyFoilUiFromState();
-                        CustomGameplayUI.Instance?.ShowToastBanner(
-                            next.UnlockAllFoilCardSkins
+                        string toast = changedUnlock
+                            ? (next.UnlockAllFoilCardSkins
                                 ? (next.AutoEquipAllFoilSkins ? "已解锁并自动装备全部闪卡（重新进局生效）" : "已开启解锁全部闪卡")
-                                : "已关闭解锁全部闪卡");
+                                : (next.AutoEquipAllFoilSkins ? "已关闭解锁全部闪卡，仅自动装备已拥有闪卡" : "已关闭解锁全部闪卡"))
+                            : (next.AutoEquipAllFoilSkins
+                                ? (next.UnlockAllFoilCardSkins ? "已解锁并自动装备全部闪卡（重新进局生效）" : "已开启自动装备已拥有闪卡（重新进局生效）")
+                                : (next.UnlockAllFoilCardSkins ? "已关闭自动装备闪卡（保留全部闪卡解锁）" : "已关闭自动装备闪卡"));
+                        CustomGameplayUI.Instance?.ShowToastBanner(toast);
                     }
                     else
                     {

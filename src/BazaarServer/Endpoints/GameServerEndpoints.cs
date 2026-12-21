@@ -444,6 +444,22 @@ public static class GameServerEndpoints
         return new NetMessageAggregate(list);
     }
 
+    /// <summary>
+    /// Bug A（重连防死锁）：对旧会话 Gate 执行有界短等待（默认 500ms）。
+    /// 若旧会话已被 DELETE /sessions 标记摘除或已被 supersede，直接 0ms 尝试抢锁不死等，彻底根除慢战斗持锁导致重连/投降 18s 超时。
+    /// </summary>
+    private static async Task<bool> TryAcquireSessionGateBoundedAsync(
+        Session session,
+        int timeoutMs,
+        CancellationToken ct)
+    {
+        if (session.IsDetachRequested || session.IsSuperseded)
+            return session.Gate.Wait(0);
+        if (await session.Gate.WaitAsync(timeoutMs, ct))
+            return true;
+        return session.Gate.Wait(0);
+    }
+
     public static void Map(WebApplication app)
     {
         // D2-P2-04：不在启动期闭包捕获 CardArchetypeIndex，每次 /sessions 按需经 RequestServices 获取最新热重载快照
@@ -561,18 +577,27 @@ public static class GameServerEndpoints
                         var existingNormal = sessions.GetByAccount(accountIdKey);
                         if (existingNormal != null)
                         {
-                            await existingNormal.Gate.WaitAsync(ctx.RequestAborted);
-                            try
+                            bool acquiredNormal = await TryAcquireSessionGateBoundedAsync(existingNormal, 500, ctx.RequestAborted);
+                            if (acquiredNormal)
                             {
-                                var normalHandle = SessionRegistry.Get(existingNormal.Sid);
-                                if (normalHandle != null)
+                                try
                                 {
-                                    try { db.FlushRunImmediate(normalHandle.Run.RunId, callerHoldsSessionGate: true); } catch { }
+                                    var normalHandle = SessionRegistry.Get(existingNormal.Sid);
+                                    if (normalHandle != null)
+                                    {
+                                        try { db.FlushRunImmediate(normalHandle.Run.RunId, callerHoldsSessionGate: true); } catch { }
+                                    }
+                                }
+                                finally
+                                {
+                                    existingNormal.Gate.Release();
                                 }
                             }
-                            finally
+                            else
                             {
-                                existingNormal.Gate.Release();
+                                log.LogWarning(
+                                    "/sessions [ARENA-3D]: 旧普通会话 Gate 持锁超时（>500ms），跳过同步落盘以避免阻塞竞技场进局 sid={sid} account={acc}",
+                                    existingNormal.Sid, account.Username);
                             }
                         }
 
@@ -638,51 +663,69 @@ public static class GameServerEndpoints
                 var existingSession = sessions.GetByAccount(accountIdKey);
                 if (existingSession != null)
                 {
-                    await existingSession.Gate.WaitAsync(ctx.RequestAborted);
-                    try
+                    bool acquiredExisting = await TryAcquireSessionGateBoundedAsync(existingSession, 500, ctx.RequestAborted);
+                    if (acquiredExisting)
                     {
-                        var existingHandle = SessionRegistry.Get(existingSession.Sid);
-                        if (existingHandle != null)
+                        try
                         {
-                            // 新会话创建/恢复前先冲刷该局挂起防抖写入任务，保证内存与 SQLite 完全同步
-                            try { db.FlushRunImmediate(existingHandle.Run.RunId, callerHoldsSessionGate: true); } catch { }
-                            bool sameTourneyAsMem = initIsTourney && tourneyTid != Guid.Empty
-                                && existingHandle.Run.TournamentSessionId == tourneyTid;
+                            var existingHandle = SessionRegistry.Get(existingSession.Sid);
+                            if (existingHandle != null)
+                            {
+                                // 新会话创建/恢复前先冲刷该局挂起防抖写入任务，保证内存与 SQLite 完全同步
+                                try { db.FlushRunImmediate(existingHandle.Run.RunId, callerHoldsSessionGate: true); } catch { }
+                                bool sameTourneyAsMem = initIsTourney && tourneyTid != Guid.Empty
+                                    && existingHandle.Run.TournamentSessionId == tourneyTid;
 
-                            if (sameTourneyAsMem && memberFinishedTourney)
-                            {
-                                // 该锦标赛成员已被 AFK 淘汰/完赛：严禁从内存热会话复活，幂等落盘终局并标记阻断
-                                tournamentRunAlreadyFinished = true;
-                                try
+                                if (sameTourneyAsMem && memberFinishedTourney)
                                 {
-                                    var endState = tourneyMember!.FinalIsChampion ? ERunState.EndRunVictory : ERunState.EndRunDefeat;
-                                    string reason = string.IsNullOrWhiteSpace(tourneyMember.RemovalReason) ? "afk_eliminated" : tourneyMember.RemovalReason;
-                                    db.MarkRunEnded(existingHandle.Run.RunId, endState, reason);
-                                }
-                                catch { }
-                                DetachRunRidCache(existingHandle.Run.RunId);
-                            }
-                            else if (!Persistence.IsTerminalState(existingHandle.Run.State) &&
-                                CanResumeRunForInit(existingHandle.Run, init, desiredRules, hasAuthoritativeLobby))
-                            {
-                                resumedRun = existingHandle.Run;
-                                resumedStarterDone = existingHandle.Engine.StartSelectionDone;
-                            }
-                            else if (Persistence.IsTerminalState(existingHandle.Run.State))
-                            {
-                                if (sameTourneyAsMem)
+                                    // 该锦标赛成员已被 AFK 淘汰/完赛：严禁从内存热会话复活，幂等落盘终局并标记阻断
                                     tournamentRunAlreadyFinished = true;
-                                DetachRunRidCache(existingHandle.Run.RunId);
+                                    try
+                                    {
+                                        var endState = tourneyMember!.FinalIsChampion ? ERunState.EndRunVictory : ERunState.EndRunDefeat;
+                                        string reason = string.IsNullOrWhiteSpace(tourneyMember.RemovalReason) ? "afk_eliminated" : tourneyMember.RemovalReason;
+                                        db.MarkRunEnded(existingHandle.Run.RunId, endState, reason);
+                                    }
+                                    catch { }
+                                    DetachRunRidCache(existingHandle.Run.RunId);
+                                }
+                                else if (!Persistence.IsTerminalState(existingHandle.Run.State) &&
+                                    CanResumeRunForInit(existingHandle.Run, init, desiredRules, hasAuthoritativeLobby))
+                                {
+                                    resumedRun = existingHandle.Run;
+                                    resumedStarterDone = existingHandle.Engine.StartSelectionDone;
+                                }
+                                else if (Persistence.IsTerminalState(existingHandle.Run.State))
+                                {
+                                    if (sameTourneyAsMem)
+                                        tournamentRunAlreadyFinished = true;
+                                    DetachRunRidCache(existingHandle.Run.RunId);
+                                }
                             }
+                            SessionRegistry.Detach(existingSession.Sid);
+                            DetachRidCache(existingSession.Sid);
+                            if (tournamentRunAlreadyFinished)
+                                sessions.Remove(existingSession.Sid);
                         }
+                        finally
+                        {
+                            existingSession.Gate.Release();
+                        }
+                    }
+                    else
+                    {
+                        // Bug A 根治：旧会话 Gate 正被在途慢战斗占用时绝不死等 18s 拖垮重连；
+                        // 立即标记 Superseded + DetachRequested 并摘除会话映射，由下方 SQLite 权威快照无阻塞恢复，
+                        // 在途旧命令执行完毕后将触发 POST /commands Fencing 丢弃全部副作用（0 脑裂、0 覆写）。
+                        existingSession.MarkDetachRequested();
+                        existingSession.MarkSuperseded();
+                        existingSession.CommandLog.Clear();
+                        sessions.Remove(existingSession.Sid);
                         SessionRegistry.Detach(existingSession.Sid);
                         DetachRidCache(existingSession.Sid);
-                        if (tournamentRunAlreadyFinished)
-                            sessions.Remove(existingSession.Sid);
-                    }
-                    finally
-                    {
-                        existingSession.Gate.Release();
+                        log.LogWarning(
+                            "/sessions: 旧会话 Gate 持锁超时（>500ms），已标记 Superseded 并即时驱逐，改由 SQLite 权威快照无阻塞恢复 oldSid={oldSid} account={acc}",
+                            existingSession.Sid, account.Username);
                     }
                 }
 
@@ -767,7 +810,7 @@ public static class GameServerEndpoints
                     return;
                 }
 
-                var session = sessions.Create(accountIdKey, account.Username, init);
+                var session = sessions.Create(accountIdKey, account.Username, init, existingRunId: resumedRun?.RunId);
 
                 if (resumedRun != null)
                 {
@@ -1050,17 +1093,31 @@ public static class GameServerEndpoints
             long? responseVisualRev = null;
             string? responseModHash = null;
             bool shouldNotifyAdvisor = false;
+            bool fencedOut = false;
 
             await session.Gate.WaitAsync(ctx.RequestAborted);
             try
             {
-                var handle = SessionRegistry.Get(sid);
-                if (handle == null)
+                // Bug A Fencing 前置屏障：等锁期间若旧会话已被重连/投降接管，直接返回 410 不再执行 Handle 或污染状态
+                if (session.IsSuperseded || !ReferenceEquals(sessions.Get(sid), session))
                 {
-                    ctx.Response.StatusCode = 410;
-                    return;
+                    fencedOut = true;
+                    session.CommandLog.Clear();
+                    SessionRegistry.Detach(sid);
+                    DetachRidCache(sid);
+                    log.LogWarning(
+                        "/commands [FENCED-PRE]: sid={sid} cmd={cmd} 等锁期间已被重连/投降接管，跳过执行并返回 410",
+                        sid, cmd.GetType().Name);
                 }
 
+                var handle = fencedOut ? null : SessionRegistry.Get(sid);
+                if (!fencedOut && handle == null)
+                {
+                    fencedOut = true;
+                }
+
+                if (!fencedOut && handle != null)
+                {
                 string runId = handle.Run.RunId;
                 SidToRunId[sid] = runId;
                 bool isFirstAfterReestablish = ConsumeSessionReestablished(sid);
@@ -1123,6 +1180,20 @@ public static class GameServerEndpoints
                         outcome = handle.Engine.Handle(cmd);
                     }
 
+                    // Bug A Fencing 后置屏障：若慢命令执行期间该会话已被重连/投降接管，严禁回写 SQLite / 生涯 / 幽灵 / 锦标赛 / RID 缓存，彻底消灭双活覆盖
+                    if (session.IsSuperseded || !ReferenceEquals(sessions.Get(sid), session))
+                    {
+                        fencedOut = true;
+                        session.CommandLog.Clear();
+                        SessionRegistry.Detach(sid);
+                        DetachRidCache(sid);
+                        log.LogWarning(
+                            "/commands [FENCED-POST]: sid={sid} rid={rid} cmd={cmd} 执行期间已被重连/投降接管，已丢弃全部落盘与副作用",
+                            sid, rid, cmd.GetType().Name);
+                    }
+
+                    if (!fencedOut)
+                    {
                     // 仅保留最近 32 条轻量命令摘要，彻底消除全量 GameSim JSON 序列化造成的 LOH 与内存泄漏
                     AppendBoundedCommandLog(session, rid, cmd, handle.Run, outcome.Error == null);
                     if (outcome.Error != null)
@@ -1364,11 +1435,19 @@ public static class GameServerEndpoints
                             forceSaveIfNonTerminal: false);
                         shouldNotifyAdvisor = true;
                     }
+                    }
+                }
                 }
             }
             finally
             {
                 session.Gate.Release();
+            }
+
+            if (fencedOut)
+            {
+                ctx.Response.StatusCode = 410;
+                return;
             }
 
             if (shouldNotifyAdvisor)
@@ -1587,49 +1666,69 @@ public static class GameServerEndpoints
             await accountLock.WaitAsync(ctx.RequestAborted);
             try
             {
-                // 投降前加会话锁并冲刷挂起的异步写盘任务，避免与 /commands 或后台定时器竞争
+                // 投降前有界抢锁并冲刷挂起的异步写盘任务；若旧会话 Gate 被慢命令占住超时（>500ms），
+                // 立即标记 Superseded 并驱逐旧会话，交由下方 SQLite ConcedeActiveRuns 完成终局投降（0 死等、0 脑裂）。
                 var memSession = sessions.GetByAccount(accountIdKey);
                 if (memSession != null)
                 {
-                    await memSession.Gate.WaitAsync(ctx.RequestAborted);
-                    try
+                    bool acquiredConcede = await TryAcquireSessionGateBoundedAsync(memSession, 500, ctx.RequestAborted);
+                    if (acquiredConcede)
                     {
-                        var handle = SessionRegistry.Get(memSession.Sid);
-                        if (handle != null)
+                        try
                         {
-                            concededRunId = handle.Run.RunId;
-                            try { db.FlushRunImmediate(concededRunId, callerHoldsSessionGate: true); } catch { }
-                            if (!Persistence.IsTerminalState(handle.Run.State))
+                            var handle = SessionRegistry.Get(memSession.Sid);
+                            if (handle != null)
                             {
-                                handle.Run.State = ERunState.EndRunDefeat;
-                                handle.Run.PublishPublicSummary();
-                                handle.Run.BumpStateVersion();
-                                try
+                                concededRunId = handle.Run.RunId;
+                                try { db.FlushRunImmediate(concededRunId, callerHoldsSessionGate: true); } catch { }
+                                if (!Persistence.IsTerminalState(handle.Run.State))
                                 {
-                                    SaveSnapshotImmediate(db, handle.Run, memSession, handle.Engine);
-                                    db.MarkRunEnded(handle.Run.RunId, ERunState.EndRunDefeat, "conceded");
-                                    if (!handle.Run.IsSandboxRun && !handle.Run.CustomRules.ShouldSkipCareerAndLeaderboard)
+                                    handle.Run.State = ERunState.EndRunDefeat;
+                                    handle.Run.PublishPublicSummary();
+                                    handle.Run.BumpStateVersion();
+                                    try
                                     {
-                                        int elapsed = ComputeElapsedSeconds(db, handle.Run.RunId, memSession.CreatedAt);
-                                        accounts.RecordRunCompleted(acc, handle.Run, isConceded: true, elapsedSeconds: elapsed);
+                                        SaveSnapshotImmediate(db, handle.Run, memSession, handle.Engine);
+                                        db.MarkRunEnded(handle.Run.RunId, ERunState.EndRunDefeat, "conceded");
+                                        if (!handle.Run.IsSandboxRun && !handle.Run.CustomRules.ShouldSkipCareerAndLeaderboard)
+                                        {
+                                            int elapsed = ComputeElapsedSeconds(db, handle.Run.RunId, memSession.CreatedAt);
+                                            accounts.RecordRunCompleted(acc, handle.Run, isConceded: true, elapsedSeconds: elapsed);
+                                        }
                                     }
+                                    catch { }
                                 }
-                                catch { }
+                                var tLobby = lobbies?.FindLobbyForRun(handle.Run.TournamentSessionId, accountIdKey);
+                                if (tLobby != null)
+                                    lobbies!.RecordRunProgress(tLobby, accountIdKey, handle.Run);
                             }
-                            var tLobby = lobbies?.FindLobbyForRun(handle.Run.TournamentSessionId, accountIdKey);
-                            if (tLobby != null)
-                                lobbies!.RecordRunProgress(tLobby, accountIdKey, handle.Run);
+                            memSession.MarkSuperseded();
+                            memSession.CommandLog.Clear();
+                            sessions.Remove(memSession.Sid);
+                            SessionRegistry.Detach(memSession.Sid);
+                            DetachRidCache(memSession.Sid);
+                            DetachRunRidCache(concededRunId);
+                            try { spectateRecorder?.ClearForAccount(accountIdKey); } catch { }
                         }
+                        finally
+                        {
+                            memSession.Gate.Release();
+                        }
+                    }
+                    else
+                    {
+                        concededRunId = memSession.RunId;
+                        memSession.MarkDetachRequested();
+                        memSession.MarkSuperseded();
                         memSession.CommandLog.Clear();
                         sessions.Remove(memSession.Sid);
                         SessionRegistry.Detach(memSession.Sid);
                         DetachRidCache(memSession.Sid);
                         DetachRunRidCache(concededRunId);
                         try { spectateRecorder?.ClearForAccount(accountIdKey); } catch { }
-                    }
-                    finally
-                    {
-                        memSession.Gate.Release();
+                        log.LogWarning(
+                            "/runs/active/concede: 旧会话 Gate 持锁超时（>500ms），已标记 Superseded 并驱逐，改由 SQLite 落盘投降 sid={sid} account={acc}",
+                            memSession.Sid, acc.Username);
                     }
                     try { advisorService?.NotifyAccountUpdated(accountIdKey); } catch { }
                 }

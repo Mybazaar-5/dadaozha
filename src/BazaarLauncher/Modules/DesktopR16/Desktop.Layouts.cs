@@ -96,6 +96,8 @@ internal sealed partial class Desktop
         }
         Build13();
         Arrange12();
+        foreach (var key in new[] { "LayoutChoice", "DetailChoice", "ChipTooltipHint" })
+            bar.Find(key)?.gameObject.SetActive(false);
     }
 
     void Switch12(int mode)
@@ -133,33 +135,14 @@ internal sealed partial class Desktop
             t.margin = style12 == 1 ? new Vector4(3, 7, 3, 7) : Vector4.zero;
         }
         totals11.transform.Find("CenterLine").gameObject.SetActive(style12 != 1 && style12 != 4);
-        date5.alignment = style12 == 2 ? TextAlignmentOptions.Center : TextAlignmentOptions.Left;
+        date5.alignment = TextAlignmentOptions.Left;
         body5.fontSize = style12 == 4 ? 16 : 16.5f;
         dayRule11.GetComponent<Image>().color = Tone12(Accent12, .42f);
     }
 
     string Agenda12(string heading, List<string> slots)
     {
-        string title = Ink12("<size=113%>" + heading + "</size>", Accent12);
-        if (slots.Count == 0) return title;
-        if (style12 == 2)
-        {
-            var lines = new List<string>();
-            for (int i = 0; i < slots.Count; i += 2) lines.Add(string.Join("    ·    ", slots.Skip(i).Take(2)));
-            return title.Replace("<pos=52%>", "    |    ") + "\n<size=94%>" + string.Join("\n", lines) + "</size>";
-        }
-        if (style12 == 0)
-        {
-            for (int i = 0; i < slots.Count; i++)
-            {
-                string row = slots[i].Replace("</color>  ", "</color><pos=42%>");
-                if (i == 0) row = Ink12(row, "#FFF0BE");
-                title += "\n" + (style12 == 4 ? "<size=94%>" + row + "</size>" : row);
-            }
-            return title;
-        }
-        for (int i = 0; i < slots.Count; i += 2) title += "\n<size=94%>" + string.Join("<pos=52%>", slots.Skip(i).Take(2)) + "</size>";
-        return title;
+        return Ink12("<size=113%>" + heading + "</size>", Accent12);
     }
 
     string Main12(string label, string value, string hue)

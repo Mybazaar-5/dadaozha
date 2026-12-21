@@ -371,11 +371,11 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
         Assert.Equal(1241, vanessaAuto.cardSkinIds.Length);
         Assert.Equal(norm2, vanessaAuto.cardSkinIds[0]);
 
-        // 4. 关闭全闪卡开关：自动联动关闭自动装备，收藏与配装立即平滑无损回退至原本真实开出的 2 张闪卡
+        // 4. 单独关闭全闪卡解锁（保留自动装备）：收藏平滑回退至原本真实开出的 2 张闪卡，自动装备继续保持开启并自动装备这 2 张真实拥有的闪卡
         accounts.UpdateFoilSkinPreferences(acc, unlockAllFoilCardSkins: false);
-        var revertedPrefs = accounts.GetFoilSkinPreferences(acc);
-        Assert.False(revertedPrefs.UnlockAllFoilCardSkins);
-        Assert.False(revertedPrefs.AutoEquipAllFoilSkins);
+        var autoOnlyPrefs = accounts.GetFoilSkinPreferences(acc);
+        Assert.False(autoOnlyPrefs.UnlockAllFoilCardSkins);
+        Assert.True(autoOnlyPrefs.AutoEquipAllFoilSkins);
 
         var (total2, owned2, opened2) = TempoNetEndpoints.GetFoilCardSkinCounts(acc, accounts, _fx.Repo);
         Assert.Equal(1241, total2);
@@ -386,6 +386,18 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
         Assert.Equal(baseGuids.Length, revertedGuids.Length);
         Assert.Contains(Guid.Parse(skin1), revertedGuids);
         Assert.Contains(Guid.Parse(skin2), revertedGuids);
+
+        var autoOnlyLoadout = TempoNetEndpoints.BuildEffectiveHeroLoadoutsResponse(acc, accounts, _fx.Repo);
+        var vanessaAutoOnly = autoOnlyLoadout.loadouts.Single(l => l.heroId == "Vanessa");
+        Assert.Equal(2, vanessaAutoOnly.cardSkinIds.Length);
+        Assert.Equal(norm2, vanessaAutoOnly.cardSkinIds[0]);
+        Assert.Contains(norm1, vanessaAutoOnly.cardSkinIds);
+
+        // 5. 再关闭自动装备闪卡：配装平滑无损回退至原本的手工单卡配置
+        accounts.UpdateFoilSkinPreferences(acc, autoEquipAllFoilSkins: false);
+        var revertedPrefs = accounts.GetFoilSkinPreferences(acc);
+        Assert.False(revertedPrefs.UnlockAllFoilCardSkins);
+        Assert.False(revertedPrefs.AutoEquipAllFoilSkins);
 
         var revertedLoadout = TempoNetEndpoints.BuildEffectiveHeroLoadoutsResponse(acc, accounts, _fx.Repo);
         var vanessaReverted = revertedLoadout.loadouts.Single(l => l.heroId == "Vanessa");

@@ -963,6 +963,9 @@ public sealed class HextechCombatRuntime
     // 防二次折射可重入保护标记
     private bool _inPrismRefraction;
 
+    /// <summary>战中海克斯临时升阶回调（天穹锻炉：交由 CombatSimulator 发射 CardUpgraded 事件、刷新光环/触发器索引并派发 TTriggerOnCardUpgraded）。</summary>
+    public Action<PlayerState, CardInstance, CardTier, int>? OnCardTemporarilyUpgraded { get; set; }
+
     private HextechCombatRuntime(PlayerState p1, PlayerState p2, IReadOnlySet<string> p1Hex, IReadOnlySet<string> p2Hex)
     {
         _p1 = p1;
@@ -1467,13 +1470,12 @@ public sealed class HextechCombatRuntime
         int oppSide = 1 - side;
         var oppHex = HexOf(opp);
 
-        // #65 hex_p_chain_resonance: 己方物品每累计触发 5 次，为剩余冷却最长物品充能 1.5 秒（全局 0.5s）
+        // #65 hex_p_chain_resonance: 己方物品每累计触发 5 次，为剩余冷却最长物品充能 1.5 秒（全局 0.5s；蓄能计数防冷却窗吞触发）
         if (selfHex.Contains("hex_p_chain_resonance"))
         {
             _chainResonanceCount[side]++;
-            if (_chainResonanceCount[side] % 5 == 0 && timeMs >= _chainResonanceNextMs[side])
+            if (_chainResonanceCount[side] >= 5 && timeMs >= _chainResonanceNextMs[side])
             {
-                _chainResonanceNextMs[side] = timeMs + 500;
                 CardInstance? longest = null;
                 double maxRem = -1;
                 foreach (var c in owner.Hand.Cards)
@@ -1484,7 +1486,12 @@ public sealed class HextechCombatRuntime
                     double rem = Math.Max(0, cd - c.CooldownProgressMs);
                     if (rem > maxRem) { maxRem = rem; longest = c; }
                 }
-                if (longest != null) longest.CooldownProgressMs += 1500;
+                if (longest != null)
+                {
+                    _chainResonanceCount[side] -= 5;
+                    _chainResonanceNextMs[side] = timeMs + 500;
+                    longest.CooldownProgressMs += 1500;
+                }
             }
         }
 
@@ -1549,17 +1556,18 @@ public sealed class HextechCombatRuntime
             }
         }
 
-        // hex_s_horizon_watch: 远洋观测（敌方每累计触发 4 次物品，随机使敌方 1 件未减速物品减速 1.5 秒，全局 0.5s）
+        // hex_s_horizon_watch: 远洋观测（敌方每累计触发 4 次物品，随机使敌方 1 件未减速物品减速 1.5 秒，全局 0.5s；蓄能计数防冷却窗吞触发）
         if (oppHex.Contains("hex_s_horizon_watch"))
         {
             _horizonWatchOppTriggers[oppSide]++;
-            if (_horizonWatchOppTriggers[oppSide] % 4 == 0 && timeMs >= _horizonWatchNextMs[oppSide])
+            if (_horizonWatchOppTriggers[oppSide] >= 4 && timeMs >= _horizonWatchNextMs[oppSide])
             {
                 var unslowed = owner.Hand.Cards
                     .Where(c => !c.IsDestroyed && !c.IsDisabled && c.GetAttribute("CooldownMax") > 0 && c.SlowMs <= 0)
                     .ToList();
                 if (unslowed.Count > 0)
                 {
+                    _horizonWatchOppTriggers[oppSide] -= 4;
                     _horizonWatchNextMs[oppSide] = timeMs + 500;
                     var pick = unslowed[rng.Next(unslowed.Count)];
                     pick.SlowMs = SafeMath.SaturatingAddInt(pick.SlowMs, 1500);
@@ -1607,12 +1615,13 @@ public sealed class HextechCombatRuntime
                 TriggerBlackpowderDetonation(side, opp);
         }
 
-        // hex_p_permafrost_echo: 永冻回响（敌方每累计触发 3 次物品，随机冻结敌方 1 件未冰冻物品 1 秒并造成敌方最大生命 5% 伤害，每 1 秒最多 1 次）
+        // hex_p_permafrost_echo: 永冻回响（敌方每累计触发 3 次物品，随机冻结敌方 1 件未冰冻物品 1 秒并造成敌方最大生命 5% 伤害，每 1 秒最多 1 次；蓄能计数防冷却窗吞触发）
         if (oppHex.Contains("hex_p_permafrost_echo"))
         {
             _permafrostOppTriggers[oppSide]++;
-            if (_permafrostOppTriggers[oppSide] % 3 == 0 && timeMs >= _permafrostNextMs[oppSide])
+            if (_permafrostOppTriggers[oppSide] >= 3 && timeMs >= _permafrostNextMs[oppSide])
             {
+                _permafrostOppTriggers[oppSide] -= 3;
                 _permafrostNextMs[oppSide] = timeMs + 1000;
                 var unfrozen = owner.Hand.Cards
                     .Where(c => !c.IsDestroyed && !c.IsDisabled && c.GetAttribute("CooldownMax") > 0 && c.FreezeMs <= 0)
@@ -1641,21 +1650,26 @@ public sealed class HextechCombatRuntime
             }
         }
 
-        // hex_p_sky_forge: 天穹锻炉（己方每累计触发 5 次物品，随机 1 件未达钻石阶物品本场临时升 1 阶，上限 3 次，全局 0.5s）
+        // hex_p_sky_forge: 天穹锻炉（己方每累计触发 5 次物品，随机 1 件未达钻石阶物品本场临时升 1 阶，上限 3 次，全局 0.5s；蓄能计数防冷却窗吞触发并回传升阶事件）
         if (selfHex.Contains("hex_p_sky_forge") && _skyForgeUpgrades[side] < 3)
         {
             _skyForgeTriggers[side]++;
-            if (_skyForgeTriggers[side] % 5 == 0 && timeMs >= _skyForgeNextMs[side])
+            if (_skyForgeTriggers[side] >= 5 && timeMs >= _skyForgeNextMs[side])
             {
                 var upgradable = HextechCombatEngine.GetOrderedHandItems(owner)
                     .Where(c => !c.IsDestroyed && !c.IsDisabled && c.Tier < CardTier.Diamond && c.CanUpgrade())
                     .ToList();
                 if (upgradable.Count > 0)
                 {
-                    _skyForgeUpgrades[side]++;
-                    _skyForgeNextMs[side] = timeMs + 500;
                     var pick = upgradable[rng.Next(upgradable.Count)];
-                    pick.TryUpgrade(isTemporary: true);
+                    var prevTier = pick.Tier;
+                    if (pick.TryUpgrade(isTemporary: true) && pick.Tier != prevTier)
+                    {
+                        _skyForgeTriggers[side] -= 5;
+                        _skyForgeUpgrades[side]++;
+                        _skyForgeNextMs[side] = timeMs + 500;
+                        OnCardTemporarilyUpgraded?.Invoke(owner, pick, pick.Tier, timeMs);
+                    }
                 }
             }
         }

@@ -857,6 +857,7 @@ internal static class HistoricalPatchSanitizer
     private const string TrailMarkersTemplateId = "a4281e9f-7889-4ac1-a140-9152ab54bc6b";
     private const string BusterTemplateId = "1192dfd6-3f2d-4077-9edf-ca37417aa8e3";
     private const string TractorBeamTemplateId = "f929af85-1186-456a-89df-3474b32b443f";
+    private const string GreatEagleTemplateId = "e69fe274-6cdf-484e-887c-cc431ad999d8";
 
     private static readonly Regex DynamicEnchantRefRegex = new(
         @"\b(?<out>Shield|Heal|Poison|Burn|Regen(?:eration)?|(?:deal\s+)?Damage)\s+equal\s+to\s+(?:(?<pct>\d+(?:\.\d+)?)\s*%\s+of\s+|(?<mult>\d+(?:\.\d+)?)\s*(?:times|x)\s+|(?<dbl>double)\s+)?this\s+item'?s\s+(?<src>Shield|Damage|Heal|Burn|Poison|Regen(?:eration)?|value)\b",
@@ -884,6 +885,11 @@ internal static class HistoricalPatchSanitizer
 
         // 4. G-08：历史卡自摧毁 / Fallback 错配 / 漏主动动作 / 重复开火 / CooldownMax 毫秒换算修复
         SanitizeBrokenHistoricalAbilities(patch);
+
+        // 5. Wave 17.9：清洗 non-* 矛盾 AND 条件（如 Library [v1.0.0] 既非武器又要求武器）、
+        //    修正 Enraged 前置条件误用 Attribute="Rage"（13 个历史态）及 Great Eagle [v20.3] 进怒伤害分支与 FlyingTargets=2
+        SanitizeContradictoryAndConditions(patch);
+        SanitizeEnragedPrerequisitesAndGreatEagle(patch);
     }
 
     private static RuleNode CreateFixedValue(double val)
@@ -1874,6 +1880,252 @@ internal static class HistoricalPatchSanitizer
                     Value = CreateFixedValue(0.001),
                     ShouldRound = false
                 };
+            }
+        }
+    }
+
+    /// <summary>
+    /// 清洗历史卡条件树中的矛盾 TCardConditionalAnd（例如 Library [v1.0.0] / Quick Fix / Shield Bash 等同时包含
+    /// TCardConditionalTag(Weapon, None) 与 TCardConditionalTag(Weapon, Any) 导致空集失效）。
+    /// </summary>
+    private static void SanitizeContradictoryAndConditions(CardPatchDefinition patch)
+    {
+        static RuleNode? CleanConditionTree(RuleNode? node)
+        {
+            if (node == null) return null;
+
+            if (string.Equals(node.Type, "TCardConditionalAnd", StringComparison.Ordinal))
+            {
+                var list = node.GetConditionList(GameDatabaseLoader.JsonOptions);
+                if (list.Count > 0)
+                {
+                    var negTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var c = list[i];
+                        if (string.Equals(c.Type, "TCardConditionalTag", StringComparison.Ordinal)
+                            && string.Equals(c.Operator, "None", StringComparison.OrdinalIgnoreCase)
+                            && c.Tags != null)
+                        {
+                            for (int j = 0; j < c.Tags.Count; j++)
+                                negTags.Add(c.Tags[j]);
+                        }
+                    }
+
+                    bool changed = false;
+                    var cleaned = new List<RuleNode>(list.Count);
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var c = CleanConditionTree(list[i]);
+                        if (c == null) { changed = true; continue; }
+                        if (negTags.Count > 0
+                            && string.Equals(c.Type, "TCardConditionalTag", StringComparison.Ordinal)
+                            && !string.Equals(c.Operator, "None", StringComparison.OrdinalIgnoreCase)
+                            && c.Tags != null)
+                        {
+                            var kept = c.Tags.Where(t => !negTags.Contains(t)).ToList();
+                            if (kept.Count != c.Tags.Count)
+                            {
+                                changed = true;
+                                if (kept.Count == 0)
+                                    continue;
+                                c.Tags = kept;
+                            }
+                        }
+                        cleaned.Add(c);
+                    }
+
+                    if (changed)
+                    {
+                        if (cleaned.Count == 0) return null;
+                        if (cleaned.Count == 1) return cleaned[0];
+                        node.SetCompiledConditionList(cleaned);
+                    }
+                }
+            }
+
+            var singleCond = node.GetSingleCondition(GameDatabaseLoader.JsonOptions);
+            if (singleCond != null)
+            {
+                var cleanedSingle = CleanConditionTree(singleCond);
+                if (!ReferenceEquals(cleanedSingle, singleCond))
+                    node.SetCompiledSingleCondition(cleanedSingle);
+            }
+
+            if (node.Target != null) CleanConditionTree(node.Target);
+            if (node.Subject != null) CleanConditionTree(node.Subject);
+            if (node.Source != null) CleanConditionTree(node.Source);
+            if (node.Actions != null)
+            {
+                for (int i = 0; i < node.Actions.Count; i++)
+                    CleanConditionTree(node.Actions[i]);
+            }
+            if (node.Triggers != null)
+            {
+                for (int i = 0; i < node.Triggers.Count; i++)
+                    CleanConditionTree(node.Triggers[i]);
+            }
+            return node;
+        }
+
+        if (patch.AurasOverride != null)
+        {
+            foreach (var au in patch.AurasOverride.Values)
+            {
+                if (au == null) continue;
+                CleanConditionTree(au.Action);
+                if (au.Prerequisites != null)
+                    for (int i = 0; i < au.Prerequisites.Count; i++)
+                        CleanConditionTree(au.Prerequisites[i]);
+            }
+        }
+        if (patch.AbilitiesOverride != null)
+        {
+            foreach (var ab in patch.AbilitiesOverride.Values)
+            {
+                if (ab == null) continue;
+                CleanConditionTree(ab.Trigger);
+                CleanConditionTree(ab.Action);
+                if (ab.Prerequisites != null)
+                    for (int i = 0; i < ab.Prerequisites.Count; i++)
+                        CleanConditionTree(ab.Prerequisites[i]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 修复两类历史狂怒缺陷：
+    /// 1) 历史编译器曾将 "While/If you are Enraged" 误编为 TPlayerConditionalAttribute(Attribute="Rage", GreaterThan, 0)，
+    ///    因进怒瞬间 Rage 会清零，导致未进怒时误生效、真进怒后反失效；统一修正为 Attribute="Enraged"；
+    /// 2) Great Eagle [v20.3] 缺失「进怒时改造成 DamageAmount 伤害」分支、未狂怒前置与 FlyingTargets=2。
+    /// </summary>
+    private static void SanitizeEnragedPrerequisitesAndGreatEagle(CardPatchDefinition patch)
+    {
+        static void FixEnragedAttrInNode(RuleNode? node, bool allowFix)
+        {
+            if (node == null || !allowFix) return;
+            if (string.Equals(node.Type, "TPlayerConditionalAttribute", StringComparison.Ordinal)
+                && string.Equals(node.Attribute, "Rage", StringComparison.OrdinalIgnoreCase))
+            {
+                node.Attribute = "Enraged";
+            }
+            FixEnragedAttrInNode(node.Subject, allowFix);
+            FixEnragedAttrInNode(node.GetSingleCondition(GameDatabaseLoader.JsonOptions), allowFix);
+            var list = node.GetConditionList(GameDatabaseLoader.JsonOptions);
+            for (int i = 0; i < list.Count; i++)
+                FixEnragedAttrInNode(list[i], allowFix);
+        }
+
+        string allEn = string.Concat(
+            patch.ActiveTooltipsEn != null ? string.Join(" ", patch.ActiveTooltipsEn) : string.Empty,
+            " ",
+            patch.PassiveTooltipsEn != null ? string.Join(" ", patch.PassiveTooltipsEn) : string.Empty);
+
+        if (patch.AurasOverride != null)
+        {
+            foreach (var au in patch.AurasOverride.Values)
+            {
+                if (au?.Prerequisites == null) continue;
+                string txt = string.Concat(au.InternalDescription ?? string.Empty, " ", allEn);
+                bool mentionsEnraged = txt.Contains("enraged", StringComparison.OrdinalIgnoreCase);
+                if (!mentionsEnraged) continue;
+                for (int i = 0; i < au.Prerequisites.Count; i++)
+                    FixEnragedAttrInNode(au.Prerequisites[i], allowFix: true);
+            }
+        }
+        if (patch.AbilitiesOverride != null)
+        {
+            foreach (var ab in patch.AbilitiesOverride.Values)
+            {
+                if (ab?.Prerequisites == null) continue;
+                string txt = string.Concat(ab.InternalDescription ?? string.Empty, " ", allEn);
+                bool mentionsEnraged = txt.Contains("enraged", StringComparison.OrdinalIgnoreCase);
+                if (!mentionsEnraged) continue;
+                for (int i = 0; i < ab.Prerequisites.Count; i++)
+                    FixEnragedAttrInNode(ab.Prerequisites[i], allowFix: true);
+            }
+        }
+
+        // Great Eagle [v20.3] 专属补全兜底（兼容旧 pack 缓存与新编译包幂等运行）
+        if (string.Equals(patch.TargetTemplateId?.Trim(), GreatEagleTemplateId, StringComparison.OrdinalIgnoreCase)
+            && allEn.Contains("if you are Enraged", StringComparison.OrdinalIgnoreCase)
+            && allEn.Contains("Damage instead", StringComparison.OrdinalIgnoreCase))
+        {
+            if (patch.TierAttributeOverrides != null)
+            {
+                foreach (var tierAttrs in patch.TierAttributeOverrides.Values)
+                {
+                    if (tierAttrs != null && !tierAttrs.ContainsKey("FlyingTargets"))
+                        tierAttrs["FlyingTargets"] = 2.0;
+                }
+            }
+
+            if (patch.AbilitiesOverride != null)
+            {
+                static RuleNode MakeEnragedPrereq(bool wantEnraged)
+                {
+                    var cond = new RuleNode
+                    {
+                        Type = "TPlayerConditionalAttribute",
+                        Attribute = "Enraged",
+                        ComparisonOperator = wantEnraged ? "GreaterThan" : "Equal"
+                    };
+                    cond.SetCompiledComparisonValueNode(CreateFixedValue(0.0));
+                    var subj = new RuleNode
+                    {
+                        Type = "TTargetPlayerRelative",
+                        TargetMode = "Self"
+                    };
+                    subj.SetCompiledSingleCondition(cond);
+                    return new RuleNode
+                    {
+                        Type = "TPrerequisitePlayer",
+                        Subject = subj
+                    };
+                }
+
+                AbilityDefinition? flyingHealAb = null;
+                bool hasEnragedDamageAb = false;
+                foreach (var ab in patch.AbilitiesOverride.Values)
+                {
+                    if (ab == null || !string.Equals(ab.Trigger?.Type, "TTriggerOnItemUsed", StringComparison.Ordinal))
+                        continue;
+                    if (string.Equals(ab.Action?.Type, "TActionPlayerHeal", StringComparison.Ordinal))
+                        flyingHealAb = ab;
+                    else if (string.Equals(ab.Action?.Type, "TActionPlayerDamage", StringComparison.Ordinal))
+                        hasEnragedDamageAb = true;
+                }
+
+                if (flyingHealAb != null)
+                {
+                    // 未狂怒时才回血，且动态读取 HealAmount（解除 Custom_0 静态绑定）
+                    if (flyingHealAb.Action != null)
+                        flyingHealAb.Action.ReferenceValue = null;
+                    if (flyingHealAb.Prerequisites == null || flyingHealAb.Prerequisites.Count == 0)
+                        flyingHealAb.Prerequisites = new List<RuleNode> { MakeEnragedPrereq(wantEnraged: false) };
+
+                    if (!hasEnragedDamageAb)
+                    {
+                        string dmgId = patch.AbilitiesOverride.ContainsKey("3") ? "hist_fix_enraged_dmg" : "3";
+                        patch.AbilitiesOverride[dmgId] = new AbilityDefinition
+                        {
+                            Id = dmgId,
+                            Trigger = CloneRuleNode(flyingHealAb.Trigger),
+                            ActiveIn = flyingHealAb.ActiveIn,
+                            WorksIn = flyingHealAb.WorksIn,
+                            Priority = flyingHealAb.Priority,
+                            Prerequisites = new List<RuleNode> { MakeEnragedPrereq(wantEnraged: true) },
+                            Action = new RuleNode
+                            {
+                                Type = "TActionPlayerDamage",
+                                ReferenceValue = null,
+                                Target = new RuleNode { Type = "TTargetPlayerRelative", TargetMode = "Opponent" }
+                            },
+                            InternalName = "HistFix_GreatEagleEnragedDamage",
+                            InternalDescription = "When you use a Flying item, if you are Enraged, deal Damage instead"
+                        };
+                    }
+                }
             }
         }
     }

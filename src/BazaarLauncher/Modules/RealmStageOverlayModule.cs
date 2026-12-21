@@ -17,7 +17,7 @@ namespace BazaarLauncher.Modules;
 /// - 仅创建 1 个独立的 ScreenSpaceOverlay 轻量 Canvas（sortingOrder 严格低于原版设置页与 Tooltip，无 GraphicRaycaster，全部节点 raycastTarget=false）；
 /// - 每次切出对局（!inRun / MainMenuScene / 切服 / 登出）或对应效果消失时，立刻 100% SetActive(false) 清零隐藏，绝不残留；
 /// - 5 种舞台效果全部采用纯代码程序化烘焙纹理，零外部资源依赖，暗金《大巴扎》质感：
-///   1. UpperYellowFog（上半区 0%~53% 流动金黄浓雾盲打 + 中心微透战斗闪光 + 顶部暗金横幅）
+///   1. UpperYellowFog（上半区 0%~54.5% 浓郁金黄多层飘动浓雾盲打 + 底部柔云羽化 + 顶部暗金横幅）
 ///   2. BlindBoxCards（低频 0.2s Camera.main 投影货架卡世界坐标，贴合盖上暗金神秘卡背：尺寸徽章 + 等阶边框 + 售价）
 ///   3. BoardLockedChains（手牌区边缘暗金锁链封条与解锁提示标签）
 ///   4. OpeningLagOverlay（进战瞬间 1 秒复古半透明「同步中 (0.0 FPS)...」倒计时小窗，到期淡出消失）
@@ -116,6 +116,7 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
     private GameObject _yellowFogLayerGo;
     private RawImage _fogDriftA;
     private RawImage _fogDriftB;
+    private RawImage _fogDriftC;
     private TextMeshProUGUI _fogBannerText;
     private string _lastFogBannerText = string.Empty;
 
@@ -321,21 +322,27 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
             ApplyOverlayVisibilityAndState(forceRefresh: false);
         }
 
-        // 1. 黄雾微幅缓慢飘动（仅在 UpperYellowFog 激活可见时更新 UV）
+        // 1. 黄雾多层反向缓慢飘动（仅在 UpperYellowFog 激活可见时更新 UV）
         if (_yellowFogLayerGo != null && _yellowFogLayerGo.activeSelf)
         {
             float dt = Mathf.Min(Time.unscaledDeltaTime, 0.1f);
             if (_fogDriftA != null)
             {
                 Rect uv = _fogDriftA.uvRect;
-                uv.x = (uv.x + dt * 0.018f) % 1f;
+                uv.x = (uv.x + dt * 0.016f) % 1f;
                 _fogDriftA.uvRect = uv;
             }
             if (_fogDriftB != null)
             {
                 Rect uv = _fogDriftB.uvRect;
-                uv.x = (uv.x - dt * 0.011f + 1f) % 1f;
+                uv.x = (uv.x - dt * 0.010f + 1f) % 1f;
                 _fogDriftB.uvRect = uv;
+            }
+            if (_fogDriftC != null)
+            {
+                Rect uv = _fogDriftC.uvRect;
+                uv.x = (uv.x + dt * 0.006f) % 1f;
+                _fogDriftC.uvRect = uv;
             }
         }
 
@@ -894,11 +901,11 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
         _yellowFogLayerGo.transform.SetParent(parent, worldPositionStays: false);
         StretchFull((RectTransform)_yellowFogLayerGo.transform);
 
-        // 主浓雾幕：覆盖屏幕上 0% ~ 53% 高度（anchorMin.y = 0.47, anchorMax.y = 1.0），中心微透、底部柔和羽化
+        // 主浓雾幕：覆盖屏幕上 0% ~ 54.5% 高度（anchorMin.y = 0.455, anchorMax.y = 1.0），浓郁金黄盲打遮蔽 + 底部柔和云浪羽化
         var baseFogGo = new GameObject("YellowFogBase", typeof(RectTransform));
         baseFogGo.transform.SetParent(_yellowFogLayerGo.transform, worldPositionStays: false);
         var baseRt = (RectTransform)baseFogGo.transform;
-        baseRt.anchorMin = new Vector2(0f, 0.47f);
+        baseRt.anchorMin = new Vector2(0f, 0.455f);
         baseRt.anchorMax = new Vector2(1f, 1f);
         baseRt.offsetMin = Vector2.zero;
         baseRt.offsetMax = Vector2.zero;
@@ -907,35 +914,49 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
         baseImg.color = Color.white;
         baseImg.raycastTarget = false;
 
-        // 流动云岚层 1（向右慢飘）
+        // 流动云岚层 1（向右慢飘：厚重亮金浓雾云团）
         var driftAGo = new GameObject("YellowFogDriftA", typeof(RectTransform));
         driftAGo.transform.SetParent(_yellowFogLayerGo.transform, worldPositionStays: false);
         var driftARt = (RectTransform)driftAGo.transform;
-        driftARt.anchorMin = new Vector2(0f, 0.48f);
+        driftARt.anchorMin = new Vector2(0f, 0.46f);
         driftARt.anchorMax = new Vector2(1f, 1f);
         driftARt.offsetMin = Vector2.zero;
         driftARt.offsetMax = Vector2.zero;
         _fogDriftA = driftAGo.AddComponent<RawImage>();
         _fogDriftA.texture = _texYellowFogWisp;
-        _fogDriftA.color = new Color(1.00f, 0.90f, 0.56f, 0.42f);
-        _fogDriftA.uvRect = new Rect(0f, 0f, 1.6f, 1f);
+        _fogDriftA.color = new Color(1.00f, 0.88f, 0.34f, 0.58f);
+        _fogDriftA.uvRect = new Rect(0f, 0f, 1.55f, 1f);
         _fogDriftA.raycastTarget = false;
 
-        // 流动云岚层 2（向左慢飘，错位增加浓雾立体深度）
+        // 流动云岚层 2（向左慢飘：浓郁金琥珀翻涌雾浪，增强厚重立体遮蔽）
         var driftBGo = new GameObject("YellowFogDriftB", typeof(RectTransform));
         driftBGo.transform.SetParent(_yellowFogLayerGo.transform, worldPositionStays: false);
         var driftBRt = (RectTransform)driftBGo.transform;
-        driftBRt.anchorMin = new Vector2(0f, 0.50f);
+        driftBRt.anchorMin = new Vector2(0f, 0.47f);
         driftBRt.anchorMax = new Vector2(1f, 1f);
         driftBRt.offsetMin = Vector2.zero;
         driftBRt.offsetMax = Vector2.zero;
         _fogDriftB = driftBGo.AddComponent<RawImage>();
         _fogDriftB.texture = _texYellowFogWisp;
-        _fogDriftB.color = new Color(0.96f, 0.80f, 0.36f, 0.34f);
-        _fogDriftB.uvRect = new Rect(0.37f, 0f, 2.2f, 1f);
+        _fogDriftB.color = new Color(0.92f, 0.67f, 0.12f, 0.52f);
+        _fogDriftB.uvRect = new Rect(0.37f, 0f, 2.15f, 1f);
         _fogDriftB.raycastTarget = false;
 
-        // 顶部精炼半透明暗金横幅
+        // 流动云岚层 3（极慢向右飘移：宽幅暖金雾霭光带，营造朦胧大气纵深）
+        var driftCGo = new GameObject("YellowFogDriftC", typeof(RectTransform));
+        driftCGo.transform.SetParent(_yellowFogLayerGo.transform, worldPositionStays: false);
+        var driftCRt = (RectTransform)driftCGo.transform;
+        driftCRt.anchorMin = new Vector2(0f, 0.465f);
+        driftCRt.anchorMax = new Vector2(1f, 1f);
+        driftCRt.offsetMin = Vector2.zero;
+        driftCRt.offsetMax = Vector2.zero;
+        _fogDriftC = driftCGo.AddComponent<RawImage>();
+        _fogDriftC.texture = _texYellowFogWisp;
+        _fogDriftC.color = new Color(1.00f, 0.92f, 0.48f, 0.34f);
+        _fogDriftC.uvRect = new Rect(0.19f, 0f, 1.15f, 1f);
+        _fogDriftC.raycastTarget = false;
+
+        // 顶部高对比暗金横幅（严格压在全部浓雾层之上，保证文案清晰可读）
         var bannerGo = CreateDarkGoldBanner(
             "YellowFogBanner",
             _yellowFogLayerGo.transform,
@@ -1277,7 +1298,7 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
         var bg = go.AddComponent<Image>();
         bg.sprite = BazaarNativeSkin.LeatherTintableSprite;
         bg.type = Image.Type.Sliced;
-        bg.color = new Color(0.11f, 0.08f, 0.05f, 0.84f);
+        bg.color = new Color(0.10f, 0.07f, 0.04f, 0.92f);
         bg.raycastTarget = false;
 
         var edgeGo = new GameObject("GoldBorder", typeof(RectTransform));
@@ -1286,7 +1307,7 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
         var edge = edgeGo.AddComponent<Image>();
         edge.sprite = BazaarNativeSkin.GoldEdgeSprite ?? BazaarNativeSkin.PanelFrameSprite;
         edge.type = Image.Type.Sliced;
-        edge.color = new Color(0.86f, 0.66f, 0.28f, 0.85f);
+        edge.color = new Color(0.94f, 0.74f, 0.30f, 0.94f);
         edge.raycastTarget = false;
 
         label = _ui.CreateText(
@@ -1369,15 +1390,16 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
     }
 
     /// <summary>
-    /// 烘焙经典金黄羊皮纸浓雾底幕纹理（0%~53% 上半区）：
-    /// - 顶部与两侧浓金雾幕遮蔽敌方卡牌细节；
-    /// - 中心战斗焦点微透（alpha 略降至 ~0.72），让战斗闪光、弹道与伤害浮字隐约可见；
-    /// - 底部 y=0..0.18 平滑羽化过渡为透明，与己方下半区自然衔接。
+    /// 烘焙高饱和浓郁金黄浓雾底幕纹理（0%~54.5% 上半区）：
+    /// - 饱满金琥珀/姜黄主色（RGB 218..255, 155..220, 24..72），告别发灰发淡，真正笼罩上半区对手/商店/事件；
+    /// - 主体浓度达 0.965，中心战斗焦点仅微降至 ~0.86，既保持浓厚盲打朦胧感，又让强烈战斗闪光与伤害数字隐约透出；
+    /// - 底部 y=0..0.16 采用柔和云浪曲线羽化至全透明，彻底消除硬横切边且对己方下半区手牌 0 遮挡；
+    /// - 右上角原版按钮小区域（u>0.87, v>0.82）温和减薄，保证顶部按钮清晰可辨。
     /// </summary>
     private static Texture2D BakeUpperYellowFogBaseTexture()
     {
-        const int w = 256;
-        const int h = 128;
+        const int w = 512;
+        const int h = 256;
         var tex = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false)
         {
             wrapMode = TextureWrapMode.Clamp,
@@ -1387,27 +1409,54 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
         var pixels = new Color32[w * h];
         for (int y = 0; y < h; y++)
         {
-            float v = y / (float)(h - 1); // 0 = 下缘(屏幕中线), 1 = 顶缘
+            float v = y / (float)(h - 1); // 0 = 下缘(屏幕 45.5% 处), 1 = 顶缘(屏幕 100%)
             for (int x = 0; x < w; x++)
             {
                 float u = x / (float)(w - 1);
 
-                // 柔和云团扰动（让下沿雾边呈现真实波浪云朵感而非笔直横线）
-                float cloud = ValueNoise2D(u * 6f, v * 4f) * 0.65f + ValueNoise2D(u * 13f + 3.1f, v * 9f + 1.7f) * 0.35f;
-                float bottomEdge = SmoothStep01(0.02f + (cloud - 0.5f) * 0.14f, 0.28f + (cloud - 0.5f) * 0.12f, v);
+                // 三层 fBm 云团扰动 + 柔和斜向金光岚纹，塑造立体朦胧雾海
+                float n1 = ValueNoise2D(u * 5.2f, v * 3.6f);
+                float n2 = ValueNoise2D(u * 11.4f + 3.1f, v * 8.2f + 1.7f);
+                float n3 = ValueNoise2D(u * 23.0f + 7.4f, v * 16.5f + 5.3f);
+                float cloud = n1 * 0.56f + n2 * 0.30f + n3 * 0.14f;
 
-                // 中心区域轻微透气（保留盲打氛围又让战斗火花/伤害数字隐约透出）
-                float dx = (u - 0.5f) * 1.85f;
-                float dy = (v - 0.44f) * 2.0f;
-                float centerProx = Mathf.Exp(-(dx * dx + dy * dy) * 1.45f);
-                float baseAlpha = Mathf.Lerp(0.93f, 0.74f, centerProx * 0.85f);
-                float finalAlpha = Mathf.Clamp01(bottomEdge * (baseAlpha + (cloud - 0.5f) * 0.08f));
+                // 斜向柔光烟雾带（模拟金色雾霭中的光束层次）
+                float rayPhase = (u * 2.4f - v * 0.9f) * Mathf.PI * 2f;
+                float rayGlow = (0.5f + 0.5f * Mathf.Sin(rayPhase + n1 * 2.2f)) * SmoothStep01(0.18f, 0.85f, v);
 
-                // 温暖金黄羊皮纸浓雾渐变（顶缘偏暖琥珀，中部偏亮沙金）
-                float warmT = Mathf.Clamp01(0.35f + cloud * 0.45f + (1f - v) * 0.20f);
-                byte r = (byte)Mathf.Clamp(Mathf.RoundToInt(Mathf.Lerp(196f, 234f, warmT)), 0, 255);
-                byte g = (byte)Mathf.Clamp(Mathf.RoundToInt(Mathf.Lerp(148f, 194f, warmT)), 0, 255);
-                byte b = (byte)Mathf.Clamp(Mathf.RoundToInt(Mathf.Lerp(64f, 108f, warmT)), 0, 255);
+                // 底部云浪柔和羽化：v=0..0.05 几乎全透明（护住己方手牌顶缘），v=0.18 以上迅速进入浓雾主体
+                float edgeWave = (cloud - 0.5f) * 0.085f;
+                float bottomEdge = SmoothStep01(0.015f + edgeWave, 0.185f + edgeWave, v);
+
+                // 中心战斗焦点仅适度微透（0.86~0.965），彻底遮住商店/事件细节，仅透出强烈战斗火花与浮字
+                float dx = (u - 0.5f) * 2.15f;
+                float dy = (v - 0.42f) * 2.25f;
+                float centerProx = Mathf.Exp(-(dx * dx + dy * dy) * 1.85f);
+                float baseAlpha = Mathf.Lerp(0.968f, 0.860f, centerProx * 0.88f);
+
+                // 右上角原版搜索/设置按钮区柔和减薄，保持按钮清晰
+                float trU = SmoothStep01(0.86f, 0.97f, u);
+                float trV = SmoothStep01(0.80f, 0.95f, v);
+                float topRightRelief = trU * trV;
+                baseAlpha = Mathf.Lerp(baseAlpha, 0.64f, topRightRelief * 0.82f);
+
+                float finalAlpha = Mathf.Clamp01(bottomEdge * (baseAlpha + (cloud - 0.5f) * 0.055f));
+
+                // 高饱和浓郁金黄调色板：深金琥珀(218,155,24) -> 饱满姜金(242,190,42) -> 暖亮雾金(255,220,82)
+                float warmT = Mathf.Clamp01(0.24f + cloud * 0.48f + rayGlow * 0.24f + (1f - v) * 0.10f);
+                float rF = warmT < 0.55f
+                    ? Mathf.Lerp(218f, 242f, warmT / 0.55f)
+                    : Mathf.Lerp(242f, 255f, (warmT - 0.55f) / 0.45f);
+                float gF = warmT < 0.55f
+                    ? Mathf.Lerp(155f, 190f, warmT / 0.55f)
+                    : Mathf.Lerp(190f, 220f, (warmT - 0.55f) / 0.45f);
+                float bF = warmT < 0.55f
+                    ? Mathf.Lerp(24f, 42f, warmT / 0.55f)
+                    : Mathf.Lerp(42f, 82f, (warmT - 0.55f) / 0.45f);
+
+                byte r = (byte)Mathf.Clamp(Mathf.RoundToInt(rF), 0, 255);
+                byte g = (byte)Mathf.Clamp(Mathf.RoundToInt(gF), 0, 255);
+                byte b = (byte)Mathf.Clamp(Mathf.RoundToInt(bF), 0, 255);
                 byte a = (byte)Mathf.Clamp(Mathf.RoundToInt(finalAlpha * 255f), 0, 255);
                 pixels[y * w + x] = new Color32(r, g, b, a);
             }
@@ -1417,11 +1466,11 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
         return tex;
     }
 
-    /// <summary>烘焙水平无缝循环流动云雾纹理，用于黄雾层次感缓慢漂移。</summary>
+    /// <summary>烘焙高密度三八度水平无缝循环浓雾云团纹理，用于多层反向漂移朦胧遮蔽。</summary>
     private static Texture2D BakeYellowFogWispTexture()
     {
-        const int w = 256;
-        const int h = 128;
+        const int w = 512;
+        const int h = 256;
         var tex = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false)
         {
             wrapModeU = TextureWrapMode.Repeat,
@@ -1433,17 +1482,23 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
         for (int y = 0; y < h; y++)
         {
             float v = y / (float)(h - 1);
-            float vFade = SmoothStep01(0.04f, 0.34f, v) * (1f - SmoothStep01(0.88f, 1.0f, v) * 0.25f);
+            // 底部 0..0.24 丝滑归零防横切边，顶部保留厚重云层
+            float vFade = SmoothStep01(0.03f, 0.25f, v) * (1f - SmoothStep01(0.92f, 1.0f, v) * 0.14f);
             for (int x = 0; x < w; x++)
             {
                 float u = x / (float)w; // [0, 1) 周期无缝
-                float n1 = PeriodicNoiseX(u, v * 3.5f, 4);
-                float n2 = PeriodicNoiseX(u + 0.27f, v * 7.0f + 2.3f, 8);
-                float wisp = Mathf.Clamp01(n1 * 0.65f + n2 * 0.35f);
-                float alpha = SmoothStep01(0.32f, 0.85f, wisp) * vFade;
+                float n1 = PeriodicNoiseX(u, v * 3.2f, 4);
+                float n2 = PeriodicNoiseX(u + 0.27f, v * 6.8f + 2.3f, 8);
+                float n3 = PeriodicNoiseX(u + 0.61f, v * 13.5f + 5.1f, 16);
+                float wisp = Mathf.Clamp01(n1 * 0.55f + n2 * 0.30f + n3 * 0.15f);
+                float alpha = SmoothStep01(0.22f, 0.80f, wisp) * vFade;
 
-                byte a = (byte)Mathf.Clamp(Mathf.RoundToInt(alpha * 210f), 0, 255);
-                pixels[y * w + x] = new Color32(246, 214, 132, a);
+                // 浓郁金黄云团（高纯度暖金，低蓝通道避免发白）
+                byte r = (byte)Mathf.Clamp(Mathf.RoundToInt(Mathf.Lerp(238f, 255f, wisp)), 0, 255);
+                byte g = (byte)Mathf.Clamp(Mathf.RoundToInt(Mathf.Lerp(184f, 224f, wisp)), 0, 255);
+                byte b = (byte)Mathf.Clamp(Mathf.RoundToInt(Mathf.Lerp(40f, 96f, wisp)), 0, 255);
+                byte a = (byte)Mathf.Clamp(Mathf.RoundToInt(alpha * 238f), 0, 255);
+                pixels[y * w + x] = new Color32(r, g, b, a);
             }
         }
         tex.SetPixels32(pixels);
@@ -1615,6 +1670,7 @@ internal sealed class RealmStageOverlayModule : IBazaarClientMod
             _yellowFogLayerGo = null;
             _fogDriftA = null;
             _fogDriftB = null;
+            _fogDriftC = null;
             _fogBannerText = null;
             _blindBoxLayerGo = null;
             _blindBoxTopHintGo = null;

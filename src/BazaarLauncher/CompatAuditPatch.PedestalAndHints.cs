@@ -2993,7 +2993,9 @@ internal static partial class CompatAuditPatch
                 var startLvlM = AccessTools.Method(lvlType, "StartLevelUp", Type.EmptyTypes);
                 if (startLvlM != null && patcher.TryPatchMethod(
                     startLvlM,
+                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LevelUpVisualStartLevelUpGuardPrefix)),
                     postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(LevelUpVisualTrackPostfix)),
+                    prefixPriority: Priority.High,
                     optional: true,
                     label: "UpperArea.LevelUpVisualController.StartLevelUp.Track"))
                 {
@@ -3049,6 +3051,80 @@ internal static partial class CompatAuditPatch
         {
             _cachedLevelUpVisualCtrlRef = new WeakReference<object>(__instance);
         }
+    }
+
+    internal static bool ShouldAllowLevelUpVisualStart(string appStateName, ERunState? dataRunState)
+    {
+        if (string.Equals(appStateName, "LevelUpState", StringComparison.Ordinal))
+            return true;
+        if (dataRunState.HasValue && dataRunState.Value == ERunState.LevelUp)
+            return true;
+        return false;
+    }
+
+    private static bool IsInLevelUpStateForVisuals()
+    {
+        var appState = GameInspector.GetCurrentAppState();
+        string appName = appState?.GetType().Name;
+        var dataState = GameInspector.GetDataCurrentState();
+        ERunState? runState = GameInspector.GetMember(dataState, "StateName") is ERunState rs ? rs : (ERunState?)null;
+        return ShouldAllowLevelUpVisualStart(appName, runState);
+    }
+
+    private static bool LevelUpVisualStartLevelUpGuardPrefix(object __instance)
+    {
+        try
+        {
+            if (IsInLevelUpStateForVisuals())
+                return true;
+
+            // 根治原版延迟触发（TransitionOut/UpdateLevel 异步续体）与 LevelUpVisuals(bool endLevelup) L185
+            // 在 shouldLoop==false && endLevelup==true 时误入 else StartLevelUp() 的非升级态重开横幅缺陷。
+            if (IsUnityObjectAlive(__instance))
+            {
+                ResetLevelUpVisualControllerClean(__instance);
+            }
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool IsPlayableDirectorAtOrPastEndSafe(object tlObj)
+    {
+        if (!IsUnityObjectAlive(tlObj)) return false;
+        try
+        {
+            double dur = GameInspector.GetMember(tlObj, "duration") is double d ? d : 0.0;
+            if (dur <= 0.05) return false;
+            double cur = GetPlayableDirectorTimeSafe(tlObj);
+            return cur >= dur - 0.02;
+        }
+        catch { return false; }
+    }
+
+    private static void ResetLevelUpVisualControllerClean(object lvlCtrl)
+    {
+        if (!IsUnityObjectAlive(lvlCtrl)) return;
+        try
+        {
+            var tlObj = _lvlVisTimelineField?.GetValue(lvlCtrl);
+            if (IsPlayableDirectorObjectPlayingSafe(tlObj))
+            {
+                TryStopPlayableDirectorSafe(tlObj);
+            }
+            if (_lvlVisResetMethod != null && _lvlVisResetMethod.DeclaringType.IsInstanceOfType(lvlCtrl))
+            {
+                _lvlVisResetMethod.Invoke(lvlCtrl, null);
+            }
+            var mainGo = _lvlVisMainObjectField?.GetValue(lvlCtrl) as GameObject;
+            var hpGo = _lvlVisHealthBarObjectField?.GetValue(lvlCtrl) as GameObject;
+            if (mainGo != null && mainGo.activeSelf) mainGo.SetActive(false);
+            if (hpGo != null && hpGo.activeSelf) hpGo.SetActive(false);
+        }
+        catch { }
     }
 
     /// <summary>

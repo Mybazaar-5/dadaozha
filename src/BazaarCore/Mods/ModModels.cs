@@ -2222,6 +2222,10 @@ public sealed class CustomCardVisualBinding
     [JsonPropertyName("clearQuests")]
     public bool ClearQuests { get; set; }
 
+    /// <summary>是否严格限定仅按 InstanceId 匹配（如灵魂缝合、镜像左右反转、动态步骤卡），绝不写入 TemplateId/CustomCardId 桶以免污染同模板其他副本。</summary>
+    [JsonPropertyName("instanceOnly")]
+    public bool InstanceOnly { get; set; }
+
     /// <summary>基于模板级绑定派生绑定到特定卡牌 InstanceId 的独立深拷贝副本（含全部 11 新属性与子对象新字段）。</summary>
     public CustomCardVisualBinding BindToInstance(string instanceId) => new()
     {
@@ -2263,6 +2267,7 @@ public sealed class CustomCardVisualBinding
         VersionBadge = VersionBadge,
         ReplaceTags = ReplaceTags,
         ClearQuests = ClearQuests,
+        InstanceOnly = InstanceOnly,
         TierAttributes = TierAttributes?.ToDictionary(
             kv => kv.Key,
             kv => new Dictionary<string, double>(kv.Value, StringComparer.OrdinalIgnoreCase),

@@ -164,6 +164,7 @@ internal sealed partial class Desktop : MonoBehaviour
     {
         if (_shutdownDone) return;
         _shutdownDone = true;
+        try { CleanupExtra178(); } catch { }
         try { StopWeb(); } catch { }
         try { DisposePatcher(); } catch { }
         try { DisposeZip(); } catch { }

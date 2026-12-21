@@ -1534,7 +1534,7 @@ public sealed class AccountSaveBackupService
         int clampedRating = Math.Clamp(src?.LocalRankRating ?? AccountStore.LocalRankDefaultRating, 0, 99999);
         bool rankDisplayEnabled = src?.LocalRankDisplayEnabled ?? true;
         bool unlockAllFoil = src?.UnlockAllFoilCardSkins ?? false;
-        bool autoEquipAllFoil = unlockAllFoil && (src?.AutoEquipAllFoilSkins ?? false);
+        bool autoEquipAllFoil = src?.AutoEquipAllFoilSkins ?? false;
 
         var dto = new AccountStore.CareerSnapshotDto
         {

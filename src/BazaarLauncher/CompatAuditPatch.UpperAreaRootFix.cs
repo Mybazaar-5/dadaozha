@@ -1480,30 +1480,56 @@ internal static partial class CompatAuditPatch
         return true;
     }
 
+    internal static bool ShouldResetLevelUpVisualOnStateChanged(
+        string prevStateName,
+        string curStateName,
+        bool isAnyBannerActive,
+        bool shouldLoop,
+        bool isTimelinePlaying,
+        bool isTimelineAtOrPastEnd)
+    {
+        if (!isAnyBannerActive)
+            return false;
+        if (string.Equals(curStateName, "LevelUpState", StringComparison.Ordinal))
+            return false;
+
+        bool leavingLevelUp = string.Equals(prevStateName, "LevelUpState", StringComparison.Ordinal);
+        if (!leavingLevelUp)
+        {
+            // 已离开 LevelUpState 并切入后续非升级态（如 Choice -> Encounter / Encounter -> Choice / 进战）：
+            // 在原版 LevelUpVisualController.OnStateChanged 根入口直接收口，避免退场尾段拖延或卡 Hold 导致跨态残留。
+            return true;
+        }
+
+        if (curStateName is "CombatState" or "PVPCombatState" or "ReplayState")
+            return true;
+
+        return shouldLoop || !isTimelinePlaying || isTimelineAtOrPastEnd;
+    }
+
     private static void UpperAreaLevelUpVisualOnStateChangedPostfix(LevelUpVisualController __instance, StateChangedEvent data)
     {
         try
         {
             if (!IsUnityObjectAlive(__instance) || data == null) return;
-            if (data.PreviousState?.GetType() != typeof(LevelUpState) || data.CurrentState?.GetType() == typeof(LevelUpState))
+            string prevName = data.PreviousState?.GetType().Name ?? string.Empty;
+            string curName = data.CurrentState?.GetType().Name ?? string.Empty;
+            if (string.Equals(curName, "LevelUpState", StringComparison.Ordinal))
                 return;
 
-            // 根因补齐：退出 LevelUpState 后若 EndLoop(true) 已置 shouldLoop=false 但时间线未在播放，stopped 回调不会触发，直接静默 ResetLevelUpVisuals
             var mainGo = _lvlVisMainObjectField?.GetValue(__instance) as GameObject;
             var hpGo = _lvlVisHealthBarObjectField?.GetValue(__instance) as GameObject;
             bool anyActive = (mainGo != null && mainGo.activeInHierarchy) || (hpGo != null && hpGo.activeInHierarchy);
             if (!anyActive) return;
 
             bool shouldLoop = _lvlVisShouldLoopField?.GetValue(__instance) is not bool sl || sl;
-            bool tlPlaying = IsPlayableDirectorObjectPlayingSafe(_lvlVisTimelineField?.GetValue(__instance));
-            if (!shouldLoop && !tlPlaying)
+            var tlObj = _lvlVisTimelineField?.GetValue(__instance);
+            bool tlPlaying = IsPlayableDirectorObjectPlayingSafe(tlObj);
+            bool tlAtEnd = IsPlayableDirectorAtOrPastEndSafe(tlObj);
+
+            if (ShouldResetLevelUpVisualOnStateChanged(prevName, curName, anyActive, shouldLoop, tlPlaying, tlAtEnd))
             {
-                if (_lvlVisResetMethod != null && _lvlVisResetMethod.DeclaringType.IsInstanceOfType(__instance))
-                {
-                    _lvlVisResetMethod.Invoke(__instance, null);
-                }
-                if (mainGo != null && mainGo.activeSelf) mainGo.SetActive(false);
-                if (hpGo != null && hpGo.activeSelf) hpGo.SetActive(false);
+                ResetLevelUpVisualControllerClean(__instance);
             }
         }
         catch { }

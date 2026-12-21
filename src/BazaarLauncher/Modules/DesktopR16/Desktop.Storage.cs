@@ -26,16 +26,7 @@ internal sealed partial class Desktop
 
     void Options5(Transform p)
     {
-        for (int q = 0; q < 2; q++)
-        {
-            bool side = q == 1;
-            var line = Row(p);
-            for (int i = 0; i < 5; i++)
-            {
-                int n = i;
-                Btn(line, (side ? "详情 " : "军师 ") + names14[n], () => { Save14(side, n); DrawGuide(); }, (side ? right14 : style12) == n);
-            }
-        }
+        // 军师样式与详情样式已归位至原版设置「大盗扎 -> 预览与军师」，图鉴页仅保留自动整理与原版曲线开关
         var row = Row(p);
         Option(row, "pack", "关闭背包时自动整理", autoPack, v => autoPack = v);
         Option(row, "chart", "原版军师曲线", charts, v => { charts = v; statsState = null; });

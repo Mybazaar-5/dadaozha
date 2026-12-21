@@ -306,9 +306,9 @@ public static class TargetResolver
         string? actionType = ctx.ActiveExecution.ActionType;
         bool isRepairAction = string.Equals(actionType, "TActionCardRepair", StringComparison.Ordinal);
         bool isTransformDestroyedAction = string.Equals(actionType, "TActionCardTransformDestroyed", StringComparison.Ordinal);
-        bool includeDestroyed = HasStateCondition(cond, "Destroyed") || HasStateCondition(cond, "Transformed")
-                                || isTransformDestroyedAction || isRepairAction;
-        bool includeDisabled = HasStateCondition(cond, "Disabled") || isRepairAction
+        ScanStateConditions(cond, out bool hasDestroyedOrTransformedState, out bool hasDisabledState);
+        bool includeDestroyed = hasDestroyedOrTransformedState || isTransformDestroyedAction || isRepairAction;
+        bool includeDisabled = hasDisabledState || isRepairAction
                                || isTransformDestroyedAction || ctx.ActiveExecution.IncludeDisabledTargets;
 
         switch (target.Type)
@@ -797,9 +797,9 @@ public static class TargetResolver
         string? actionType = ctx.ActiveExecution.ActionType;
         bool isRepairAction = string.Equals(actionType, "TActionCardRepair", StringComparison.Ordinal);
         bool isTransformDestroyedAction = string.Equals(actionType, "TActionCardTransformDestroyed", StringComparison.Ordinal);
-        bool includeDestroyed = HasStateCondition(cond, "Destroyed") || HasStateCondition(cond, "Transformed")
-                                || isTransformDestroyedAction || isRepairAction;
-        bool includeDisabled = HasStateCondition(cond, "Disabled") || isRepairAction
+        ScanStateConditions(cond, out bool hasDestroyedOrTransformedState, out bool hasDisabledState);
+        bool includeDestroyed = hasDestroyedOrTransformedState || isTransformDestroyedAction || isRepairAction;
+        bool includeDisabled = hasDisabledState || isRepairAction
                                || isTransformDestroyedAction || ctx.ActiveExecution.IncludeDisabledTargets;
 
         bool IsEligible(CardInstance c) => (includeDestroyed || !c.IsDestroyed) && (includeDisabled || !c.IsDisabled);
@@ -1408,6 +1408,41 @@ public static class TargetResolver
         return false;
     }
 
+    /// <summary>单遍递归扫描 Destroyed/Transformed/Disabled 状态条件，将原本 3 次独立递归合并为 1 次零分配扫描。</summary>
+    private static void ScanStateConditions(RuleNode? cond, out bool hasDestroyedOrTransformed, out bool hasDisabled)
+    {
+        hasDestroyedOrTransformed = false;
+        hasDisabled = false;
+        if (cond == null) return;
+        string? t = cond.Type;
+        if (t == "TCardConditionalState")
+        {
+            var states = cond.States;
+            if (states == null) return;
+            for (int i = 0; i < states.Count; i++)
+            {
+                var st = states[i];
+                if (st.Equals("Destroyed", StringComparison.OrdinalIgnoreCase)
+                    || st.Equals("Transformed", StringComparison.OrdinalIgnoreCase))
+                    hasDestroyedOrTransformed = true;
+                else if (st.Equals("Disabled", StringComparison.OrdinalIgnoreCase))
+                    hasDisabled = true;
+            }
+            return;
+        }
+        if (t is "TCardConditionalAnd" or "TCardConditionalOr")
+        {
+            var subs = cond.GetConditionList(GameDatabaseLoader.JsonOptions);
+            for (int i = 0; i < subs.Count; i++)
+            {
+                ScanStateConditions(subs[i], out bool subDt, out bool subDis);
+                hasDestroyedOrTransformed |= subDt;
+                hasDisabled |= subDis;
+                if (hasDestroyedOrTransformed && hasDisabled) return;
+            }
+        }
+    }
+
     private static void FilterCandidatePairs(
         List<(CardInstance Card, PlayerState Owner)> pairs,
         RuleNode? cond,
@@ -1421,14 +1456,8 @@ public static class TargetResolver
             return;
         }
 
-        // 高频单叶子条件快速路径：零中间 List<(CardInstance, PlayerState)> 分配，直接过滤并原位稳定插入排序
-        if (cond.Type is not (
-            "TCardConditionalAnd" or
-            "TCardConditionalOr" or
-            "TCardConditionalAttributeHighest" or
-            "TCardConditionalAttributeLowest" or
-            "TCardConditionalSizeLargest" or
-            "TCardConditionalSizeSmallest"))
+        // 高频无极值条件（含无极值 TCardConditionalAnd/Or）快速路径：零中间 List<(CardInstance, PlayerState)> 分配，直接逐卡求值并原位稳定插入排序
+        if (!ValueAndConditionEvaluator.ContainsExtremeCondition(cond))
         {
             int startIdx = result.Count;
             for (int i = 0; i < pairs.Count; i++)

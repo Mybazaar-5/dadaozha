@@ -442,7 +442,12 @@ public sealed class CardInstance
     /// <summary>单调递增的属性与光环变更版本号，供战斗快照复用无变动属性以消除热路径重复查表。</summary>
     public int AttributeVersion { get; private set; }
 
+    /// <summary>单调递增的非光环层变更版本号（仅在基础/永久/日/时/战中非光环改写时递增，绝不被 ClearAuraModifiers/ApplyAuraAttribute 推进），供 AuraEngine 静态光环缓存零成本核验。</summary>
+    internal int NonAuraVersion { get; private set; }
+
     public void MarkAttributeDirty() => AttributeVersion++;
+
+    internal void MarkNonAuraDirty() => NonAuraVersion++;
 
     public CardInstance(CardTemplate template, CardTier? tierOverride = null, string? enchantment = null, string? instanceId = null)
         : this(template, tierOverride, enchantment, instanceId, skipInitialRebuild: false)
@@ -479,8 +484,71 @@ public sealed class CardInstance
 
     private int _cachedDynamicEffectMask = -1;
     private string? _cachedDynamicEnch;
+    private string[]? _cachedDynamicExtras;
     private int _cachedDynamicAbCount = -1;
     private AbilityDefinition? _cachedDynamicLastAb;
+
+    private sbyte _cachedCanCrit = -1;
+    private string? _cachedCanCritEnch;
+    private string[]? _cachedCanCritExtras;
+    private int _cachedCanCritAbCount = -1;
+    private AbilityDefinition? _cachedCanCritLastAb;
+    private int _cachedCanCritQuestHiddenCount = -1;
+    private int _cachedCanCritNonAuraVer = -1;
+
+    private bool MatchesCachedEnchantments(string? cachedMain, string[]? cachedExtras)
+    {
+        if (!string.Equals(cachedMain, Enchantment, StringComparison.Ordinal))
+            return false;
+        int extraCount = ExtraEnchantments.Count;
+        int cachedCount = cachedExtras?.Length ?? 0;
+        if (extraCount != cachedCount)
+            return false;
+        for (int i = 0; i < extraCount; i++)
+        {
+            if (!string.Equals(cachedExtras![i], ExtraEnchantments[i], StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private string[]? SnapshotExtraEnchantments()
+    {
+        int extraCount = ExtraEnchantments.Count;
+        if (extraCount == 0) return null;
+        var arr = new string[extraCount];
+        for (int i = 0; i < extraCount; i++)
+            arr[i] = ExtraEnchantments[i];
+        return arr;
+    }
+
+    /// <summary>缓存 EvaluateCanCrit 判定结果（O(1) 无分配快路径），任何能力/附魔/任务隐藏标签或合成卡基础属性变更自动失效。</summary>
+    internal bool GetCachedCanCrit(Func<CardInstance, bool> compute)
+    {
+        int abCount = ActiveAbilities.Count;
+        var lastAb = abCount > 0 ? ActiveAbilities[abCount - 1] : null;
+        int qhCount = _questRewardHiddenTags.Count;
+        int nonAuraCheck = abCount == 0 ? NonAuraVersion : 0;
+        if (_cachedCanCrit >= 0
+            && _cachedCanCritAbCount == abCount
+            && ReferenceEquals(_cachedCanCritLastAb, lastAb)
+            && _cachedCanCritQuestHiddenCount == qhCount
+            && _cachedCanCritNonAuraVer == nonAuraCheck
+            && MatchesCachedEnchantments(_cachedCanCritEnch, _cachedCanCritExtras))
+        {
+            return _cachedCanCrit == 1;
+        }
+
+        bool val = compute(this);
+        _cachedCanCrit = val ? (sbyte)1 : (sbyte)0;
+        _cachedCanCritAbCount = abCount;
+        _cachedCanCritLastAb = lastAb;
+        _cachedCanCritQuestHiddenCount = qhCount;
+        _cachedCanCritNonAuraVer = nonAuraCheck;
+        _cachedCanCritEnch = Enchantment;
+        _cachedCanCritExtras = SnapshotExtraEnchantments();
+        return val;
+    }
 
     private static int GetDynamicEffectTagBit(string? tag)
     {
@@ -538,13 +606,10 @@ public sealed class CardInstance
     {
         int abCount = ActiveAbilities.Count;
         var lastAb = abCount > 0 ? ActiveAbilities[abCount - 1] : null;
-        string enchCacheKey = ExtraEnchantments.Count == 0
-            ? (Enchantment ?? string.Empty)
-            : string.Concat(Enchantment ?? string.Empty, "|", string.Join("|", ExtraEnchantments));
         if (_cachedDynamicEffectMask >= 0
             && _cachedDynamicAbCount == abCount
             && ReferenceEquals(_cachedDynamicLastAb, lastAb)
-            && string.Equals(_cachedDynamicEnch, enchCacheKey, StringComparison.Ordinal))
+            && MatchesCachedEnchantments(_cachedDynamicEnch, _cachedDynamicExtras))
         {
             return _cachedDynamicEffectMask;
         }
@@ -576,7 +641,8 @@ public sealed class CardInstance
         _cachedDynamicEffectMask = mask;
         _cachedDynamicAbCount = abCount;
         _cachedDynamicLastAb = lastAb;
-        _cachedDynamicEnch = enchCacheKey;
+        _cachedDynamicEnch = Enchantment;
+        _cachedDynamicExtras = SnapshotExtraEnchantments();
         return mask;
     }
 
@@ -610,6 +676,7 @@ public sealed class CardInstance
         remSet.Remove(clean);
         addSet.Add(clean);
         AttributeVersion++;
+        NonAuraVersion++;
     }
 
     /// <summary>D1-P1-02 + CardTagContract：按生命周期层受控剥离标签（拦截 Tiny 转入同层属性清零）。</summary>
@@ -633,6 +700,7 @@ public sealed class CardInstance
         addSet.Remove(clean);
         remSet.Add(clean);
         AttributeVersion++;
+        NonAuraVersion++;
     }
 
     /// <summary>D1-P1-02 + CardTagContract：光环层追加标签（拦截 Tiny 转入光环属性层，严禁污染 AuraTags）。</summary>
@@ -1731,7 +1799,9 @@ public sealed class CardInstance
     public void RebuildTierAndEnchantmentData()
     {
         AttributeVersion++;
+        NonAuraVersion++;
         _cachedDynamicEffectMask = -1;
+        _cachedCanCrit = -1;
         BaseAttributes.Clear();
         EnchantmentBaseAttributes.Clear();
         EnchantmentAuraAdd.Clear();
@@ -1993,6 +2063,7 @@ public sealed class CardInstance
                         }
                     }
                     AttributeVersion++;
+                    NonAuraVersion++;
                 }
             }
         }
@@ -2023,6 +2094,7 @@ public sealed class CardInstance
                 }
             }
             AttributeVersion++;
+            NonAuraVersion++;
         }
         if (GraftedAbilities.Count > 0)
         {
@@ -2805,6 +2877,7 @@ public sealed class CardInstance
     public void ModifyAttribute(string attr, string operation, double value, DurationTarget target, bool clampNonNegativeSubtract)
     {
         AttributeVersion++;
+        NonAuraVersion++;
         if (attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase))
         {
             var ammoMax = EffectiveAmmoMax;
@@ -3045,6 +3118,7 @@ public sealed class CardInstance
     public int ApplyTimedCombatModifier(string attr, string effectiveOp, double value)
     {
         AttributeVersion++;
+        NonAuraVersion++;
         if (string.IsNullOrEmpty(attr)) return 0;
 
         // 首次为该 attr 施加限时修饰时，将当前 Combat* 快照锁定为非限时整场战中基线
@@ -3081,6 +3155,7 @@ public sealed class CardInstance
         string attr = _activeTimedCombatModifiers[idx].Attr;
         _activeTimedCombatModifiers.RemoveAt(idx);
         AttributeVersion++;
+        NonAuraVersion++;
         RecomputeCombatAttributeFromBaseline(attr);
         if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
             PruneLegacyTinyPseudoTagIfNonPositive(DurationTarget.Combat, CombatAdd);
@@ -3138,6 +3213,7 @@ public sealed class CardInstance
     public void ResetAttributeToZero(string attr, DurationTarget target)
     {
         AttributeVersion++;
+        NonAuraVersion++;
         if (string.IsNullOrEmpty(attr)) return;
 
         if (attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase))
@@ -3760,7 +3836,10 @@ public sealed class CardInstance
     {
         if (HourAdd.Count > 0 || HourMult.Count > 0 || HourAdditiveMult.Count > 0
             || HourTags.Count > 0 || HourRemovedTags.Count > 0)
+        {
             AttributeVersion++;
+            NonAuraVersion++;
+        }
         HourAdd.Clear();
         HourMult.Clear();
         HourAdditiveMult.Clear();
@@ -3783,7 +3862,10 @@ public sealed class CardInstance
             || DayTags.Count > 0 || DayRemovedTags.Count > 0
             || HourAdd.Count > 0 || HourMult.Count > 0 || HourAdditiveMult.Count > 0
             || HourTags.Count > 0 || HourRemovedTags.Count > 0)
+        {
             AttributeVersion++;
+            NonAuraVersion++;
+        }
         DayAdd.Clear();
         DayMult.Clear();
         DayAdditiveMult.Clear();
@@ -3826,6 +3908,7 @@ public sealed class CardInstance
     public void RevertCombatAttributeModifier(string attr, string operation, double value)
     {
         AttributeVersion++;
+        NonAuraVersion++;
         double attrCap = GetCardAttributeCap(attr);
         switch (operation)
         {
@@ -3934,6 +4017,7 @@ public sealed class CardInstance
         CombatCustomFlags.Clear();
         CombatCustomCounters.Clear();
         AttributeVersion++;
+        NonAuraVersion++;
         RefillAmmoToMax();
     }
 
@@ -4400,7 +4484,11 @@ public sealed class CardInstance
                 if (n > 0) removed = true;
             }
         }
-        if (removed) AttributeVersion++;
+        if (removed)
+        {
+            AttributeVersion++;
+            NonAuraVersion++;
+        }
     }
 
     /// <summary>

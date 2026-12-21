@@ -1939,9 +1939,10 @@ public static class TempoNetEndpoints
         => GetOwnedCollectionGuids(acc, accounts, GetCollectibleCatalog(repo));
 
     /// <summary>
-    /// 解析英雄/局内最终生效的卡牌皮肤 ID 列表（单卡手工配置优先）：
-    /// 当 UnlockAllFoilCardSkins &amp;&amp; AutoEquipAllFoilSkins 均开启时，先保留手工配置项，再动态并入全量白名单闪卡；
-    /// 关闭任意开关后立即平滑回退为手工配置项，不破坏玩家真实开箱数据。
+    /// 解析英雄/局内最终生效的卡牌皮肤 ID 列表（单卡手工配置永远第 0 位最高优先）：
+    /// - AutoEquipAllFoilSkins=true 且 UnlockAllFoilCardSkins=true：动态并入全部 1,241 张白名单闪卡；
+    /// - AutoEquipAllFoilSkins=true 且 UnlockAllFoilCardSkins=false：仅动态并入玩家已真实开出的白名单闪卡（绝不偷开未解锁闪卡）；
+    /// - AutoEquipAllFoilSkins=false：仅保留手工配置项，关闭开关后立即平滑回退，不破坏玩家真实开箱数据。
     /// </summary>
     public static string[] ResolveEffectiveHeroCardSkinIds(
         AccountStore.Account acc,
@@ -1970,13 +1971,26 @@ public static class TempoNetEndpoints
             }
         }
 
-        if (prefs.UnlockAllFoilCardSkins && prefs.AutoEquipAllFoilSkins)
+        if (prefs.AutoEquipAllFoilSkins)
         {
-            var allFoils = catalog.WhitelistedCardSkinNormIds;
-            for (int i = 0; i < allFoils.Length; i++)
+            if (prefs.UnlockAllFoilCardSkins)
             {
-                if (seen.Add(allFoils[i]))
-                    result.Add(allFoils[i]);
+                var allFoils = catalog.WhitelistedCardSkinNormIds;
+                for (int i = 0; i < allFoils.Length; i++)
+                {
+                    if (seen.Add(allFoils[i]))
+                        result.Add(allFoils[i]);
+                }
+            }
+            else
+            {
+                var opened = accounts.GetOpenedCardSkinIds(acc);
+                for (int i = 0; i < opened.Count; i++)
+                {
+                    string sanitized = SanitizeLoadoutSlotValue(opened[i], "card_skin", null, catalog);
+                    if (!string.IsNullOrEmpty(sanitized) && seen.Add(sanitized))
+                        result.Add(sanitized);
+                }
             }
         }
 

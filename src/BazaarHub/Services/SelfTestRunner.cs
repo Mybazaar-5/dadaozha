@@ -1116,11 +1116,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.8","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"17.9","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.8"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"17.9"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1161,10 +1161,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "17.8", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.8，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "17.9", $"HubVersion 应动态读取根级 Directory.Build.props 为 17.9，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("17.8+a972971") == "17.8", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("17.8.2") == "17.8.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("17.9+a972971") == "17.9", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("17.9.2") == "17.9.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1550,7 +1550,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.8","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"17.9","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -1999,7 +1999,7 @@ redirect_output_log = false
 
         string largeZip = Path.Combine(caseRoot, "large_10mb.bazaarsave.zip");
         SaveBackupOperationResult largeExp = SaveBackupService.ExportOfflineStandaloneBackup(
-            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.8");
+            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "17.9");
         Assert(largeExp.Success && File.Exists(largeZip), $">10 MB 离线导出必须成功（不受 8 MB 限制），实际：{largeExp.Message}");
         Assert(new FileInfo(largeZip).Length > 9L * 1024 * 1024, "验证测试大包压缩后真实超过 9 MB");
 
@@ -2094,13 +2094,19 @@ redirect_output_log = false
             Assert(!Directory.Exists(skinModDir), "本地 Mod 目录应已被删除");
             Assert(!File.Exists(Path.Combine(downloadsDir, "vanessa-skin-pack.bazaarmod.zip")), "本地缓存 zip 应已被删除");
 
-            // 全闪卡 GET 默认关 → POST 开启 → GET 验证
+            // 全闪卡 GET 默认关 → POST 双开 → 独立单开两象限验证
             var f0 = await client.FetchFoilSkinsAsync(baseUrl, "tester");
             Assert(f0.Ok && f0.State != null && !f0.State.UnlockAllFoilCardSkins && f0.State.TotalFoilCardSkins == 1241,
                 "全闪卡默认状态应为关且总量 1241");
             var f1 = await client.UpdateFoilSkinsAsync(baseUrl, "tester", unlockAll: true, autoEquipAll: true);
             Assert(f1.Ok && f1.State != null && f1.State.UnlockAllFoilCardSkins && f1.State.AutoEquipAllFoilSkins && f1.State.OwnedFoilCardSkins == 1241,
                 "全闪卡 POST 开启应回传 1241 已拥有与双开状态");
+            var f2 = await client.UpdateFoilSkinsAsync(baseUrl, "tester", unlockAll: false, autoEquipAll: true);
+            Assert(f2.Ok && f2.State != null && !f2.State.UnlockAllFoilCardSkins && f2.State.AutoEquipAllFoilSkins,
+                "单独开启自动装备闪卡必须保持 UnlockAll=false 且 AutoEquip=true");
+            var f3 = await client.UpdateFoilSkinsAsync(baseUrl, "tester", unlockAll: true, autoEquipAll: false);
+            Assert(f3.Ok && f3.State != null && f3.State.UnlockAllFoilCardSkins && !f3.State.AutoEquipAllFoilSkins,
+                "单独开启解锁全部闪卡必须保持 UnlockAll=true 且 AutoEquip=false");
         });
     }
 
@@ -2131,7 +2137,7 @@ redirect_output_log = false
             schemaVersion = 1,
             version = "99.0",
             releaseNotesZh = "测试在线热更新：新增功能与修复问题。",
-            minHubVersion = "17.8",
+            minHubVersion = "17.9",
             pc = new
             {
                 fullPackage = new { url = "/public/releases/stable/full.zip", sha256 = deltaDllSha, sizeBytes = 1024L },
@@ -2361,7 +2367,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "17.8");
+                currentVersionOverride: "17.9");
             Assert(checkOk.Success && checkOk.IsConfigured && checkOk.SignatureVerified && checkOk.HasUpdate,
                 $"在线更新检查应通过验签并发现新版：{checkOk.Message}");
             Assert(checkOk.ChangedFiles.Count == 1 && checkOk.ChangedFiles[0].RelativePath == "BepInEx/plugins/BazaarLauncher.dll",
@@ -2385,7 +2391,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "17.8");
+                currentVersionOverride: "17.9");
             Assert(!checkTampered.Success && !checkTampered.SignatureVerified,
                 "服务端下发被篡改的 latest.json 时必须验签拒收");
 
@@ -2431,8 +2437,8 @@ redirect_output_log = false
         Directory.CreateDirectory(caseRoot);
 
         // 1. 验证 BuildAtomicHubSwapCmdScript 对含中文与空格路径的跨版换壳与 .bak 回滚保护
-        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.8\BazaarHub.exe";
-        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.8\_update_staging\BazaarHub.new.exe";
+        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v17.9\BazaarHub.exe";
+        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v17.9\_update_staging\BazaarHub.new.exe";
         string swapScript = OssOnlineUpdateService.BuildAtomicHubSwapCmdScript(42424, chineseStagedExe, chineseLiveExe);
 
         Assert(swapScript.StartsWith("@echo off", StringComparison.Ordinal), "换壳脚本首行必须为 @echo off");
@@ -3084,7 +3090,7 @@ redirect_output_log = false
     private static async Task TestOssSubdirHubLayoutAndPayloadRoutingAsync(string sandboxRoot)
     {
         string caseRoot = Path.Combine(sandboxRoot, "case26_oss_subdir_hub_layout");
-        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v17.8");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v17.9");
         string hubSubDir = Path.Combine(pkgRoot, "BazaarHub");
         string gameDir = Path.Combine(caseRoot, "TheBazaarGame");
 
@@ -3150,7 +3156,7 @@ redirect_output_log = false
         var manifestObj = new
         {
             schemaVersion = 1,
-            version = "17.8",
+            version = "17.9",
             publishedAtUtc = "2026-12-16T08:00:00Z",
             releaseNotesZh = "测试整包目录路由与离线载荷更新",
             minHubVersion = "17.0",
@@ -3207,7 +3213,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "17.8");
+                currentVersionOverride: "17.9");
 
             Assert(check.Success && check.SignatureVerified && check.ChangedFiles.Count == 8,
                 $"整包布局更新检查应命中全部 8 项，实际 success={check.Success}, count={check.ChangedFiles.Count}, msg={check.Message}");
@@ -3264,7 +3270,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "17.8");
+                currentVersionOverride: "17.9");
             Assert(recheck.Success && recheck.SkippedUpToDateCount == 7 && recheck.ChangedFiles.Count == 1 && recheck.ChangedFiles[0].RelativePath == "BazaarHub.exe",
                 $"二次复检应命中 7 项最新跳过并仅余 BazaarHub.exe，实际 skip={recheck.SkippedUpToDateCount}, changed={recheck.ChangedFiles.Count}");
         });
@@ -3403,7 +3409,7 @@ redirect_output_log = false
                 Collect(page);
 
                 // 3B. 两个闪卡 GoldToggleChip 优选宽度必须大于文本测量 + 复选框占位 + 右边距，保留安全余量
-                foreach (string chipText in new[] { "解锁全部闪卡", "自动装备已解锁闪卡" })
+                foreach (string chipText in new[] { "解锁全部闪卡", "自动装备已拥有闪卡" })
                 {
                     GoldToggleChip? chip = allControls.OfType<GoldToggleChip>().FirstOrDefault(c => c.Text == chipText);
                     Assert(chip != null, $"未找到全闪卡开关芯片：{chipText}");

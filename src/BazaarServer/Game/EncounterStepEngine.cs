@@ -61,6 +61,8 @@ public sealed class EncounterStepResult
     public List<RunState.CardEntry> TransformedCards { get; } = new();
     /// <summary>执行期间发生属性/品阶/附魔变更且需向客户端下发 SimUpdateCard 强同步的玩家卡牌实例 ID。</summary>
     public HashSet<string> ModifiedCardIds { get; } = new(StringComparer.Ordinal);
+    /// <summary>Bug D 唯一升级派发清单：记录奇遇步骤内所有发生升阶的玩家卡牌实例 ID，由 RunEngine 统一派发 OutOfCombatController.OnCardUpgraded(isFusion:false)。</summary>
+    public List<string> UpgradedCardIds { get; } = new();
 
     public static EncounterStepResult Fail(string reason) => new()
     {
@@ -1904,6 +1906,8 @@ public sealed class EncounterStepEngine
                     result.Events.Add(new GameSimEventCardUpgraded(entry.InstanceId, entry.Tier));
                     result.ChangeLogs.Add($"Upgrade:{entry.InstanceId}->{entry.Tier}");
                     result.ModifiedCardIds.Add(entry.InstanceId);
+                    if (core.Tier > snap.Tier)
+                        result.UpgradedCardIds.Add(entry.InstanceId);
                 }
                 var enchSync = EnchantmentConvergenceHub.SyncEntryFromCore(
                     _run,
@@ -2124,6 +2128,7 @@ public sealed class EncounterStepEngine
                         existingSkill.Attributes[ECardAttributeType.SellPrice] = _run.ResolveAuthoritativeSellPrice(existingSkill, prices);
                     }
                     result.ModifiedCardIds.Add(existingSkill.InstanceId);
+                    result.UpgradedCardIds.Add(existingSkill.InstanceId);
                     result.Events.Add(new GameSimEventCardUpgraded(existingSkill.InstanceId, nextTier));
                     result.ChangeLogs.Add($"SkillDedupUpgrade:{existingSkill.InstanceId}:{nextTier}");
                 }
@@ -3403,6 +3408,7 @@ public sealed class EncounterStepEngine
                 var nextTier = CardInstance.GetNextUpgradeTier(core.Tier);
                 core.SetTier(nextTier, isTemporary: false);
                 leftmost.Tier = ShopEngine.ParseTier(core.Tier.ToString());
+                result.UpgradedCardIds.Add(leftmost.InstanceId);
                 result.Events.Add(new GameSimEventCardUpgraded(leftmost.InstanceId, leftmost.Tier));
             }
             core.PermanentMult["CooldownMax"] = core.PermanentMult.GetValueOrDefault("CooldownMax", 1.0) * 0.90;
@@ -3459,6 +3465,7 @@ public sealed class EncounterStepEngine
             core.SetTier(nextTier, isTemporary: false);
             SyncCardEntryFieldsFromCore(entry);
             result.ModifiedCardIds.Add(entry.InstanceId);
+            result.UpgradedCardIds.Add(entry.InstanceId);
             result.Events.Add(new GameSimEventCardUpgraded(entry.InstanceId, entry.Tier));
         }
         result.NeedsTailStateSync = true;

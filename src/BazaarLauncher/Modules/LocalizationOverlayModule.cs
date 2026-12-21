@@ -186,6 +186,9 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
     private static ConstructorInfo _tLocCtor2;
     private static PropertyInfo _tLocTextProp;
     private static FieldInfo _tLocTextField;
+    private static Type _tTooltipType;
+    private static PropertyInfo _tTooltipContentProp;
+    private static PropertyInfo _tTooltipTypeProp;
     private static readonly Regex AttrPlaceholderRegex = new(@"\{attr\.([A-Za-z0-9_]+)\}", RegexOptions.Compiled);
     private static int _l10nHookErrorCount;
 
@@ -920,12 +923,12 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             {
                 score = 30000 + c.Priority;
             }
-            else if (!string.IsNullOrEmpty(customCardId) && !string.IsNullOrEmpty(c.CustomCardId)
+            else if (string.IsNullOrEmpty(c.InstanceId) && !string.IsNullOrEmpty(customCardId) && !string.IsNullOrEmpty(c.CustomCardId)
                 && string.Equals(customCardId, c.CustomCardId, StringComparison.OrdinalIgnoreCase))
             {
                 score = 20000 + c.Priority;
             }
-            else if (!string.IsNullOrEmpty(templateId) && !string.IsNullOrEmpty(c.TemplateId)
+            else if (string.IsNullOrEmpty(c.InstanceId) && !string.IsNullOrEmpty(templateId) && !string.IsNullOrEmpty(c.TemplateId)
                 && string.Equals(templateId, c.TemplateId, StringComparison.OrdinalIgnoreCase))
             {
                 // 零借壳直连模板桶：所有 RFC 4122 UUIDv5 独立自定义卡与原位 Patch 均可按 TemplateId 直接命中；
@@ -1440,18 +1443,33 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             }
 
             // 修正命名空间：真实类型为 BazaarGameShared.Domain.Tooltips.ETooltipType，消除启动告警 #1
+            // 新版客户端 CardTooltipData.GetPassiveTooltipBlock() 直接调用 GetCurrentTooltipEntriesOfType(ETooltipType)
+            // 而绕过 GetCurrentTooltipsOfType；因此存在新方法时将其作为唯一根入口挂钩，老版客户端回退旧方法，严禁双挂。
             var eTooltipType = GameInspector.FindTypeSafe(
                 "BazaarGameShared.Domain.Tooltips.ETooltipType",
                 "BazaarGameShared.Domain.Core.Types.ETooltipType");
             if (eTooltipType != null)
             {
-                patcher.TryPatch(
-                    tooltipType,
-                    "GetCurrentTooltipsOfType",
-                    new[] { eTooltipType },
-                    postfix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(CardTooltipGetTooltipsOfTypePostfix)),
-                    optional: true,
-                    label: "L10n.CardTooltipData.GetCurrentTooltipsOfType");
+                if (ShouldPreferTooltipEntriesHook(tooltipType, eTooltipType))
+                {
+                    patcher.TryPatch(
+                        tooltipType,
+                        "GetCurrentTooltipEntriesOfType",
+                        new[] { eTooltipType },
+                        postfix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(CardTooltipGetTooltipEntriesOfTypePostfix)),
+                        optional: true,
+                        label: "L10n.CardTooltipData.GetCurrentTooltipEntriesOfType");
+                }
+                else
+                {
+                    patcher.TryPatch(
+                        tooltipType,
+                        "GetCurrentTooltipsOfType",
+                        new[] { eTooltipType },
+                        postfix: AccessTools.Method(typeof(LocalizationOverlayModule), nameof(CardTooltipGetTooltipsOfTypePostfix)),
+                        optional: true,
+                        label: "L10n.CardTooltipData.GetCurrentTooltipsOfType");
+                }
             }
 
             // V14：自定义 Mod 卡真实四阶升级预览拦截（防止悬停升级预览时串成原版底板卡的四阶数值）
@@ -2301,6 +2319,157 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
         catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("LocalizationOverlayModule:L1437", diagEx); }
     }
 
+    internal static bool ShouldPreferTooltipEntriesHook(Type tooltipDataType, Type eTooltipType)
+    {
+        if (tooltipDataType == null || eTooltipType == null) return false;
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+        for (Type cur = tooltipDataType; cur != null; cur = cur.BaseType)
+        {
+            if (cur.GetMethod("GetCurrentTooltipEntriesOfType", flags, null, new[] { eTooltipType }, null) != null)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void CardTooltipGetTooltipEntriesOfTypePostfix(object __instance, object __0, IList __result)
+    {
+        try
+        {
+            var inst = Instance;
+            if (inst == null || __instance == null || __0 == null || __result == null) return;
+            if (IsHistoricalPreviewTooltipOrCard(__instance)) return;
+            string locale = inst.CurrentLocale;
+            bool isZh = IsChineseLocale(locale);
+
+            string tipKind = __0.ToString();
+            bool isPassive = string.Equals(tipKind, "Passive", StringComparison.OrdinalIgnoreCase);
+
+            string[] multiEnchExtraLines = null;
+            if (isPassive && ModContentSyncClient.HasAnyMultiEnchantments
+                && TryResolveTooltipInstanceId(__instance, out string multiTipIid)
+                && ModContentSyncClient.TryGetMultiEnchantment(multiTipIid, out var meTip)
+                && meTip.ExtraLinesZh != null && meTip.ExtraLinesZh.Length > 0)
+            {
+                multiEnchExtraLines = meTip.ExtraLinesZh;
+            }
+
+            if (!TryExtractCardMetadata(__instance, out var ov, out var cardInst))
+            {
+                if (multiEnchExtraLines != null)
+                    AppendExtraTooltipEntries(__result, multiEnchExtraLines, __0);
+                return;
+            }
+
+            bool isStandaloneCustom = IsStandaloneCustomCardOverride(ov);
+            bool fallbackZhInEn = ov.IsCustomBorrowShell || isStandaloneCustom;
+            string[] lines = null;
+            if (string.Equals(tipKind, "Active", StringComparison.OrdinalIgnoreCase))
+            {
+                lines = PickLocalizedLines(isZh, ov.ActiveTooltips, ov.ActiveTooltipsEn, fallbackZhInEn);
+            }
+            else if (isPassive)
+            {
+                lines = PickLocalizedLines(isZh, ov.PassiveTooltips, ov.PassiveTooltipsEn, fallbackZhInEn);
+                if (lines == null || lines.Length == 0)
+                {
+                    string[] activeFallbackCheck = PickLocalizedLines(isZh, ov.ActiveTooltips, ov.ActiveTooltipsEn, fallbackZhInEn);
+                    if (activeFallbackCheck == null || activeFallbackCheck.Length == 0)
+                    {
+                        string descFallback = PickLocalizedString(isZh, ov.Description, ov.DescriptionEn, fallbackZhInEn);
+                        if (!string.IsNullOrWhiteSpace(descFallback))
+                        {
+                            string[] descLines = descFallback.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                            if (descLines.Length > 0)
+                            {
+                                lines = descLines;
+                            }
+                        }
+                    }
+                }
+            }
+
+            string[] enchLinesToAppend = null;
+            var enchMap = PickLocalizedEnchantTooltips(isZh, ov.EnchantmentTooltips, ov.EnchantmentTooltipsEn, fallbackZhInEn);
+            if (enchMap != null && cardInst != null && isPassive)
+            {
+                var cardMembers = GetCardMemberCache(cardInst.GetType());
+                string ench = SafeGetPropertyValue(cardMembers.Enchantment, cardInst)?.ToString();
+                if (!string.IsNullOrEmpty(ench) && enchMap.TryGetValue(ench, out var foundEnchLines) && foundEnchLines != null && foundEnchLines.Length > 0)
+                    enchLinesToAppend = foundEnchLines;
+            }
+
+            bool hasBaseLines = lines != null && lines.Length > 0;
+            bool hasEnchLines = enchLinesToAppend != null && enchLinesToAppend.Length > 0;
+            bool suppressVanillaPassives = isPassive && ShouldSuppressVanillaPassives(ov.IsCustomBorrowShell, lines);
+            bool replacePassiveForStandaloneEnch = isPassive && isStandaloneCustom && hasEnchLines;
+
+            if (!hasBaseLines && !hasEnchLines && !suppressVanillaPassives)
+            {
+                if (multiEnchExtraLines != null)
+                    AppendExtraTooltipEntries(__result, multiEnchExtraLines, __0);
+                return;
+            }
+
+            EnsureTTooltipMeta(__result);
+            if (_tTooltipType == null || _tLocalizableTextType == null) return;
+
+            bool isUpgradePreview = (_getTooltipCanFuse != null ? _getTooltipCanFuse(__instance) : SafeGetPropertyValue(_tooltipCanFuseProp, __instance)) is bool cf && cf;
+
+            var staged = new List<object>();
+            if (hasBaseLines)
+            {
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string rendered = RenderDynamicAttributePlaceholders(lines[i], cardInst, ov, isUpgradePreview);
+                    object entryObj = CreateTTooltip(rendered, __0);
+                    if (entryObj != null) staged.Add(entryObj);
+                }
+            }
+            else if (!suppressVanillaPassives && !replacePassiveForStandaloneEnch)
+            {
+                for (int i = 0; i < __result.Count; i++)
+                {
+                    if (__result[i] != null) staged.Add(__result[i]);
+                }
+            }
+
+            if (hasEnchLines)
+            {
+                for (int i = 0; i < enchLinesToAppend.Length; i++)
+                {
+                    string renderedEnch = RenderDynamicAttributePlaceholders(enchLinesToAppend[i], cardInst, ov, isUpgradePreview);
+                    if (ContainsTooltipEntryText(staged, renderedEnch)) continue;
+                    object entryObj = CreateTTooltip(renderedEnch, __0);
+                    if (entryObj != null) staged.Add(entryObj);
+                }
+            }
+
+            if (multiEnchExtraLines != null)
+            {
+                for (int i = 0; i < multiEnchExtraLines.Length; i++)
+                {
+                    if (string.IsNullOrEmpty(multiEnchExtraLines[i])) continue;
+                    if (ContainsTooltipEntryText(staged, multiEnchExtraLines[i])) continue;
+                    object entryObj = CreateTTooltip(multiEnchExtraLines[i], __0);
+                    if (entryObj != null) staged.Add(entryObj);
+                }
+            }
+
+            // 就地改写原版对象池列表，避免替换为非池化 List<TTooltip>
+            if (staged.Count > 0 || suppressVanillaPassives)
+            {
+                __result.Clear();
+                for (int i = 0; i < staged.Count; i++)
+                {
+                    __result.Add(staged[i]);
+                }
+            }
+        }
+        catch (Exception diagEx) { global::BazaarLauncher.Core.DiagLog.SwallowOnce("LocalizationOverlayModule:GetCurrentTooltipEntriesOfType", diagEx); }
+    }
+
     private static void CardTooltipGetTooltipsOfTypePostfix(object __instance, object __0, ref IList __result)
     {
         try
@@ -2485,6 +2654,85 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
             if (locObj != null) merged.Add(locObj);
         }
         if (merged.Count > 0) result = merged;
+    }
+
+    private static void EnsureTTooltipMeta(IList sampleList = null)
+    {
+        EnsureTLocalizableTextMeta();
+        if (_tTooltipType != null) return;
+        _tTooltipType = GameInspector.FindTypeSafe(
+            "BazaarGameShared.Domain.Tooltips.TTooltip",
+            "BazaarGameShared.Domain.Core.TTooltip");
+        if (_tTooltipType == null && sampleList != null)
+        {
+            var listType = sampleList.GetType();
+            if (listType.IsGenericType)
+            {
+                var args = listType.GetGenericArguments();
+                if (args.Length == 1) _tTooltipType = args[0];
+            }
+        }
+        if (_tTooltipType == null) return;
+        _tTooltipContentProp = _tTooltipType.GetProperty("Content", BindingFlags.Public | BindingFlags.Instance);
+        _tTooltipTypeProp = _tTooltipType.GetProperty("TooltipType", BindingFlags.Public | BindingFlags.Instance);
+    }
+
+    private static object CreateTTooltip(string text, object tooltipTypeEnum)
+    {
+        if (_tTooltipType == null) return null;
+        object locObj = CreateTLocalizableText(text);
+        if (locObj == null) return null;
+        try
+        {
+            object obj = Activator.CreateInstance(_tTooltipType);
+            if (obj == null) return null;
+            if (_tTooltipContentProp != null && _tTooltipContentProp.CanWrite)
+                _tTooltipContentProp.SetValue(obj, locObj);
+            if (_tTooltipTypeProp != null && _tTooltipTypeProp.CanWrite && tooltipTypeEnum != null)
+                _tTooltipTypeProp.SetValue(obj, tooltipTypeEnum);
+            return obj;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string ExtractTooltipEntryText(object tooltipEntry)
+    {
+        if (tooltipEntry == null) return null;
+        object content = _tTooltipContentProp != null ? _tTooltipContentProp.GetValue(tooltipEntry) : null;
+        if (content == null) return null;
+        return (_tLocTextProp != null ? _tLocTextProp.GetValue(content) : _tLocTextField?.GetValue(content))?.ToString();
+    }
+
+    private static bool ContainsTooltipEntryText(IList tooltipEntries, string candidate)
+    {
+        if (tooltipEntries == null || tooltipEntries.Count == 0 || string.IsNullOrWhiteSpace(candidate)) return false;
+        string trimmed = candidate.Trim();
+        for (int i = 0; i < tooltipEntries.Count; i++)
+        {
+            string existing = ExtractTooltipEntryText(tooltipEntries[i]);
+            if (!string.IsNullOrWhiteSpace(existing) && string.Equals(existing.Trim(), trimmed, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void AppendExtraTooltipEntries(IList result, string[] extraLines, object tooltipTypeEnum)
+    {
+        if (result == null || extraLines == null || extraLines.Length == 0) return;
+        EnsureTTooltipMeta(result);
+        if (_tTooltipType == null || _tLocalizableTextType == null) return;
+        for (int i = 0; i < extraLines.Length; i++)
+        {
+            if (string.IsNullOrEmpty(extraLines[i])) continue;
+            if (ContainsTooltipEntryText(result, extraLines[i])) continue;
+            object entryObj = CreateTTooltip(extraLines[i], tooltipTypeEnum);
+            if (entryObj != null) result.Add(entryObj);
+        }
     }
 
     private static string FormatVersionBadgeToken(string rawBadge)
@@ -3702,9 +3950,12 @@ internal sealed class LocalizationOverlayModule : IBuiltInPatchModule, ILocaliza
 
                     if (!string.IsNullOrEmpty(c.InstanceId))
                     {
+                        // 携带 InstanceId 的实例级覆写（灵魂缝合/镜像反转/动态步骤/实例级绑定）严格只写入 InstanceId 桶，
+                        // 严禁落入 CustomCardId 或 TemplateId 桶，彻底杜绝同模板未改造副本被串名/串词条污染。
                         anyInst = true;
                         byInst ??= new Dictionary<string, List<CardTextOverride>>(StringComparer.OrdinalIgnoreCase);
                         AddToBucket(byInst, c.InstanceId, c);
+                        continue;
                     }
                     if (!string.IsNullOrEmpty(c.CustomCardId))
                     {

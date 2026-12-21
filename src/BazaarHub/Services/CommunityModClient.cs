@@ -534,7 +534,14 @@ public sealed class CommunityModClient : IDisposable
                 AutoEquipAllFoilSkins: GetBool(root, "autoEquipAllFoilSkins"),
                 TotalFoilCardSkins: GetInt(root, "totalFoilCardSkins"),
                 OwnedFoilCardSkins: GetInt(root, "ownedFoilCardSkins"));
-            return (true, state, unlockAll ? "已开启一键解锁全闪卡" : "已关闭全闪卡批量解锁");
+            string statusMsg = (state.UnlockAllFoilCardSkins, state.AutoEquipAllFoilSkins) switch
+            {
+                (true, true) => "已开启全部闪卡解锁并自动装备",
+                (true, false) => "已解锁全部闪卡（未自动装备，可前往藏品手动挑选）",
+                (false, true) => "已开启自动装备已拥有闪卡",
+                _ => "已关闭全闪卡批量开关（保留原有开箱记录）",
+            };
+            return (true, state, statusMsg);
         }
         catch (Exception ex)
         {

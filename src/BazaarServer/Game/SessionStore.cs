@@ -193,9 +193,16 @@ public sealed class Session
     /// <summary>当 DELETE /sessions 遭遇在途慢命令短超时未能即时抢锁时置位，交由持锁命令收尾时原地落盘并安全摘除，杜绝 60s 堵死与双活脑裂。</summary>
     private int _detachRequested;
 
+    /// <summary>当同账号重连（POST /sessions）或主动投降（POST /runs/active/concede）强行接管旧会话时置位，用于 POST /commands Fencing 阻断旧慢命令覆盖新状态。</summary>
+    private int _superseded;
+
     public bool IsDetachRequested => Volatile.Read(ref _detachRequested) != 0;
 
     public void MarkDetachRequested() => Interlocked.Exchange(ref _detachRequested, 1);
+
+    public bool IsSuperseded => Volatile.Read(ref _superseded) != 0;
+
+    public void MarkSuperseded() => Interlocked.Exchange(ref _superseded, 1);
 
     /// <summary>有界命令日志（上限 64 条环形缓冲），用于回放与差分测试。</summary>
     public BoundedCommandLog CommandLog { get; } = new(MaxCommandLogEntries);
@@ -218,14 +225,16 @@ public sealed class SessionStore
     /// <summary>会话被驱逐或替换时触发（用于同步清理 RidCaches、SessionRegistry、观战录制器，杜绝内存泄漏）。</summary>
     public event Action<Session>? SessionEvicted;
 
-    public Session Create(string accountId, string username, InitializeRunCommand init)
+    public Session Create(string accountId, string username, InitializeRunCommand init, string? existingRunId = null)
     {
         var session = new Session
         {
             Sid = "sid_" + Guid.NewGuid().ToString("N"),
             AccountId = accountId,
             Username = username,
-            RunId = "run_" + Guid.NewGuid().ToString("N")[..12],
+            RunId = !string.IsNullOrWhiteSpace(existingRunId)
+                ? existingRunId
+                : "run_" + Guid.NewGuid().ToString("N")[..12],
             PlayMode = init.PlayMode,
             Hero = init.SelectedHero,
             TournamentSessionId = init.TournamentSessionId,
@@ -250,11 +259,12 @@ public sealed class SessionStore
                     return session.Sid;
                 });
 
-            // 同一账号重复/并发开局：原子摘除被替换的旧会话并触发 SessionEvicted（严禁直接 Dispose(Gate)，防止并发 /commands 触发 P1-1 ObjectDisposedException！）
+            // 同一账号重复/并发开局：原子摘除被替换的旧会话并置位 Superseded Fencing（严禁直接 Dispose(Gate)，防止并发 /commands 触发 P1-1 ObjectDisposedException！）
             if (!string.IsNullOrEmpty(evictedSid)
                 && !string.Equals(evictedSid, session.Sid, StringComparison.Ordinal)
                 && _sessions.TryRemove(evictedSid, out var old))
             {
+                old.MarkSuperseded();
                 NotifySessionEvictedSafe(old);
             }
         }

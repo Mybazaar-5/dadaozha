@@ -173,5 +173,19 @@ internal sealed partial class Desktop
             stack.spacing = style12 == 4 ? 1 : style12 == 2 ? 8 : 5;
         }
         Show13();
+        if (sections13 != null && sections13[0])
+        {
+            var first = sections13[0];
+            first.Find("Caption")?.gameObject.SetActive(false);
+            var mesh = first.GetComponent<Graphic>();
+            if (mesh) mesh.enabled = false;
+            if (first.GetComponent<VerticalLayoutGroup>() is VerticalLayoutGroup firstLayout)
+                firstLayout.padding = new RectOffset(5, 5, 5, 4);
+            if (date5)
+            {
+                date5.fontSize = 17.5f;
+                date5.alignment = TextAlignmentOptions.Left;
+            }
+        }
     }
 }

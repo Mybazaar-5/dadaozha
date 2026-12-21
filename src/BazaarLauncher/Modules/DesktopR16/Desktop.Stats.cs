@@ -431,8 +431,8 @@ internal sealed partial class Desktop
                 if (c.name.StartsWith("Win_") && c.GetComponent<LayoutElement>() is LayoutElement le) le.flexibleWidth = charts ? 0 : 1;
             }
         }
-        cycle12.transform.parent.gameObject.SetActive(!charts);
-        detail14.transform.parent.gameObject.SetActive(!charts);
+        cycle12.transform.parent.gameObject.SetActive(false);
+        detail14.transform.parent.gameObject.SetActive(false);
         graph12.SetActive(!charts && style12 == 3);
         totals11.SetActive(!charts);
         bool show = !charts && !string.IsNullOrEmpty(focus11.text);

@@ -226,7 +226,7 @@ public sealed class UpdateSyncPage : UserControl
         };
         _chkAutoEquipFoil = new GoldToggleChip
         {
-            Text = "自动装备已解锁闪卡",
+            Text = "自动装备已拥有闪卡",
             Checked = false,
             AutoSize = true,
             Anchor = AnchorStyles.Left,
@@ -235,23 +235,11 @@ public sealed class UpdateSyncPage : UserControl
         _chkUnlockAllFoil.CheckedChanged += (_, _) =>
         {
             if (_suppressFoilToggleEvents) return;
-            if (!_chkUnlockAllFoil.Checked && _chkAutoEquipFoil.Checked)
-            {
-                _suppressFoilToggleEvents = true;
-                _chkAutoEquipFoil.Checked = false;
-                _suppressFoilToggleEvents = false;
-            }
             FoilSkinsToggleRequested?.Invoke(_chkUnlockAllFoil.Checked, _chkAutoEquipFoil.Checked);
         };
         _chkAutoEquipFoil.CheckedChanged += (_, _) =>
         {
             if (_suppressFoilToggleEvents) return;
-            if (_chkAutoEquipFoil.Checked && !_chkUnlockAllFoil.Checked)
-            {
-                _suppressFoilToggleEvents = true;
-                _chkUnlockAllFoil.Checked = true;
-                _suppressFoilToggleEvents = false;
-            }
             FoilSkinsToggleRequested?.Invoke(_chkUnlockAllFoil.Checked, _chkAutoEquipFoil.Checked);
         };
 
@@ -881,7 +869,7 @@ public sealed class UpdateSyncPage : UserControl
                 _lblFoilStatus.Text = string.IsNullOrWhiteSpace(statusText)
                     ? $"{ownedInfo} · 局内可在 ESC → 设置 → 大盗扎同步切换"
                     : $"{statusText}（{ownedInfo}）";
-                _lblFoilStatus.ForeColor = state.UnlockAllFoilCardSkins ? HubTheme.GoldLight : HubTheme.TextSecondary;
+                _lblFoilStatus.ForeColor = (state.UnlockAllFoilCardSkins || state.AutoEquipAllFoilSkins) ? HubTheme.GoldLight : HubTheme.TextSecondary;
             }
             else if (!string.IsNullOrWhiteSpace(statusText))
             {

@@ -683,10 +683,10 @@ public static class ValueAndConditionEvaluator
             "TCardConditionalId" => EvaluateCardIdCondition(cond, card),
             "TCardConditionalAttribute" => EvaluateCardAttributeCondition(cond, card, ctx),
             "TCardConditionalTier" => ApplyNegation(
-                cond.Tiers != null && cond.Tiers.Contains(card.Tier.ToString(), StringComparer.OrdinalIgnoreCase),
+                cond.Tiers != null && cond.Tiers.Contains(TierToName(card.Tier), StringComparer.OrdinalIgnoreCase),
                 cond.IsNot),
             "TCardConditionalSize" => ApplyNegation(
-                cond.Sizes != null && cond.Sizes.Contains(card.EffectiveSize.ToString(), StringComparer.OrdinalIgnoreCase),
+                cond.Sizes != null && cond.Sizes.Contains(SizeToName(card.EffectiveSize), StringComparer.OrdinalIgnoreCase),
                 cond.IsNot),
             "TCardConditionalSizeComparison" => EvaluateSizeComparison(cond, card, ctx),
             "TCardConditionalType" => ApplyNegation(
@@ -837,7 +837,30 @@ public static class ValueAndConditionEvaluator
             : card.HasEnchantment(cond.Enchantment);
     }
 
+    private static string TierToName(CardTier tier) => tier switch
+    {
+        CardTier.Bronze => "Bronze",
+        CardTier.Silver => "Silver",
+        CardTier.Gold => "Gold",
+        CardTier.Diamond => "Diamond",
+        CardTier.Legendary => "Legendary",
+        _ => tier.ToString()
+    };
+
+    private static string SizeToName(CardSize size) => size switch
+    {
+        CardSize.Small => "Small",
+        CardSize.Medium => "Medium",
+        CardSize.Large => "Large",
+        _ => size.ToString()
+    };
+
+    private static readonly Func<CardInstance, bool> ComputeCanCritDelegate = ComputeCanCritUncached;
+
     private static bool EvaluateCanCrit(CardInstance card)
+        => card.GetCachedCanCrit(ComputeCanCritDelegate);
+
+    private static bool ComputeCanCritUncached(CardInstance card)
     {
         if (card.HasHiddenTag("CanCrit")) return true;
         if (!string.Equals(card.Template.Type, "Item", StringComparison.OrdinalIgnoreCase)) return false;

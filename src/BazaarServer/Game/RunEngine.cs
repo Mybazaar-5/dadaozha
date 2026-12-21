@@ -144,18 +144,19 @@ public sealed class RunEngine
             ModRuntimeContext = _modRuntimeContext,
             RunModContext = _runModContext,
             HistoricalCatalog = _modHost?.HistoricalCatalog,
+            OnHistoricalOverridesMutated = () => ApplyCurrentHistoricalOverridesInPlace(targetEvents: null),
             Rng = _rr,
         };
         if (_runModContext.ReplacementSetsById is { Count: > 0 } modRepSets)
             _shop.ConfigureModReplacementSets(modRepSets.Values.ToList());
         _stepEngine = new EncounterStepEngine(_run, _pool, _repo, _shop, _rr)
         {
-            OnHistoricalOverridesMutated = ApplyCurrentHistoricalOverridesInPlace,
+            OnHistoricalOverridesMutated = () => ApplyCurrentHistoricalOverridesInPlace(targetEvents: null),
         };
     }
 
     /// <summary>V4 按当前 RunState.CustomRules.HistoricalCardOverrides 刷新仓库并重绑全盘卡牌。</summary>
-    private void ApplyCurrentHistoricalOverridesInPlace()
+    private void ApplyCurrentHistoricalOverridesInPlace(List<IGameSimEvent>? targetEvents = null)
     {
         if (_modHost == null) return;
         var selection = BazaarCore.Mods.RunContentSelection.FromRules(_run.CustomRules);
@@ -165,11 +166,27 @@ public sealed class RunEngine
             _monsters,
             _archetypeIndex ?? CardArchetypeIndex.Build(_pool, _repo));
         ApplyRuntimeContentContext(newCtx);
-        HistoricalChaosService.RebindCardsForHistoricalOverrides(_run, _repo);
+        var tierChangedIds = new List<string>();
+        HistoricalChaosService.RebindCardsForHistoricalOverrides(_run, _repo, tierChangedIds);
+        if (targetEvents != null)
+        {
+            foreach (string changedId in tierChangedIds)
+            {
+                if (_run.Cards.TryGetValue(changedId, out var changedEntry) && changedEntry.Owner == ECombatantId.Player)
+                {
+                    targetEvents.Add(new GameSimEventCardUpgraded(changedEntry.InstanceId, changedEntry.Tier));
+                }
+            }
+            RecalculateAurasAndSyncBoard(targetEvents);
+        }
         _run.RefreshImmutableRulesSnapshot(GetEffectiveCustomMutators());
         _run.VisualBindingsRevision++;
         _needsTailStateSyncThisCommand = true;
     }
+
+    /// <summary>Bug D 升级回调重入守卫与衍生重复技能升阶待派发队列。</summary>
+    private int _nonFusionUpgradeDispatchDepth;
+    private readonly List<string> _pendingSpawnedUpgradeCardIds = new();
     /// <summary>P1-13：记录本局最近一次完赛通行证 XP 实际落盘的赛季 ID（用于隔离并发环境变量波动）。</summary>
     public int LastAwardedPassSeasonId { get; private set; } = 1;
 
@@ -228,13 +245,14 @@ public sealed class RunEngine
             ModRuntimeContext = _modRuntimeContext,
             RunModContext = _runModContext,
             HistoricalCatalog = _modHost?.HistoricalCatalog,
+            OnHistoricalOverridesMutated = () => ApplyCurrentHistoricalOverridesInPlace(targetEvents: null),
             Rng = _rr,
         };
         if (_runModContext?.ReplacementSetsById is { Count: > 0 } modRepSets)
             _shop.ConfigureModReplacementSets(modRepSets.Values.ToList());
         _stepEngine = new EncounterStepEngine(run, pool, repo, _shop, _rr)
         {
-            OnHistoricalOverridesMutated = ApplyCurrentHistoricalOverridesInPlace,
+            OnHistoricalOverridesMutated = () => ApplyCurrentHistoricalOverridesInPlace(targetEvents: null),
         };
         _runEnded = run.State is ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown;
         // P1-37：以 RunState.StartSelectionDone 为权威值；仅对未设置该标志但已越过 Day1/Hour1/Starter 的兼容旧构造补推断，
@@ -2120,7 +2138,9 @@ public sealed class RunEngine
             if (_run.State == ERunState.Loot)
                 _shop.ConsumeMonsterLootSelection(card);
 
-            ETier nextTier = fuseTarget.Tier + 1;
+            ETier nextTier = CanCardUpgrade(fuseTarget, out var computedNextTier)
+                ? computedNextTier
+                : fuseTarget.Tier + 1;
             // D1-P2-04 & Layer 1B 唯一收口：按有效附魔槽位上限合并双方永久附魔，按完整内容键变化判定递增 VisualBindingsRevision
             EnsureCoreCard(fuseTarget);
             var fuseEnchResult = EnchantmentConvergenceHub.MergeOnFusion(_run, fuseTarget, card);
@@ -4215,9 +4235,15 @@ public sealed class RunEngine
             }
         }
 
-        // 先对 EncounterStepEngine 的变形/发卡执行单真值网格校验并校准事件坐标，再重算局外光环
+        // 先对 EncounterStepEngine 的变形/发卡执行单真值网格校验并校准事件坐标，
+        // 再统一派发本步骤内全部非融合升阶触发器（Bug D：如绝境守赢 Fate's Legacy / B1&B2 / 奇境批量升阶触发 Chum 产食人鱼），
+        // 随后重算局外光环并交由后文拆包守卫安全隔离 CardSpawned 与 CardDealt。
         ReconcileAndVerifyBoardInvariants("EncounterStep", o.DirtyCardIds, o.Events, preStepPlacements);
         ReconcileTransformedEventPlacements(o.Events);
+        if (stepResult.UpgradedCardIds.Count > 0)
+        {
+            DispatchNonFusionCardUpgrades(stepResult.UpgradedCardIds, o.Events, o.DirtyCardIds);
+        }
         RecalculateAurasAndSyncBoard(o.Events);
         ReconcileAndVerifyBoardInvariants("EncounterStepPostAura", o.DirtyCardIds, o.Events);
         SyncShelfEntriesDiff(o.Events);
@@ -4823,12 +4849,84 @@ public sealed class RunEngine
 
         _run.DailyRerollSequence++;
 
+        // Bug H（航空站 Aerodrome 等非商品遭遇刷新防残卡）：
+        // 常规商店靠客户端 BoardStatePresentation 可视脚本在 OnCardDisposed 回收 Item/Skill；
+        // 但航空站等刷新 EventEncounter/EncounterStep 的遭遇没有商人呈现脚本，且原版 ProcessPendingRemovalBeforeChoiceLayout 仅在 ChoiceState 生效、
+        // CleanupVisibleCardsMissingFromEntities 又要求本帧含 StateTransitioned 才冲刷 CardsPendingRemoval。
+        // 因此对含非商品（非 Item/Skill）候选卡的刷新统一拆成两帧独立 NetMessageGameSim：
+        //   Frame 1 (PreSplitGameSim)：旧卡 CardDisposed + StateTransitioned(Encounter, encId)（不含新卡）→ 触发客户端同步清掉旧卡控制器；
+        //   Frame 2 (SecondaryGameSimEvents)：新卡 CardDealt + RerollCostChanged → 零残留居中落位，且不附带破坏性 GameStateSync。
+        bool hadNonGoodsShelfCard = _run.SelectionSet.Any(id =>
+            !string.Equals(id, _run.ActiveEncounterCardInstanceId, StringComparison.Ordinal)
+            && _run.Cards.TryGetValue(id, out var ce)
+            && ce.Type is not (ECardType.Item or ECardType.Skill));
+
         var shelfEvents = DealEncounterShelfPreservingActiveEncounter(
             encId,
             isReroll: true,
             playerState: BuildCorePlayerFromRun(),
             ownedMaxTiers: _run.GetOwnedMaxTiers());
         NormalizeChildStepTransitionEvents(shelfEvents, encId);
+
+        bool dealtNonGoodsShelfCard = _run.SelectionSet.Any(id =>
+            !string.Equals(id, _run.ActiveEncounterCardInstanceId, StringComparison.Ordinal)
+            && _run.Cards.TryGetValue(id, out var ce)
+            && ce.Type is not (ECardType.Item or ECardType.Skill));
+
+        if (hadNonGoodsShelfCard || dealtNonGoodsShelfCard)
+        {
+            var dealtIds = new HashSet<string>(StringComparer.Ordinal);
+            var preEvents = new List<IGameSimEvent>(o.Events.Count + shelfEvents.Count + 1);
+            var dealEvents = new List<IGameSimEvent>(shelfEvents.Count + 2);
+            preEvents.AddRange(o.Events);
+            foreach (var ev in shelfEvents)
+            {
+                if (ev is GameSimEventCardDealt dl)
+                {
+                    if (!string.IsNullOrEmpty(dl.InstanceId))
+                        dealtIds.Add(dl.InstanceId);
+                    dealEvents.Add(ev);
+                }
+                else
+                {
+                    preEvents.Add(ev);
+                }
+            }
+
+            string effectiveClientEncId = ResolveClientTransitionEncounterId(encId) ?? encId;
+            if (!preEvents.Any(e => e is GameSimEventStateTransitioned st && st.ToState == ERunState.Encounter))
+            {
+                preEvents.Add(new GameSimEventStateTransitioned(ERunState.Encounter, effectiveClientEncId));
+            }
+
+            var savedSelectionSet = new List<string>(_run.SelectionSet);
+            var detachedDealtEntries = new List<(string Id, RunState.CardEntry Entry)>(dealtIds.Count);
+            try
+            {
+                _run.SelectionSet.RemoveAll(id => dealtIds.Contains(id));
+                foreach (string dId in dealtIds)
+                {
+                    if (_run.Cards.Remove(dId, out var entry))
+                        detachedDealtEntries.Add((dId, entry));
+                }
+
+                o.PreSplitGameSim = _run.BuildFullGameSim(preEvents);
+            }
+            finally
+            {
+                foreach (var (dId, entry) in detachedDealtEntries)
+                    _run.Cards[dId] = entry;
+                _run.SelectionSet.Clear();
+                _run.SelectionSet.AddRange(savedSelectionSet);
+            }
+
+            _run.SetRerollCost(_run.RerollCost, dealEvents, forceEmit: true);
+            TriggerOnEncounterCardsDealtOnly(encId, dealEvents);
+            o.Events.Clear();
+            o.SecondaryGameSimEvents = dealEvents;
+            return o;
+        }
+
         o.Events.AddRange(shelfEvents);
         // P2-14：OnReroll 统一走 SetRerollCost(forceEmit: true) 保证刷新后必带 RerollCostChanged 动画反馈
         _run.SetRerollCost(_run.RerollCost, o.Events, forceEmit: true);
@@ -7719,7 +7817,8 @@ public sealed class RunEngine
             events.Add(new GameSimEventRunDayChanged(_run.Day));
 
             // V4「版本乱战（version_chaos）」跨天全库历史版本大洗牌（20% 概率触发黄金怀旧日，严格跳过钉死与最右锚定卡）
-            ApplyDailyVersionChaosOnDayAdvance((int)_run.Day);
+            // Bug J：传入跨天事件流 events（CombatDespawnSim.Events），确保品阶被钳制的卡牌同帧发射 GameSimEventCardUpgraded 对齐客户端 CanFuse()
+            ApplyDailyVersionChaosOnDayAdvance((int)_run.Day, events);
 
             // 3) 先发放当日 Income 收入到 Gold（SA-07 + H2 黑市借贷 3 天免收入 + 复利金库每日 10% 利息封顶 15 金 + 大宗批发日计数重置）
             _run.HextechWholesaleDailyProcs = 0;
@@ -10258,6 +10357,69 @@ public sealed class RunEngine
 
         // 7. P1-17：消费 OutOfCombatBatchResult 中的 RerollRequests / DealtSelectionRequests / ExitSelectionRequested
         ConsumeOutOfCombatBatchRequests(batch, events);
+
+        // 8. Bug D：排空本批次内经 RegisterSpawnedCoreCard 重复技能升阶产生的非融合升阶触发器
+        if (_pendingSpawnedUpgradeCardIds.Count > 0 && _nonFusionUpgradeDispatchDepth == 0)
+        {
+            var queuedUpgrades = new List<string>(_pendingSpawnedUpgradeCardIds);
+            _pendingSpawnedUpgradeCardIds.Clear();
+            DispatchNonFusionCardUpgrades(queuedUpgrades, events, dirtyCardIds);
+        }
+    }
+
+    /// <summary>
+    /// Bug D 唯一非融合升阶触发器派发入口（覆盖绝境守赢 Fate's Legacy、B1&amp;B2、奇境批量升阶、重复技能升阶等全部非商店二合一升阶路径）：
+    /// 统一调用 <see cref="OutOfCombatController.OnCardUpgraded"/>（isFusion: false）并记账挑战进度，带最大重入深度保护杜绝循环升阶死循环。
+    /// </summary>
+    private void DispatchNonFusionCardUpgrades(
+        IEnumerable<string> upgradedCardIds,
+        List<IGameSimEvent> events,
+        HashSet<string>? dirtyCardIds = null)
+    {
+        if (_nonFusionUpgradeDispatchDepth >= 4)
+            return;
+
+        var uniqueIds = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string id in upgradedCardIds)
+        {
+            if (!string.IsNullOrWhiteSpace(id) && seen.Add(id))
+                uniqueIds.Add(id);
+        }
+        if (uniqueIds.Count == 0)
+            return;
+
+        _nonFusionUpgradeDispatchDepth++;
+        try
+        {
+            foreach (string id in uniqueIds)
+            {
+                if (!_run.Cards.TryGetValue(id, out var entry) ||
+                    entry.Owner != ECombatantId.Player ||
+                    entry.CoreCard == null)
+                {
+                    continue;
+                }
+
+                var selCards = CollectSelectionCoreCards();
+                var p1Upg = BuildCorePlayerFromRun();
+                var upgBatch = OutOfCombatController.OnCardUpgraded(
+                    p1Upg,
+                    entry.CoreCard,
+                    _repo,
+                    _rng,
+                    isFusion: false,
+                    currentEncounterId: _run.CurrentEncounterId,
+                    activeEncounterCard: _run.CurrentEncounterCoreCard,
+                    selectionCards: selCards);
+                ApplyOutOfCombatBatchWithDirty(p1Upg, upgBatch, events, syncBoardDiffs: true, dirtyCardIds: dirtyCardIds);
+                RecordChallengeForCard("TTriggerOnCardUpgraded", entry, isFusion: false);
+            }
+        }
+        finally
+        {
+            _nonFusionUpgradeDispatchDepth--;
+        }
     }
 
     /// <summary>
@@ -10693,6 +10855,8 @@ public sealed class RunEngine
                 {
                     UpgradeCardEntryToTier(existingSkill, nextTier, dirtyCardIds: null, uiRefreshEvents: events);
                     events.Add(new GameSimEventCardUpgraded(existingSkill.InstanceId, nextTier));
+                    if (emitSpawnEvent)
+                        _pendingSpawnedUpgradeCardIds.Add(existingSkill.InstanceId);
                 }
                 return null;
             }
@@ -12240,11 +12404,11 @@ public sealed class RunEngine
         }
 
         // Day 1 首日洗牌（若历史图鉴已加载）
-        ApplyDailyVersionChaosOnDayAdvance(day: 1);
+        ApplyDailyVersionChaosOnDayAdvance(day: 1, events: events);
     }
 
     /// <summary>V4「版本乱战（version_chaos）」每日历史版本大洗牌与全盘重绑。</summary>
-    private void ApplyDailyVersionChaosOnDayAdvance(int day)
+    private void ApplyDailyVersionChaosOnDayAdvance(int day, List<IGameSimEvent>? events = null)
     {
         if (!_run.CustomRules.HasMutator(MutatorCatalog.VersionChaos))
             return;
@@ -12262,7 +12426,7 @@ public sealed class RunEngine
         _run.CustomRules.HistoricalCardOverrides = nextOverrides.Count > 0 ? nextOverrides : null;
         _run.IsGoldenNostalgiaDay = isGoldenNostalgiaDay;
         _run.DailyVersionChaosSummaryZh = summaryZh;
-        ApplyCurrentHistoricalOverridesInPlace();
+        ApplyCurrentHistoricalOverridesInPlace(targetEvents: events);
     }
 
     /// <summary>V4 奇境一 H4 试用故障模块映射为本场终局战 CombatModifiers。</summary>
@@ -15045,7 +15209,7 @@ public sealed class RunEngine
                 ? _accounts.GetFoilSkinPreferences(acc)
                 : new AccountStore.FoilSkinPreferencesSnapshot(acc.UnlockAllFoilCardSkins, acc.AutoEquipAllFoilSkins);
             List<string> cardSkins;
-            if (foilPrefs.UnlockAllFoilCardSkins && foilPrefs.AutoEquipAllFoilSkins && _accounts != null)
+            if (foilPrefs.AutoEquipAllFoilSkins && _accounts != null)
             {
                 cardSkins = TempoNetEndpoints
                     .ResolveEffectiveHeroCardSkinIds(acc, _accounts, sharedLoadout?.CardSkinIds, _repo)

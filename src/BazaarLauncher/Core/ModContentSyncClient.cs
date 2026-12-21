@@ -2493,10 +2493,15 @@ internal sealed partial class ModContentSyncClient
             ?? (!string.IsNullOrWhiteSpace(resolvedTemplateId)
                 && string.Equals(customId, resolvedTemplateId, StringComparison.OrdinalIgnoreCase));
         bool isStandaloneUuidV5 = IsRfc4122UuidV5(resolvedTemplateId);
+        bool instanceOnly = (bool?)(bo["instanceOnly"] ?? bo["InstanceOnly"]) ?? false;
+        // 严格实例隔离：显式 instanceOnly 或来自 active-bindings 且携带 InstanceId 的动态实例覆写（如灵魂缝合/左右反转/动态步骤），
+        // 绝不允许写入 TemplateId 桶，避免同模板其他未改造副本被串名/串词条/串翻转污染（模板级覆写已由 templateCatalog 独立提供）。
+        bool isInstanceScopedBinding = instanceOnly || (isActiveBinding && !string.IsNullOrWhiteSpace(instanceId));
 
         // 零借壳直连模板桶：所有显式 standaloneTemplateId / RFC 4122 UUIDv5 独立自定义卡/技能/事件以及原位 Patch 均直接进入 TemplateId 桶；
-        // 仅在极端兼容老服下发非 UUIDv5 原版底壳 GUID 且非原位 Patch 时才限制为实例级绑定，绝不误污染原版卡。
-        bool allowTemplateBucket = !string.IsNullOrWhiteSpace(resolvedTemplateId)
+        // 仅在极端兼容老服下发非 UUIDv5 原版底壳 GUID 且非原位 Patch，或当前条目为严格实例级绑定时禁止落入 TemplateId 桶。
+        bool allowTemplateBucket = !isInstanceScopedBinding
+            && !string.IsNullOrWhiteSpace(resolvedTemplateId)
             && (!string.IsNullOrEmpty(explicitStandaloneId)
                 || isStandaloneUuidV5
                 || isPatchOverride

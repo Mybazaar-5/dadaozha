@@ -199,6 +199,10 @@ public static class AuraEngine
         public bool WritesTempoCost;
         public bool WritesAmmoMax;
 
+        public const byte StatusMaskGeneric = 1 << 0;
+        public const byte StatusMaskFlying = 1 << 1;
+        public const byte StatusMaskHeatedChilled = 1 << 2;
+
         // 保守读集摘要
         public string[] ReadSelfOnlyCardAttrs = Array.Empty<string>();
         public string[] ReadGlobalCardAttrs = Array.Empty<string>();
@@ -207,6 +211,7 @@ public static class AuraEngine
         public bool ReadsAnyTag;
         public string[] ReadTagNames = Array.Empty<string>();
         public bool ReadsCardStatus;
+        public byte StatusReadMask;
         public bool ReadsCardAmmo;
         public bool ReadsSandstorm;
         public bool ReadsTimeOrRandom;
@@ -216,7 +221,446 @@ public static class AuraEngine
         public bool ReadsUnknown;
     }
 
-    private readonly struct ActiveAuraEntry
+    /// <summary>
+    /// 战斗外部输入版本号追踪器（由 CombatSimulator 维护并在各 Mark*Dirty / 强制重算处 O(1) 递增），
+    /// 配合 <see cref="CombatAuraPlanCache"/> 实现精确按光环读集判定变动、零清理早退与增量选择性重算。
+    /// </summary>
+    internal sealed class CombatAuraInputVersions
+    {
+        public int ForceFullReevalVersion;
+        public int OutputAttrSchemaVersion;
+        public int TinyVersion;
+        public int AmmoVersion;
+        public bool HasExternalCardWriters;
+
+        private readonly Dictionary<string, int> _cardAttrVersions = new(StringComparer.OrdinalIgnoreCase);
+
+        public void BumpForceFullReeval() => ForceFullReevalVersion++;
+        public void BumpOutputAttrSchema() => OutputAttrSchemaVersion++;
+        public void BumpTiny() => TinyVersion++;
+        public void BumpAmmo() => AmmoVersion++;
+
+        public void BumpCardAttr(string? attr)
+        {
+            if (string.IsNullOrEmpty(attr)) return;
+            BumpOne(attr);
+            if (attr.Equals("Value", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("SellPrice", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("BuyPrice", StringComparison.OrdinalIgnoreCase))
+            {
+                BumpOne("Value");
+                BumpOne("SellPrice");
+                BumpOne("BuyPrice");
+            }
+            else if (attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("PercentCooldownReduction", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase))
+            {
+                BumpOne("CooldownMax");
+                BumpOne("Cooldown");
+                BumpOne("FlatCooldownReduction");
+                BumpOne("PercentCooldownReduction");
+                BumpOne("CooldownDisabled");
+                if (attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+                    || attr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase))
+                {
+                    BumpOne("__HasCooldown");
+                }
+            }
+            else if (attr.Equals("TempoCost", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("FlatTempoCostReduction", StringComparison.OrdinalIgnoreCase)
+                || attr.Equals("PercentTempoCostReduction", StringComparison.OrdinalIgnoreCase))
+            {
+                BumpOne("TempoCost");
+                BumpOne("FlatTempoCostReduction");
+                BumpOne("PercentTempoCostReduction");
+            }
+        }
+
+        private void BumpOne(string attr)
+            => _cardAttrVersions[attr] = _cardAttrVersions.GetValueOrDefault(attr, 0) + 1;
+
+        public int GetCardAttrVersion(string attr)
+            => _cardAttrVersions.GetValueOrDefault(attr, 0);
+    }
+
+    /// <summary>单条动态 Tier 0 / Tier 1 光环的精确输入索引与输出记忆槽。</summary>
+    internal sealed class MemoizedAuraSlot
+    {
+        public int[] PlayerAttrIndices = Array.Empty<int>();
+        public int[] GlobalCardAttrIndices = Array.Empty<int>();
+        public byte StatusReadMask;
+        public bool ReadsAmmo;
+        public bool ReadsSandstorm;
+        public bool RequireExistingOutputAttr;
+        public bool ReadsSelfOnly;
+        public bool NeverMemoize;
+        public int LastSourceNonAuraVersion;
+        public bool HasOutput;
+        public readonly AuraStagingBuffer Output = new();
+        public readonly List<(CardInstance Target, CardInstance Source)> FlyingGranters = new(2);
+        public readonly List<AuraEffectTargetsSnapshot> CachedSnapshots = new(2);
+
+        public void Reset()
+        {
+            HasOutput = false;
+            Output.Clear();
+            FlyingGranters.Clear();
+            CachedSnapshots.Clear();
+        }
+    }
+
+    /// <summary>
+    /// 战斗级光环分层计划与增量记忆缓存（由 CombatSimulator 持有，仅在棋盘拓扑/标签/附魔/品质/任务变更时失效）：
+    /// 1) 避免同场战斗内 1000+ 次重算重复扫描 300+ 张技能卡与构建依赖分层；
+    /// 2) 对不依赖玩家属性/他卡属性/状态/弹药/随机/沙暴的纯静态 Tier 0 光环与独立静态标签光环，在源卡 NonAuraVersion 不变期间直接零求值回放；
+    /// 3) 对动态 Tier 0 / Tier 1 / Tier 2 光环建立精确输入读集记忆槽，若本轮无任何光环输出变更则直接零清理早退并跳过快照差量；
+    /// 4) 记录上一次实际写入过光环修饰的目标卡/玩家，用精准靶向清理取代全盘 320 卡扫描。
+    /// </summary>
+    internal sealed class CombatAuraPlanCache
+    {
+        public bool IsPlanBuilt;
+        public bool HasAnyCombatAura;
+        public bool AnyAuraWritesFlying;
+        public bool AnyAuraWritesAmmoMax;
+        public bool HasTagAuras;
+        public bool TagAurasDependOnAttrWrites;
+        public bool AnyTagAuraReadsTags;
+        public bool HasNonPureTagAuras;
+        public bool HasRandomOrRangeAura;
+        public bool AllTagAurasStatic;
+        public bool HasStaticRequireExistingOutputAttr;
+
+        public readonly List<ActiveAuraEntry> ActiveAuras = new(64);
+        public readonly List<ActiveAuraEntry> TagAuras = new(16);
+        public readonly List<ActiveAuraEntry> IndependentAuras = new(64);
+        public readonly List<ActiveAuraEntry> StaticIndependentAuras = new(64);
+        public readonly List<ActiveAuraEntry> DynamicIndependentAuras = new(32);
+        public readonly List<ActiveAuraEntry> OneHopAuras = new(32);
+        public readonly List<ActiveAuraEntry> CyclicAuras = new(16);
+
+        public bool StaticCacheValid;
+        public bool StaticCacheTrackedSnapshots;
+        public readonly AuraStagingBuffer CachedIndependentTags = new();
+        public readonly AuraStagingBuffer StaticFixedStaging = new();
+        public readonly List<AuraEffectTargetsSnapshot> StaticSnapshots = new(64);
+        public readonly List<(CardInstance Card, int ExpectedNonAuraVersion)> StaticWatchedSources = new(32);
+
+        // 增量输入版本索引表与记忆槽（仅在 !TagAurasDependOnAttrWrites && !HasNonPureTagAuras 时构建）
+        public bool HasFullIncrementalBaseline;
+        public bool LastCallTrackedSnapshots;
+        public int LastForceFullReevalVersion;
+        public int LastOutputAttrSchemaVersion;
+        public int LastTinyVersion;
+        public int LastAmmoVersion;
+        public bool LastSandstorm;
+        public ulong LastHasteSlowFreezeFp;
+        public ulong LastFlyingFp;
+        public ulong LastHeatedChilledFp;
+        public ulong LastAmmoFp;
+        public ulong LastExternalCardsNonAuraSum;
+
+        public readonly List<string> WatchedPlayerAttrs = new(16);
+        public double[] LastPostCommitP1PlayerVals = Array.Empty<double>();
+        public double[] LastPostCommitP2PlayerVals = Array.Empty<double>();
+        public double[] ScratchCurP1PlayerVals = Array.Empty<double>();
+        public double[] ScratchCurP2PlayerVals = Array.Empty<double>();
+        public bool[] ScratchChangedPlayerFlags = Array.Empty<bool>();
+
+        public readonly List<string> WatchedGlobalCardAttrs = new(16);
+        public int[] LastGlobalCardAttrVers = Array.Empty<int>();
+        public int[] ScratchCurGlobalCardAttrVers = Array.Empty<int>();
+        public bool[] ScratchChangedCardAttrFlags = Array.Empty<bool>();
+
+        public bool AnyDynamicReadsGenericStatus;
+        public bool AnyDynamicReadsFlying;
+        public bool AnyDynamicReadsHeatedChilled;
+        public bool AnyDynamicReadsAmmo;
+        public bool AnyDynamicReadsSandstorm;
+
+        public MemoizedAuraSlot[] DynamicTier0Slots = Array.Empty<MemoizedAuraSlot>();
+        public MemoizedAuraSlot[] OneHopSlots = Array.Empty<MemoizedAuraSlot>();
+
+        // Tier 2 聚合外部依赖与收敛结果缓存
+        public int[] Tier2PlayerAttrIndices = Array.Empty<int>();
+        public int[] Tier2GlobalCardAttrIndices = Array.Empty<int>();
+        public byte Tier2StatusReadMask;
+        public bool Tier2ReadsAmmo;
+        public bool Tier2ReadsSandstorm;
+        public bool Tier2RequireExistingOutputAttr;
+        public bool Tier2NeverMemoize;
+        public readonly List<(CardInstance Card, int ExpectedNonAuraVersion)> Tier2WatchedSources = new(16);
+        public readonly AuraStagingBuffer LastTier2Staging = new();
+        public readonly List<(CardInstance Target, CardInstance Source)> LastTier2FlyingGranters = new(4);
+        public readonly List<AuraEffectTargetsSnapshot> LastTier2Snapshots = new(16);
+
+        public bool HasRecordedAffectedTargets;
+        public readonly List<CardInstance> LastAffectedCards = new(32);
+        public readonly List<PlayerState> LastAffectedPlayers = new(2);
+        private readonly HashSet<CardInstance> _lastAffectedCardSet = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<PlayerState> _lastAffectedPlayerSet = new(ReferenceEqualityComparer.Instance);
+
+        public void InvalidateAll()
+        {
+            IsPlanBuilt = false;
+            StaticCacheValid = false;
+            HasFullIncrementalBaseline = false;
+            HasRecordedAffectedTargets = false;
+            ActiveAuras.Clear();
+            TagAuras.Clear();
+            IndependentAuras.Clear();
+            StaticIndependentAuras.Clear();
+            DynamicIndependentAuras.Clear();
+            OneHopAuras.Clear();
+            CyclicAuras.Clear();
+            CachedIndependentTags.Clear();
+            StaticFixedStaging.Clear();
+            StaticSnapshots.Clear();
+            StaticWatchedSources.Clear();
+            WatchedPlayerAttrs.Clear();
+            WatchedGlobalCardAttrs.Clear();
+            DynamicTier0Slots = Array.Empty<MemoizedAuraSlot>();
+            OneHopSlots = Array.Empty<MemoizedAuraSlot>();
+            Tier2WatchedSources.Clear();
+            LastTier2Staging.Clear();
+            LastTier2FlyingGranters.Clear();
+            LastTier2Snapshots.Clear();
+            LastAffectedCards.Clear();
+            LastAffectedPlayers.Clear();
+            _lastAffectedCardSet.Clear();
+            _lastAffectedPlayerSet.Clear();
+        }
+
+        public void InvalidateStaticStaging()
+        {
+            StaticCacheValid = false;
+            HasFullIncrementalBaseline = false;
+            CachedIndependentTags.Clear();
+            StaticFixedStaging.Clear();
+            StaticSnapshots.Clear();
+            StaticWatchedSources.Clear();
+        }
+
+        public void BuildIncrementalMetadata()
+        {
+            HasFullIncrementalBaseline = false;
+            WatchedPlayerAttrs.Clear();
+            WatchedGlobalCardAttrs.Clear();
+            AnyDynamicReadsGenericStatus = false;
+            AnyDynamicReadsFlying = false;
+            AnyDynamicReadsHeatedChilled = false;
+            AnyDynamicReadsAmmo = false;
+            AnyDynamicReadsSandstorm = false;
+            Tier2WatchedSources.Clear();
+            LastTier2Staging.Clear();
+            LastTier2FlyingGranters.Clear();
+            LastTier2Snapshots.Clear();
+
+            var pMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var gMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            int GetOrAddPlayerIdx(string raw)
+            {
+                string norm = PlayerState.NormalizeAttributeName(raw);
+                if (!pMap.TryGetValue(norm, out int idx))
+                {
+                    idx = WatchedPlayerAttrs.Count;
+                    WatchedPlayerAttrs.Add(norm);
+                    pMap[norm] = idx;
+                }
+                return idx;
+            }
+
+            int GetOrAddCardAttrIdx(string attr)
+            {
+                if (!gMap.TryGetValue(attr, out int idx))
+                {
+                    idx = WatchedGlobalCardAttrs.Count;
+                    WatchedGlobalCardAttrs.Add(attr);
+                    gMap[attr] = idx;
+                }
+                return idx;
+            }
+
+            MemoizedAuraSlot BuildSlot(in ActiveAuraEntry e)
+            {
+                var m = e.Meta;
+                var slot = new MemoizedAuraSlot
+                {
+                    StatusReadMask = m.StatusReadMask,
+                    ReadsAmmo = m.ReadsCardAmmo,
+                    ReadsSandstorm = m.ReadsSandstorm,
+                    RequireExistingOutputAttr = m.RequireExistingOutputAttr,
+                    ReadsSelfOnly = m.ReadSelfOnlyCardAttrs.Length > 0,
+                    NeverMemoize = m.ReadsUnknown || m.ReadsTimeOrRandom || m.HasExplicitRandomTarget,
+                };
+                if ((m.StatusReadMask & AuraCompiledMeta.StatusMaskGeneric) != 0) AnyDynamicReadsGenericStatus = true;
+                if ((m.StatusReadMask & AuraCompiledMeta.StatusMaskFlying) != 0) AnyDynamicReadsFlying = true;
+                if ((m.StatusReadMask & AuraCompiledMeta.StatusMaskHeatedChilled) != 0) AnyDynamicReadsHeatedChilled = true;
+                if (m.ReadsCardAmmo) AnyDynamicReadsAmmo = true;
+                if (m.ReadsSandstorm) AnyDynamicReadsSandstorm = true;
+
+                if (m.ReadPlayerAttrs.Length > 0)
+                {
+                    slot.PlayerAttrIndices = new int[m.ReadPlayerAttrs.Length];
+                    for (int k = 0; k < m.ReadPlayerAttrs.Length; k++)
+                        slot.PlayerAttrIndices[k] = GetOrAddPlayerIdx(m.ReadPlayerAttrs[k]);
+                }
+                if (m.ReadGlobalCardAttrs.Length > 0)
+                {
+                    slot.GlobalCardAttrIndices = new int[m.ReadGlobalCardAttrs.Length];
+                    for (int k = 0; k < m.ReadGlobalCardAttrs.Length; k++)
+                        slot.GlobalCardAttrIndices[k] = GetOrAddCardAttrIdx(m.ReadGlobalCardAttrs[k]);
+                }
+                return slot;
+            }
+
+            DynamicTier0Slots = new MemoizedAuraSlot[DynamicIndependentAuras.Count];
+            for (int i = 0; i < DynamicIndependentAuras.Count; i++)
+                DynamicTier0Slots[i] = BuildSlot(DynamicIndependentAuras[i]);
+
+            OneHopSlots = new MemoizedAuraSlot[OneHopAuras.Count];
+            for (int i = 0; i < OneHopAuras.Count; i++)
+                OneHopSlots[i] = BuildSlot(OneHopAuras[i]);
+
+            // 汇总 Tier 2 外部读依赖
+            var t2PSet = new HashSet<int>();
+            var t2GSet = new HashSet<int>();
+            var t2SeenSelf = new HashSet<CardInstance>(ReferenceEqualityComparer.Instance);
+            Tier2StatusReadMask = 0;
+            Tier2ReadsAmmo = false;
+            Tier2ReadsSandstorm = false;
+            Tier2RequireExistingOutputAttr = false;
+            Tier2NeverMemoize = false;
+            for (int i = 0; i < CyclicAuras.Count; i++)
+            {
+                var ce = CyclicAuras[i];
+                var m = ce.Meta;
+                Tier2StatusReadMask |= m.StatusReadMask;
+                if ((m.StatusReadMask & AuraCompiledMeta.StatusMaskGeneric) != 0) AnyDynamicReadsGenericStatus = true;
+                if ((m.StatusReadMask & AuraCompiledMeta.StatusMaskFlying) != 0) AnyDynamicReadsFlying = true;
+                if ((m.StatusReadMask & AuraCompiledMeta.StatusMaskHeatedChilled) != 0) AnyDynamicReadsHeatedChilled = true;
+                if (m.ReadsCardAmmo) { Tier2ReadsAmmo = true; AnyDynamicReadsAmmo = true; }
+                if (m.ReadsSandstorm) { Tier2ReadsSandstorm = true; AnyDynamicReadsSandstorm = true; }
+                if (m.RequireExistingOutputAttr) Tier2RequireExistingOutputAttr = true;
+                if (m.ReadsUnknown || m.ReadsTimeOrRandom || m.HasExplicitRandomTarget) Tier2NeverMemoize = true;
+                for (int k = 0; k < m.ReadPlayerAttrs.Length; k++)
+                    t2PSet.Add(GetOrAddPlayerIdx(m.ReadPlayerAttrs[k]));
+                for (int k = 0; k < m.ReadGlobalCardAttrs.Length; k++)
+                    t2GSet.Add(GetOrAddCardAttrIdx(m.ReadGlobalCardAttrs[k]));
+                if (m.ReadSelfOnlyCardAttrs.Length > 0 && t2SeenSelf.Add(ce.SourceCard))
+                    Tier2WatchedSources.Add((ce.SourceCard, ce.SourceCard.NonAuraVersion));
+            }
+            Tier2PlayerAttrIndices = t2PSet.Count > 0 ? t2PSet.ToArray() : Array.Empty<int>();
+            Tier2GlobalCardAttrIndices = t2GSet.Count > 0 ? t2GSet.ToArray() : Array.Empty<int>();
+
+            int pCount = WatchedPlayerAttrs.Count;
+            LastPostCommitP1PlayerVals = pCount > 0 ? new double[pCount] : Array.Empty<double>();
+            LastPostCommitP2PlayerVals = pCount > 0 ? new double[pCount] : Array.Empty<double>();
+            ScratchCurP1PlayerVals = pCount > 0 ? new double[pCount] : Array.Empty<double>();
+            ScratchCurP2PlayerVals = pCount > 0 ? new double[pCount] : Array.Empty<double>();
+            ScratchChangedPlayerFlags = pCount > 0 ? new bool[pCount] : Array.Empty<bool>();
+
+            int gCount = WatchedGlobalCardAttrs.Count;
+            LastGlobalCardAttrVers = gCount > 0 ? new int[gCount] : Array.Empty<int>();
+            ScratchCurGlobalCardAttrVers = gCount > 0 ? new int[gCount] : Array.Empty<int>();
+            ScratchChangedCardAttrFlags = gCount > 0 ? new bool[gCount] : Array.Empty<bool>();
+        }
+
+        public bool AreStaticWatchedSourcesUnchanged()
+        {
+            for (int i = 0; i < StaticWatchedSources.Count; i++)
+            {
+                var (card, expectedVer) = StaticWatchedSources[i];
+                if (card.NonAuraVersion != expectedVer)
+                    return false;
+            }
+            return true;
+        }
+
+        public bool AreTier2WatchedSourcesUnchanged()
+        {
+            for (int i = 0; i < Tier2WatchedSources.Count; i++)
+            {
+                var (card, expectedVer) = Tier2WatchedSources[i];
+                if (card.NonAuraVersion != expectedVer)
+                    return false;
+            }
+            return true;
+        }
+
+        public void RefreshTier2WatchedSources()
+        {
+            for (int i = 0; i < Tier2WatchedSources.Count; i++)
+            {
+                var card = Tier2WatchedSources[i].Card;
+                Tier2WatchedSources[i] = (card, card.NonAuraVersion);
+            }
+        }
+
+        public void ClearLastAffectedAuraModifiers()
+        {
+            for (int i = 0; i < LastAffectedCards.Count; i++)
+            {
+                var c = LastAffectedCards[i];
+                if (CardHasAppliedAura(c))
+                    c.ClearAuraModifiers();
+            }
+            for (int i = 0; i < LastAffectedPlayers.Count; i++)
+            {
+                var p = LastAffectedPlayers[i];
+                if (p.AuraAdd.Count > 0 || p.AuraAdditiveMult.Count > 0 || p.AuraMult.Count > 0)
+                    p.ClearAuraModifiers();
+            }
+        }
+
+        public void BeginRecordAffectedTargets()
+        {
+            LastAffectedCards.Clear();
+            LastAffectedPlayers.Clear();
+            _lastAffectedCardSet.Clear();
+            _lastAffectedPlayerSet.Clear();
+        }
+
+        public void RecordAffectedFromBuffer(AuraStagingBuffer? buf)
+        {
+            if (buf == null) return;
+            for (int i = 0; i < buf.CardAttrs.Count; i++)
+            {
+                var t = buf.CardAttrs[i].Target;
+                if (_lastAffectedCardSet.Add(t)) LastAffectedCards.Add(t);
+            }
+            for (int i = 0; i < buf.EnchCardAttrs.Count; i++)
+            {
+                var t = buf.EnchCardAttrs[i].Target;
+                if (_lastAffectedCardSet.Add(t)) LastAffectedCards.Add(t);
+            }
+            for (int i = 0; i < buf.CardTags.Count; i++)
+            {
+                var t = buf.CardTags[i].Target;
+                if (_lastAffectedCardSet.Add(t)) LastAffectedCards.Add(t);
+            }
+            for (int i = 0; i < buf.CardRemovedTags.Count; i++)
+            {
+                var t = buf.CardRemovedTags[i].Target;
+                if (_lastAffectedCardSet.Add(t)) LastAffectedCards.Add(t);
+            }
+            for (int i = 0; i < buf.PlayerAttrs.Count; i++)
+            {
+                var p = buf.PlayerAttrs[i].Target;
+                if (_lastAffectedPlayerSet.Add(p)) LastAffectedPlayers.Add(p);
+            }
+        }
+
+        public void EndRecordAffectedTargets()
+        {
+            HasRecordedAffectedTargets = true;
+        }
+    }
+
+    internal readonly struct ActiveAuraEntry
     {
         public readonly CardInstance SourceCard;
         public readonly AuraDefinition Aura;
@@ -306,6 +750,8 @@ public static class AuraEngine
         public readonly List<ActiveAuraEntry> CyclicSelfAuras = new(16);
         public readonly AuraStagingBuffer BeatCrossStaging = new();
         public readonly AuraStagingBuffer BeatSelfStaging = new();
+        public readonly AuraStagingBuffer SingleAuraProbe = new();
+        public readonly Dictionary<CardInstance, CardInstance> SingleAuraFlying = new(ReferenceEqualityComparer.Instance);
         public readonly List<CardInstance> SortedCandidates = new(16);
         public readonly List<string> TempIdList = new(16);
         public readonly HashSet<string> TempAttrSet = new(StringComparer.OrdinalIgnoreCase);
@@ -314,6 +760,7 @@ public static class AuraEngine
         public readonly Dictionary<(PlayerState Player, string Attr), (double NonCyclicVal, double BaseAdd, double BaseAddMult, double BaseMult)> CyclicPlayerBaselines = new(PlayerAttrComparer.Instance);
         public readonly HashSet<string> WrittenGlobalCardAttrs = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<(CardInstance Card, string Attr)> WrittenSelfCardAttrs = new(SelfCardAttrComparer.Instance);
+        public readonly HashSet<string> WrittenSelfAttrNames = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> WrittenPlayerAttrs = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> WrittenTagNames = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> TagWrittenTagNames = new(StringComparer.OrdinalIgnoreCase);
@@ -381,6 +828,8 @@ public static class AuraEngine
         s.CyclicSelfAuras.Clear();
         s.BeatCrossStaging.Clear();
         s.BeatSelfStaging.Clear();
+        s.SingleAuraProbe.Clear();
+        s.SingleAuraFlying.Clear();
         s.SortedCandidates.Clear();
         s.TempIdList.Clear();
         s.TempAttrSet.Clear();
@@ -389,6 +838,7 @@ public static class AuraEngine
         s.CyclicPlayerBaselines.Clear();
         s.WrittenGlobalCardAttrs.Clear();
         s.WrittenSelfCardAttrs.Clear();
+        s.WrittenSelfAttrNames.Clear();
         s.WrittenPlayerAttrs.Clear();
         s.WrittenTagNames.Clear();
         s.TagWrittenTagNames.Clear();
@@ -615,18 +1065,40 @@ public static class AuraEngine
 
         if (attr.Equals("Haste", StringComparison.OrdinalIgnoreCase)
             || attr.Equals("Slow", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Freeze", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Flying", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("Heated", StringComparison.OrdinalIgnoreCase)
+            || attr.Equals("Freeze", StringComparison.OrdinalIgnoreCase))
+        {
+            meta.ReadsCardStatus = true;
+            meta.StatusReadMask |= AuraCompiledMeta.StatusMaskGeneric;
+        }
+        else if (attr.Equals("Flying", StringComparison.OrdinalIgnoreCase))
+        {
+            meta.ReadsCardStatus = true;
+            meta.StatusReadMask |= AuraCompiledMeta.StatusMaskFlying;
+        }
+        else if (attr.Equals("Heated", StringComparison.OrdinalIgnoreCase)
             || attr.Equals("Chilled", StringComparison.OrdinalIgnoreCase))
         {
             meta.ReadsCardStatus = true;
+            meta.StatusReadMask |= AuraCompiledMeta.StatusMaskHeatedChilled;
         }
-        else if (attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase)
-            || attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase))
+        else if (attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase))
         {
+            // 仅当前剩余弹药 Ammo 随每次开火实时消耗；AmmoMax 由 ReadGlobalCardAttrs/ReadSelfOnlyCardAttrs 独立追踪，避免 Gunner 等 AmmoMax>0 光环每发误触发 Tier 2 重算
             meta.ReadsCardAmmo = true;
         }
+    }
+
+    private static bool IsZeroThresholdCooldownPresence(RuleNode node)
+    {
+        var op = node.ResolveComparisonOperator();
+        if (op is not ("GreaterThan" or "Equal" or "LessThanOrEqual" or "NotEqual"))
+            return false;
+        var cmpNode = node.GetComparisonValueNode(GameDatabaseLoader.JsonOptions);
+        if (cmpNode != null)
+            return string.Equals(cmpNode.Type, "TFixedValue", StringComparison.Ordinal)
+                && Math.Abs(cmpNode.GetFixedNumericValue() ?? 0.0) < 1e-9;
+        double? fixedCmp = node.GetFixedComparisonValue();
+        return fixedCmp.HasValue && Math.Abs(fixedCmp.Value) < 1e-9;
     }
 
     private static void ScanNodeReadDeps(
@@ -707,7 +1179,19 @@ public static class AuraEngine
             case "TCardConditionalAttribute":
             case "TCardConditionalHasAttribute":
             {
-                RecordCardAttrRead(node.ResolveCardAttributeName("Ammo", preferAttributeField: true), inSelfTarget, meta, selfCardAttrs, globalCardAttrs);
+                string condAttr = node.ResolveCardAttributeName("Ammo", preferAttributeField: true);
+                if (type == "TCardConditionalAttribute"
+                    && condAttr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+                    && IsZeroThresholdCooldownPresence(node))
+                {
+                    // CooldownMax > 0 / == 0 / <= 0 / != 0 存在性判断绝不受 PercentCooldownReduction/FlatCooldownReduction 翻转
+                    // （CardInstance.GetAttribute 对正冷却硬钳 >= floorMs > 0），仅追踪直接修改 CooldownMax/CooldownDisabled 的 "__HasCooldown"
+                    RecordCardAttrRead("__HasCooldown", inSelfTarget, meta, selfCardAttrs, globalCardAttrs);
+                }
+                else
+                {
+                    RecordCardAttrRead(condAttr, inSelfTarget, meta, selfCardAttrs, globalCardAttrs);
+                }
                 break;
             }
 
@@ -731,7 +1215,10 @@ public static class AuraEngine
                         readTagNames.Add(t);
                         addedAny = true;
                         if (t.Equals("Flying", StringComparison.OrdinalIgnoreCase))
+                        {
                             meta.ReadsCardStatus = true;
+                            meta.StatusReadMask |= AuraCompiledMeta.StatusMaskFlying;
+                        }
                     }
                 }
                 if (!addedAny)
@@ -758,6 +1245,7 @@ public static class AuraEngine
                         {
                             meta.ReadsCardTags = true;
                             meta.ReadsCardStatus = true;
+                            meta.StatusReadMask |= AuraCompiledMeta.StatusMaskFlying;
                             readTagNames.Add("Flying");
                         }
                     }
@@ -776,12 +1264,31 @@ public static class AuraEngine
 
             case "TCardConditionalState":
                 meta.ReadsCardStatus = true;
+                if (node.States == null || node.States.Count == 0)
+                {
+                    meta.StatusReadMask |= AuraCompiledMeta.StatusMaskGeneric
+                        | AuraCompiledMeta.StatusMaskFlying
+                        | AuraCompiledMeta.StatusMaskHeatedChilled;
+                }
+                else
+                {
+                    for (int si = 0; si < node.States.Count; si++)
+                    {
+                        var st = node.States[si];
+                        if (st.Equals("Flying", StringComparison.OrdinalIgnoreCase))
+                            meta.StatusReadMask |= AuraCompiledMeta.StatusMaskFlying;
+                        else if (st.Equals("Heated", StringComparison.OrdinalIgnoreCase)
+                            || st.Equals("Chilled", StringComparison.OrdinalIgnoreCase))
+                            meta.StatusReadMask |= AuraCompiledMeta.StatusMaskHeatedChilled;
+                        else
+                            meta.StatusReadMask |= AuraCompiledMeta.StatusMaskGeneric;
+                    }
+                }
                 break;
 
             case "TCardConditionalCanCrit":
-                // EvaluateCanCrit / 主动冷却判定涉及 CooldownMax 与 CooldownDisabled，保守登记以防冷却光环/动作改变可暴击资格
-                RecordCardAttrRead("CooldownMax", inSelfTarget, meta, selfCardAttrs, globalCardAttrs);
-                RecordCardAttrRead("CooldownDisabled", inSelfTarget, meta, selfCardAttrs, globalCardAttrs);
+                // EvaluateCanCrit 仅读 HasHiddenTag("CanCrit") / ActiveAbilities / 模板静态基础属性，不读光环或战中动态冷却层，
+                // 避免 37 条可暴击技能光环被冷却光环误拉入 Tier 2 循环与无效标脏。
                 break;
 
             case "TCardConditionalEnchantment":
@@ -932,7 +1439,7 @@ public static class AuraEngine
             prebuiltCardOwnerMap: null,
             auraRandomSeed, randomLockState, cyclicAuraState, allowCyclicStep);
 
-    /// <summary>内部热路径入口：允许 CombatSimulator 复用已构建的 O(1) 卡牌归属快表，避免每次重算重建字典。</summary>
+    /// <summary>内部热路径入口：允许 CombatSimulator 复用已构建的 O(1) 卡牌归属快表与战斗级光环分层计划缓存。</summary>
     internal static void RecalculateAurasWithOwnerMap(
         PlayerState p1,
         PlayerState? p2,
@@ -950,13 +1457,15 @@ public static class AuraEngine
         int? auraRandomSeed = null,
         AuraRandomLockState? randomLockState = null,
         CyclicAuraState? cyclicAuraState = null,
-        bool allowCyclicStep = true)
+        bool allowCyclicStep = true,
+        CombatAuraPlanCache? planCache = null,
+        CombatAuraInputVersions? inputVersions = null)
         => RecalculateAurasCore(
             p1, p2, scope, day, hour, repo, selectionCards,
             onFlyingTransition, onAuraSnapshot, externalAuraCards: null,
             currentEncounterId: null, timeMs, sandstormActive, rng, visitedEncounters: null,
             prebuiltCardOwnerMap,
-            auraRandomSeed, randomLockState, cyclicAuraState, allowCyclicStep);
+            auraRandomSeed, randomLockState, cyclicAuraState, allowCyclicStep, planCache, inputVersions);
 
     /// <summary>
     /// 战斗 50ms 主循环专用极轻入口：仅当存在活跃增长中的成环光环（左脚踩右脚）且本帧尚未步进时推进 1 轮，
@@ -980,7 +1489,7 @@ public static class AuraEngine
             onFlyingTransition, onAuraSnapshot, prebuiltCardOwnerMap: null,
             auraRandomSeed, randomLockState, cyclicAuraState);
 
-    /// <summary>内部热路径版本：供 CombatSimulator 复用 O(1) 卡牌归属快表。</summary>
+    /// <summary>内部热路径版本：供 CombatSimulator 复用 O(1) 卡牌归属快表与光环计划缓存。</summary>
     internal static bool StepCombatCyclicAurasIfGrowingWithOwnerMap(
         PlayerState p1,
         PlayerState? p2,
@@ -994,11 +1503,13 @@ public static class AuraEngine
         Dictionary<CardInstance, RuleExecutionContext.CardOwnerLocation>? prebuiltCardOwnerMap,
         int? auraRandomSeed = null,
         AuraRandomLockState? randomLockState = null,
-        CyclicAuraState? cyclicAuraState = null)
+        CyclicAuraState? cyclicAuraState = null,
+        CombatAuraPlanCache? planCache = null,
+        CombatAuraInputVersions? inputVersions = null)
         => StepCombatCyclicAurasIfGrowingCore(
             p1, p2, day, hour, repo, timeMs, sandstormActive,
             onFlyingTransition, onAuraSnapshot, prebuiltCardOwnerMap,
-            auraRandomSeed, randomLockState, cyclicAuraState);
+            auraRandomSeed, randomLockState, cyclicAuraState, planCache, inputVersions);
 
     private static bool StepCombatCyclicAurasIfGrowingCore(
         PlayerState p1,
@@ -1013,7 +1524,9 @@ public static class AuraEngine
         Dictionary<CardInstance, RuleExecutionContext.CardOwnerLocation>? prebuiltCardOwnerMap,
         int? auraRandomSeed,
         AuraRandomLockState? randomLockState,
-        CyclicAuraState? cyclicAuraState)
+        CyclicAuraState? cyclicAuraState,
+        CombatAuraPlanCache? planCache = null,
+        CombatAuraInputVersions? inputVersions = null)
     {
         var st = cyclicAuraState ?? p1.CyclicAuraRuntime;
         if (st == null || !st.HasActiveCycle || !st.IsActivelyGrowing || st.LastSteppedTimeMs >= timeMs)
@@ -1023,7 +1536,7 @@ public static class AuraEngine
             p1, p2, RuleScope.InCombat, day, hour, repo, selectionCards: null,
             onFlyingTransition, onAuraSnapshot, externalAuraCards: null,
             currentEncounterId: null, timeMs, sandstormActive, rng: null, visitedEncounters: null,
-            prebuiltCardOwnerMap, auraRandomSeed, randomLockState, st, allowCyclicStep: true);
+            prebuiltCardOwnerMap, auraRandomSeed, randomLockState, st, allowCyclicStep: true, planCache, inputVersions);
         return true;
     }
 
@@ -1047,13 +1560,17 @@ public static class AuraEngine
         int? auraRandomSeed = null,
         AuraRandomLockState? randomLockState = null,
         CyclicAuraState? cyclicAuraState = null,
-        bool allowCyclicStep = true)
+        bool allowCyclicStep = true,
+        CombatAuraPlanCache? planCache = null,
+        CombatAuraInputVersions? inputVersions = null)
     {
-        List<AuraEffectTargetsSnapshot>? finalSnapshots = onAuraSnapshot != null ? new List<AuraEffectTargetsSnapshot>() : null;
-        var transitions = RecalculateAurasInternal(
-            p1, p2, scope, day, hour, repo, selectionCards, finalSnapshots,
+        bool wantSnapshots = onAuraSnapshot != null;
+        List<AuraEffectTargetsSnapshot>? finalSnapshots = null;
+        var transitions = RecalculateAurasInternalImpl(
+            p1, p2, scope, day, hour, repo, selectionCards, wantSnapshots, ref finalSnapshots,
             externalAuraCards, currentEncounterId, timeMs, sandstormActive, rng, visitedEncounters,
-            prebuiltCardOwnerMap, auraRandomSeed, randomLockState, cyclicAuraState, allowCyclicStep);
+            prebuiltCardOwnerMap, auraRandomSeed, randomLockState, cyclicAuraState, allowCyclicStep, planCache, inputVersions,
+            out bool noOpUnchanged);
 
         if (scope == RuleScope.OutOfCombat)
         {
@@ -1063,10 +1580,11 @@ public static class AuraEngine
             {
                 finalSnapshots?.Clear();
                 // 补弹引发的同次操作二次刷新禁止再次推进成环光环，杜绝局外单次操作误踩 2 轮
-                var secondTransitions = RecalculateAurasInternal(
-                    p1, p2, scope, day, hour, repo, selectionCards, finalSnapshots,
+                var secondTransitions = RecalculateAurasInternalImpl(
+                    p1, p2, scope, day, hour, repo, selectionCards, wantSnapshots, ref finalSnapshots,
                     externalAuraCards, currentEncounterId, timeMs, sandstormActive, rng, visitedEncounters,
-                    prebuiltCardOwnerMap, auraRandomSeed, randomLockState, cyclicAuraState, allowCyclicStep: false);
+                    prebuiltCardOwnerMap, auraRandomSeed, randomLockState, cyclicAuraState, allowCyclicStep: false,
+                    planCache: null, inputVersions: null, out _);
                 if (secondTransitions.Count > 0)
                 {
                     if (transitions.Count == 0)
@@ -1077,7 +1595,7 @@ public static class AuraEngine
             }
         }
 
-        if (onAuraSnapshot != null)
+        if (onAuraSnapshot != null && !noOpUnchanged)
         {
             onAuraSnapshot(finalSnapshots ?? (IReadOnlyList<AuraEffectTargetsSnapshot>)Array.Empty<AuraEffectTargetsSnapshot>());
         }
@@ -1189,6 +1707,25 @@ public static class AuraEngine
         for (int i = 0; i < pes.Count; i++) map[pes[i]] = new(side, 4);
     }
 
+    private static bool IsStaticCacheEligible(in ActiveAuraEntry e, bool allowTagReads)
+    {
+        // ScanNodeReadDeps 已保守扫描全部 Prerequisites 子树，仅含纯拓扑/数量条件（如 TPrerequisiteCardCount）的前置在拓扑期内 100% 不变
+        var m = e.Meta;
+        if (m.ReadsUnknown || m.ReadsTimeOrRandom || m.HasExplicitRandomTarget
+            || m.ReadsSandstorm || m.ReadsCardStatus || m.ReadsCardAmmo
+            || m.PerTargetEval || m.WritesFlying)
+            return false;
+        if (m.ReadPlayerAttrs.Length > 0 || m.ReadGlobalCardAttrs.Length > 0)
+            return false;
+        if (m.ReadsCardTags && !allowTagReads)
+            return false;
+        // 若光环读取源卡自身属性且源卡具备战中可触发能力（如自增 Custom_* 计数器的技能或物品），
+        // 移入单槽记忆的 DynamicIndependentAuras，防止单卡计数自增击穿全盘静态 Tier 0 缓存
+        if (m.ReadSelfOnlyCardAttrs.Length > 0 && e.SourceCard.ActiveAbilities.Count > 0)
+            return false;
+        return true;
+    }
+
     internal static List<AuraFlyingTransition> RecalculateAurasInternal(
         PlayerState p1,
         PlayerState? p2,
@@ -1208,283 +1745,620 @@ public static class AuraEngine
         int? auraRandomSeed = null,
         AuraRandomLockState? randomLockState = null,
         CyclicAuraState? cyclicAuraState = null,
-        bool allowCyclicStep = true)
+        bool allowCyclicStep = true,
+        CombatAuraPlanCache? planCache = null,
+        CombatAuraInputVersions? inputVersions = null)
     {
+        return RecalculateAurasInternalImpl(
+            p1, p2, scope, day, hour, repo, selectionCards,
+            wantSnapshots: snapshotSink != null, ref snapshotSink,
+            externalAuraCards, currentEncounterId, timeMs, sandstormActive, rng, visitedEncounters,
+            prebuiltCardOwnerMap, auraRandomSeed, randomLockState, cyclicAuraState, allowCyclicStep,
+            planCache, inputVersions, out _);
+    }
+
+    private static List<AuraFlyingTransition> RecalculateAurasInternalImpl(
+        PlayerState p1,
+        PlayerState? p2,
+        RuleScope scope,
+        int day,
+        int hour,
+        GameDataRepository? repo,
+        IReadOnlyList<CardInstance>? selectionCards,
+        bool wantSnapshots,
+        ref List<AuraEffectTargetsSnapshot>? snapshotSink,
+        IReadOnlyList<CardInstance>? externalAuraCards,
+        string? currentEncounterId,
+        int timeMs,
+        bool? sandstormActive,
+        Random? rng,
+        IReadOnlyCollection<string>? visitedEncounters,
+        Dictionary<CardInstance, RuleExecutionContext.CardOwnerLocation>? prebuiltCardOwnerMap,
+        int? auraRandomSeed,
+        AuraRandomLockState? randomLockState,
+        CyclicAuraState? cyclicAuraState,
+        bool allowCyclicStep,
+        CombatAuraPlanCache? planCache,
+        CombatAuraInputVersions? inputVersions,
+        out bool noOpUnchanged)
+    {
+        noOpUnchanged = false;
         var perf = ActivePerfCounter;
         long perfStart = perf != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         if (perf != null) perf.RecalcCalls++;
 
-        bool hasExternalAura = externalAuraCards != null && ListHasActiveAura(externalAuraCards);
-        bool hasP1Aura = HasAnyActiveAura(p1) || hasExternalAura;
-        bool hasP2Aura = p2 != null && HasAnyActiveAura(p2);
-        bool p1HasPocketFoldOoc = scope == RuleScope.OutOfCombat && BazaarCore.Combat.HextechCombatEngine.SideHasPocketFoldSkill(p1);
-        bool p2HasPocketFoldOoc = scope == RuleScope.OutOfCombat && p2 != null && BazaarCore.Combat.HextechCombatEngine.SideHasPocketFoldSkill(p2);
-        bool p1HasHextechOoc = p1HasPocketFoldOoc || (scope == RuleScope.OutOfCombat && BazaarCore.Combat.HextechCombatEngine.SideHasOutOfCombatHextechAura(p1));
-        bool p2HasHextechOoc = p2HasPocketFoldOoc || (scope == RuleScope.OutOfCombat && p2 != null && BazaarCore.Combat.HextechCombatEngine.SideHasOutOfCombatHextechAura(p2));
-        bool hasSelectionSelfAura = scope == RuleScope.OutOfCombat
-            && selectionCards != null
-            && ListHasActiveSelfOutOfCombatAura(selectionCards);
+        bool hasSelectionCards = selectionCards != null && selectionCards.Count > 0;
+        bool isCombat = scope == RuleScope.InCombat;
+        bool usePlanCache = planCache != null && isCombat && !hasSelectionCards && externalAuraCards == null;
+        bool reuseBuiltPlan = usePlanCache && planCache!.IsPlanBuilt;
 
-        // 零光环且零残留修饰时直接早停，零分配
-        if (!hasP1Aura && !hasP2Aura && !p1HasHextechOoc && !p2HasHextechOoc && !hasSelectionSelfAura
-            && !HasAnyAppliedAuraModifiers(p1, p2, selectionCards)
-            && !(externalAuraCards != null && ListHasAppliedAura(externalAuraCards)))
+        if (reuseBuiltPlan && !planCache!.HasAnyCombatAura && !planCache.HasRecordedAffectedTargets)
         {
             (cyclicAuraState ?? p1.CyclicAuraRuntime)?.Reset();
             if (perf != null) perf.ElapsedStopwatchTicks += System.Diagnostics.Stopwatch.GetTimestamp() - perfStart;
             return EmptyFlyingTransitions;
         }
+
+        bool hasExternalAura = false;
+        bool hasP1Aura = false;
+        bool hasP2Aura = false;
+        bool p1HasPocketFoldOoc = false;
+        bool p2HasPocketFoldOoc = false;
+        bool p1HasHextechOoc = false;
+        bool p2HasHextechOoc = false;
+        bool hasSelectionSelfAura = false;
+
+        if (!reuseBuiltPlan)
+        {
+            hasExternalAura = externalAuraCards != null && ListHasActiveAura(externalAuraCards);
+            hasP1Aura = HasAnyActiveAura(p1) || hasExternalAura;
+            hasP2Aura = p2 != null && HasAnyActiveAura(p2);
+            p1HasPocketFoldOoc = scope == RuleScope.OutOfCombat && BazaarCore.Combat.HextechCombatEngine.SideHasPocketFoldSkill(p1);
+            p2HasPocketFoldOoc = scope == RuleScope.OutOfCombat && p2 != null && BazaarCore.Combat.HextechCombatEngine.SideHasPocketFoldSkill(p2);
+            p1HasHextechOoc = p1HasPocketFoldOoc || (scope == RuleScope.OutOfCombat && BazaarCore.Combat.HextechCombatEngine.SideHasOutOfCombatHextechAura(p1));
+            p2HasHextechOoc = p2HasPocketFoldOoc || (scope == RuleScope.OutOfCombat && p2 != null && BazaarCore.Combat.HextechCombatEngine.SideHasOutOfCombatHextechAura(p2));
+            hasSelectionSelfAura = scope == RuleScope.OutOfCombat
+                && selectionCards != null
+                && ListHasActiveSelfOutOfCombatAura(selectionCards);
+
+            // 零光环且零残留修饰时直接早停，零分配
+            if (!hasP1Aura && !hasP2Aura && !p1HasHextechOoc && !p2HasHextechOoc && !hasSelectionSelfAura
+                && !HasAnyAppliedAuraModifiers(p1, p2, selectionCards)
+                && !(externalAuraCards != null && ListHasAppliedAura(externalAuraCards)))
+            {
+                if (usePlanCache)
+                {
+                    planCache!.IsPlanBuilt = true;
+                    planCache.HasAnyCombatAura = false;
+                    planCache.HasRecordedAffectedTargets = false;
+                }
+                (cyclicAuraState ?? p1.CyclicAuraRuntime)?.Reset();
+                if (perf != null) perf.ElapsedStopwatchTicks += System.Diagnostics.Stopwatch.GetTimestamp() - perfStart;
+                return EmptyFlyingTransitions;
+            }
+        }
         if (perf != null) perf.NonEmptyRecalcCalls++;
+
+        // #2689 / Wave4：局外折叠空间（hex_p_pocket_fold）提前定位目标以便依赖分区识别 Tiny 写集
+        CardInstance? p1PocketFoldTarget = p1HasPocketFoldOoc
+            ? BazaarCore.Combat.HextechCombatEngine.FindPocketFoldTarget(p1)
+            : null;
+        CardInstance? p2PocketFoldTarget = p2HasPocketFoldOoc
+            ? BazaarCore.Combat.HextechCombatEngine.FindPocketFoldTarget(p2)
+            : null;
 
         var scratch = AcquireScratch(out bool pooled);
         try
         {
-            bool hasSelectionCards = selectionCards != null && selectionCards.Count > 0;
-            bool isCombat = scope == RuleScope.InCombat;
-            var activeAuras = scratch.ActiveAuras;
-            var tagAuras = scratch.TagAuras;
-            var nonTagAuras = scratch.NonTagAuras;
-            activeAuras.Clear();
-            tagAuras.Clear();
-            nonTagAuras.Clear();
+            List<ActiveAuraEntry> activeAuras;
+            List<ActiveAuraEntry> tagAuras;
+            List<ActiveAuraEntry> independentAuras;
+            List<ActiveAuraEntry> oneHopAuras;
+            List<ActiveAuraEntry> cyclicAuras;
+            bool anyTagAuraReadsTags;
+            bool anyAuraWritesFlying;
+            bool anyAuraWritesAmmoMax;
+            bool hasTagAuras;
+            bool tagAurasDependOnAttrWrites;
+            bool hasNonPureTagAuras;
+            bool hasRandomOrRangeAura;
 
-            var writtenGlobalCardAttrs = scratch.WrittenGlobalCardAttrs;
-            var writtenSelfCardAttrs = scratch.WrittenSelfCardAttrs;
-            var writtenPlayerAttrs = scratch.WrittenPlayerAttrs;
-            var writtenTagNames = scratch.WrittenTagNames;
-            var tagWrittenTagNames = scratch.TagWrittenTagNames;
-            writtenGlobalCardAttrs.Clear();
-            writtenSelfCardAttrs.Clear();
-            writtenPlayerAttrs.Clear();
-            writtenTagNames.Clear();
-            tagWrittenTagNames.Clear();
-            bool wroteAnyTag = false;
-            bool tagWroteAnyTag = false;
-            bool anyTagAuraReadsTags = false;
-            bool anyAuraWritesFlying = false;
-            bool anyAuraWritesAmmoMax = false;
-
-            void RecordWrites(CardInstance card, AuraCompiledMeta meta, bool isEnchAura, ref bool wAnyTag, ref bool wFlying, ref bool wAmmoMax)
+            if (reuseBuiltPlan)
             {
-                string? effectiveCardAttr = meta.ActionKind == AuraActionKind.CardModifyAttribute
-                    ? ResolveEffectiveCardModifyAttribute(card, meta, isEnchAura)
-                    : meta.WritesCardAttr;
-                bool redirectedCardAttr = !string.Equals(effectiveCardAttr, meta.WritesCardAttr, StringComparison.OrdinalIgnoreCase);
-
-                if (meta.WritesFlying) wFlying = true;
-                if (meta.WritesAmmoMax && !redirectedCardAttr) wAmmoMax = true;
-                if (meta.WritesAnyTag) wAnyTag = true;
-                var wTags = meta.WritesTagNames;
-                for (int t = 0; t < wTags.Length; t++)
-                    writtenTagNames.Add(wTags[t]);
-
-                if (effectiveCardAttr != null)
-                {
-                    if (meta.WritesSelfCardOnly)
-                    {
-                        writtenSelfCardAttrs.Add((card, effectiveCardAttr));
-                        if (!redirectedCardAttr && meta.WritesValueOrPrice)
-                        {
-                            writtenSelfCardAttrs.Add((card, "Value"));
-                            writtenSelfCardAttrs.Add((card, "SellPrice"));
-                            writtenSelfCardAttrs.Add((card, "BuyPrice"));
-                        }
-                        if (!redirectedCardAttr && meta.WritesCooldown)
-                        {
-                            writtenSelfCardAttrs.Add((card, "CooldownMax"));
-                            writtenSelfCardAttrs.Add((card, "Cooldown"));
-                            writtenSelfCardAttrs.Add((card, "FlatCooldownReduction"));
-                            writtenSelfCardAttrs.Add((card, "PercentCooldownReduction"));
-                            writtenSelfCardAttrs.Add((card, "CooldownDisabled"));
-                        }
-                        if (!redirectedCardAttr && meta.WritesTempoCost)
-                        {
-                            writtenSelfCardAttrs.Add((card, "TempoCost"));
-                            writtenSelfCardAttrs.Add((card, "FlatTempoCostReduction"));
-                            writtenSelfCardAttrs.Add((card, "PercentTempoCostReduction"));
-                        }
-                    }
-                    else
-                    {
-                        writtenGlobalCardAttrs.Add(effectiveCardAttr);
-                        if (!redirectedCardAttr && meta.WritesValueOrPrice)
-                        {
-                            writtenGlobalCardAttrs.Add("Value");
-                            writtenGlobalCardAttrs.Add("SellPrice");
-                            writtenGlobalCardAttrs.Add("BuyPrice");
-                        }
-                        if (!redirectedCardAttr && meta.WritesCooldown)
-                        {
-                            writtenGlobalCardAttrs.Add("CooldownMax");
-                            writtenGlobalCardAttrs.Add("Cooldown");
-                            writtenGlobalCardAttrs.Add("FlatCooldownReduction");
-                            writtenGlobalCardAttrs.Add("PercentCooldownReduction");
-                            writtenGlobalCardAttrs.Add("CooldownDisabled");
-                        }
-                        if (!redirectedCardAttr && meta.WritesTempoCost)
-                        {
-                            writtenGlobalCardAttrs.Add("TempoCost");
-                            writtenGlobalCardAttrs.Add("FlatTempoCostReduction");
-                            writtenGlobalCardAttrs.Add("PercentTempoCostReduction");
-                        }
-                    }
-                }
-                if (meta.WritesPlayerAttr != null)
-                {
-                    string pa = meta.WritesPlayerAttr;
-                    writtenPlayerAttrs.Add(pa);
-                    if (pa.Equals("HealthMax", StringComparison.OrdinalIgnoreCase))
-                    {
-                        writtenPlayerAttrs.Add("HealthMax");
-                        writtenPlayerAttrs.Add("Health");
-                        writtenPlayerAttrs.Add("MissingHealth");
-                        writtenPlayerAttrs.Add("HealthPercent");
-                    }
-                    else if (pa.Equals("Health", StringComparison.OrdinalIgnoreCase))
-                    {
-                        writtenPlayerAttrs.Add("Health");
-                        writtenPlayerAttrs.Add("MissingHealth");
-                        writtenPlayerAttrs.Add("HealthPercent");
-                    }
-                    else if (pa.Equals("Rage", StringComparison.OrdinalIgnoreCase)
-                        || pa.Equals("RageMax", StringComparison.OrdinalIgnoreCase))
-                    {
-                        writtenPlayerAttrs.Add("Rage");
-                        writtenPlayerAttrs.Add("RageMax");
-                        writtenPlayerAttrs.Add("Enraged");
-                        writtenPlayerAttrs.Add("EnragedDuration");
-                        writtenPlayerAttrs.Add("EnragedDurationMax");
-                    }
-                    else if (pa.Equals("Enraged", StringComparison.OrdinalIgnoreCase)
-                        || pa.Equals("EnragedDuration", StringComparison.OrdinalIgnoreCase)
-                        || pa.Equals("EnragedDurationMax", StringComparison.OrdinalIgnoreCase))
-                    {
-                        writtenPlayerAttrs.Add("Enraged");
-                        writtenPlayerAttrs.Add("EnragedDuration");
-                        writtenPlayerAttrs.Add("EnragedDurationMax");
-                    }
-                    else if (pa.Equals("TempoGainCooldownMax", StringComparison.OrdinalIgnoreCase)
-                        || pa.Equals("FlatTempoGainCooldownReduction", StringComparison.OrdinalIgnoreCase)
-                        || pa.Equals("PercentTempoGainCooldownReduction", StringComparison.OrdinalIgnoreCase))
-                    {
-                        writtenPlayerAttrs.Add("TempoGainCooldownMax");
-                        writtenPlayerAttrs.Add("FlatTempoGainCooldownReduction");
-                        writtenPlayerAttrs.Add("PercentTempoGainCooldownReduction");
-                    }
-                }
+                var pc = planCache!;
+                activeAuras = pc.ActiveAuras;
+                tagAuras = pc.TagAuras;
+                independentAuras = pc.IndependentAuras;
+                oneHopAuras = pc.OneHopAuras;
+                cyclicAuras = pc.CyclicAuras;
+                anyTagAuraReadsTags = pc.AnyTagAuraReadsTags;
+                anyAuraWritesFlying = pc.AnyAuraWritesFlying;
+                anyAuraWritesAmmoMax = pc.AnyAuraWritesAmmoMax;
+                hasTagAuras = pc.HasTagAuras;
+                tagAurasDependOnAttrWrites = pc.TagAurasDependOnAttrWrites;
+                hasNonPureTagAuras = pc.HasNonPureTagAuras;
+                hasRandomOrRangeAura = pc.HasRandomOrRangeAura;
             }
-
-            void AddCollectedAura(CardInstance card, AuraDefinition aura, AuraCompiledMeta meta, bool isP1, bool isEnchAura)
+            else
             {
-                var entry = new ActiveAuraEntry(card, aura, meta, isP1, isEnchAura);
-                activeAuras.Add(entry);
-                if (meta.IsPureTagMutation)
+                activeAuras = scratch.ActiveAuras;
+                tagAuras = scratch.TagAuras;
+                var nonTagAuras = scratch.NonTagAuras;
+                activeAuras.Clear();
+                tagAuras.Clear();
+                nonTagAuras.Clear();
+
+                var writtenGlobalCardAttrs = scratch.WrittenGlobalCardAttrs;
+                var writtenSelfCardAttrs = scratch.WrittenSelfCardAttrs;
+                var writtenSelfAttrNames = scratch.WrittenSelfAttrNames;
+                var writtenPlayerAttrs = scratch.WrittenPlayerAttrs;
+                var writtenTagNames = scratch.WrittenTagNames;
+                var tagWrittenTagNames = scratch.TagWrittenTagNames;
+                writtenGlobalCardAttrs.Clear();
+                writtenSelfCardAttrs.Clear();
+                writtenSelfAttrNames.Clear();
+                writtenPlayerAttrs.Clear();
+                writtenTagNames.Clear();
+                tagWrittenTagNames.Clear();
+                bool wroteAnyTag = false;
+                bool tagWroteAnyTag = false;
+                anyTagAuraReadsTags = false;
+                anyAuraWritesFlying = false;
+                anyAuraWritesAmmoMax = false;
+                hasNonPureTagAuras = false;
+                hasRandomOrRangeAura = false;
+
+                void RecordWrites(CardInstance card, AuraCompiledMeta meta, bool isEnchAura, ref bool wAnyTag, ref bool wFlying, ref bool wAmmoMax)
                 {
-                    tagAuras.Add(entry);
-                    if (meta.WritesAnyTag) tagWroteAnyTag = true;
-                    if (meta.ReadsCardTags) anyTagAuraReadsTags = true;
+                    string? effectiveCardAttr = meta.ActionKind == AuraActionKind.CardModifyAttribute
+                        ? ResolveEffectiveCardModifyAttribute(card, meta, isEnchAura)
+                        : meta.WritesCardAttr;
+                    bool redirectedCardAttr = !string.Equals(effectiveCardAttr, meta.WritesCardAttr, StringComparison.OrdinalIgnoreCase);
+
+                    if (meta.WritesFlying) wFlying = true;
+                    if (meta.WritesAmmoMax && !redirectedCardAttr) wAmmoMax = true;
+                    if (meta.WritesAnyTag) wAnyTag = true;
                     var wTags = meta.WritesTagNames;
                     for (int t = 0; t < wTags.Length; t++)
-                        tagWrittenTagNames.Add(wTags[t]);
-                }
-                else
-                {
-                    nonTagAuras.Add(entry);
-                    RecordWrites(card, meta, isEnchAura, ref wroteAnyTag, ref anyAuraWritesFlying, ref anyAuraWritesAmmoMax);
-                }
-            }
+                        writtenTagNames.Add(wTags[t]);
 
-            void CollectList(IReadOnlyList<CardInstance> cards, bool inHand, bool isP1)
-            {
-                for (int i = 0; i < cards.Count; i++)
-                {
-                    var card = cards[i];
-                    if (card.IsDestroyed || card.IsDisabled || card.ActiveAuras.Count == 0) continue;
-                    var auras = card.ActiveAuras;
-                    for (int j = 0; j < auras.Count; j++)
+                    if (effectiveCardAttr != null)
                     {
-                        var aura = auras[j];
-                        var meta = GetCompiledMeta(aura);
-                        if (isCombat ? !meta.WorksInCombat : !meta.WorksInOutOfCombat) continue;
-                        bool activeInOk = inHand
-                            ? meta.ActiveInHand
-                            : (isCombat ? meta.ActiveInStashCombat : meta.ActiveInStashOutOfCombat);
-                        if (!activeInOk) continue;
-                        if (meta.IsSelectionSetTarget && !hasSelectionCards) continue;
-
-                        bool isEnchAura = card.IsEnchantmentAura(aura);
-                        AddCollectedAura(card, aura, meta, isP1, isEnchAura);
+                        if (meta.WritesSelfCardOnly)
+                        {
+                            writtenSelfCardAttrs.Add((card, effectiveCardAttr));
+                            writtenSelfAttrNames.Add(effectiveCardAttr);
+                            if (!redirectedCardAttr && meta.WritesValueOrPrice)
+                            {
+                                writtenSelfCardAttrs.Add((card, "Value"));
+                                writtenSelfCardAttrs.Add((card, "SellPrice"));
+                                writtenSelfCardAttrs.Add((card, "BuyPrice"));
+                                writtenSelfAttrNames.Add("Value");
+                                writtenSelfAttrNames.Add("SellPrice");
+                                writtenSelfAttrNames.Add("BuyPrice");
+                            }
+                            if (!redirectedCardAttr && meta.WritesCooldown)
+                            {
+                                writtenSelfCardAttrs.Add((card, "CooldownMax"));
+                                writtenSelfCardAttrs.Add((card, "Cooldown"));
+                                writtenSelfCardAttrs.Add((card, "FlatCooldownReduction"));
+                                writtenSelfCardAttrs.Add((card, "PercentCooldownReduction"));
+                                writtenSelfCardAttrs.Add((card, "CooldownDisabled"));
+                                writtenSelfAttrNames.Add("CooldownMax");
+                                writtenSelfAttrNames.Add("Cooldown");
+                                writtenSelfAttrNames.Add("FlatCooldownReduction");
+                                writtenSelfAttrNames.Add("PercentCooldownReduction");
+                                writtenSelfAttrNames.Add("CooldownDisabled");
+                                if (effectiveCardAttr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+                                    || effectiveCardAttr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    writtenSelfCardAttrs.Add((card, "__HasCooldown"));
+                                    writtenSelfAttrNames.Add("__HasCooldown");
+                                }
+                            }
+                            if (!redirectedCardAttr && meta.WritesTempoCost)
+                            {
+                                writtenSelfCardAttrs.Add((card, "TempoCost"));
+                                writtenSelfCardAttrs.Add((card, "FlatTempoCostReduction"));
+                                writtenSelfCardAttrs.Add((card, "PercentTempoCostReduction"));
+                                writtenSelfAttrNames.Add("TempoCost");
+                                writtenSelfAttrNames.Add("FlatTempoCostReduction");
+                                writtenSelfAttrNames.Add("PercentTempoCostReduction");
+                            }
+                        }
+                        else
+                        {
+                            writtenGlobalCardAttrs.Add(effectiveCardAttr);
+                            if (!redirectedCardAttr && meta.WritesValueOrPrice)
+                            {
+                                writtenGlobalCardAttrs.Add("Value");
+                                writtenGlobalCardAttrs.Add("SellPrice");
+                                writtenGlobalCardAttrs.Add("BuyPrice");
+                            }
+                            if (!redirectedCardAttr && meta.WritesCooldown)
+                            {
+                                writtenGlobalCardAttrs.Add("CooldownMax");
+                                writtenGlobalCardAttrs.Add("Cooldown");
+                                writtenGlobalCardAttrs.Add("FlatCooldownReduction");
+                                writtenGlobalCardAttrs.Add("PercentCooldownReduction");
+                                writtenGlobalCardAttrs.Add("CooldownDisabled");
+                                if (effectiveCardAttr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+                                    || effectiveCardAttr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    writtenGlobalCardAttrs.Add("__HasCooldown");
+                                }
+                            }
+                            if (!redirectedCardAttr && meta.WritesTempoCost)
+                            {
+                                writtenGlobalCardAttrs.Add("TempoCost");
+                                writtenGlobalCardAttrs.Add("FlatTempoCostReduction");
+                                writtenGlobalCardAttrs.Add("PercentTempoCostReduction");
+                            }
+                        }
+                    }
+                    if (meta.WritesPlayerAttr != null)
+                    {
+                        string pa = meta.WritesPlayerAttr;
+                        writtenPlayerAttrs.Add(pa);
+                        if (pa.Equals("HealthMax", StringComparison.OrdinalIgnoreCase))
+                        {
+                            writtenPlayerAttrs.Add("HealthMax");
+                            writtenPlayerAttrs.Add("Health");
+                            writtenPlayerAttrs.Add("MissingHealth");
+                            writtenPlayerAttrs.Add("HealthPercent");
+                        }
+                        else if (pa.Equals("Health", StringComparison.OrdinalIgnoreCase))
+                        {
+                            writtenPlayerAttrs.Add("Health");
+                            writtenPlayerAttrs.Add("MissingHealth");
+                            writtenPlayerAttrs.Add("HealthPercent");
+                        }
+                        else if (pa.Equals("Rage", StringComparison.OrdinalIgnoreCase)
+                            || pa.Equals("RageMax", StringComparison.OrdinalIgnoreCase))
+                        {
+                            writtenPlayerAttrs.Add("Rage");
+                            writtenPlayerAttrs.Add("RageMax");
+                            writtenPlayerAttrs.Add("Enraged");
+                            writtenPlayerAttrs.Add("EnragedDuration");
+                            writtenPlayerAttrs.Add("EnragedDurationMax");
+                        }
+                        else if (pa.Equals("Enraged", StringComparison.OrdinalIgnoreCase)
+                            || pa.Equals("EnragedDuration", StringComparison.OrdinalIgnoreCase)
+                            || pa.Equals("EnragedDurationMax", StringComparison.OrdinalIgnoreCase))
+                        {
+                            writtenPlayerAttrs.Add("Enraged");
+                            writtenPlayerAttrs.Add("EnragedDuration");
+                            writtenPlayerAttrs.Add("EnragedDurationMax");
+                        }
+                        else if (pa.Equals("TempoGainCooldownMax", StringComparison.OrdinalIgnoreCase)
+                            || pa.Equals("FlatTempoGainCooldownReduction", StringComparison.OrdinalIgnoreCase)
+                            || pa.Equals("PercentTempoGainCooldownReduction", StringComparison.OrdinalIgnoreCase))
+                        {
+                            writtenPlayerAttrs.Add("TempoGainCooldownMax");
+                            writtenPlayerAttrs.Add("FlatTempoGainCooldownReduction");
+                            writtenPlayerAttrs.Add("PercentTempoGainCooldownReduction");
+                        }
                     }
                 }
-            }
 
-            if (hasP1Aura)
-            {
-                CollectList(p1.Hand.Cards, inHand: true, isP1: true);
-                CollectList(p1.Skills, inHand: true, isP1: true);
-                CollectList(p1.SocketEffects, inHand: true, isP1: true);
-                if (p1.PlayerEffects.Count > 0)
-                    CollectList(p1.PlayerEffects, inHand: true, isP1: true);
-                CollectList(p1.Stash.Cards, inHand: false, isP1: true);
-
-                if (hasExternalAura && externalAuraCards != null)
+                void AddCollectedAura(CardInstance card, AuraDefinition aura, AuraCompiledMeta meta, bool isP1, bool isEnchAura)
                 {
-                    if (p1.PlayerEffects.Count > 0)
+                    var entry = new ActiveAuraEntry(card, aura, meta, isP1, isEnchAura);
+                    activeAuras.Add(entry);
+                    if (meta.HasExplicitRandomTarget || meta.ReadsTimeOrRandom)
+                        hasRandomOrRangeAura = true;
+                    if (meta.IsPureTagMutation)
                     {
-                        var peSet = scratch.ExternalDedupSet;
-                        var dedup = scratch.ExternalDedupList;
-                        peSet.Clear();
-                        dedup.Clear();
-                        for (int i = 0; i < p1.PlayerEffects.Count; i++)
-                            peSet.Add(p1.PlayerEffects[i]);
-                        for (int i = 0; i < externalAuraCards.Count; i++)
-                        {
-                            if (!peSet.Contains(externalAuraCards[i]))
-                                dedup.Add(externalAuraCards[i]);
-                        }
-                        if (dedup.Count > 0)
-                            CollectList(dedup, inHand: true, isP1: true);
-                        peSet.Clear();
-                        dedup.Clear();
+                        tagAuras.Add(entry);
+                        if (meta.WritesAnyTag) tagWroteAnyTag = true;
+                        if (meta.ReadsCardTags) anyTagAuraReadsTags = true;
+                        var wTags = meta.WritesTagNames;
+                        for (int t = 0; t < wTags.Length; t++)
+                            tagWrittenTagNames.Add(wTags[t]);
                     }
                     else
                     {
-                        CollectList(externalAuraCards, inHand: true, isP1: true);
+                        if (meta.ActionKind is AuraActionKind.CardAddTagsList or AuraActionKind.CardRemoveTagsList
+                            or AuraActionKind.CardAddTagsBySource or AuraActionKind.CardRemoveTagsBySource)
+                            hasNonPureTagAuras = true;
+                        nonTagAuras.Add(entry);
+                        RecordWrites(card, meta, isEnchAura, ref wroteAnyTag, ref anyAuraWritesFlying, ref anyAuraWritesAmmoMax);
                     }
                 }
-            }
-            if (hasP2Aura && p2 != null)
-            {
-                CollectList(p2.Hand.Cards, inHand: true, isP1: false);
-                CollectList(p2.Skills, inHand: true, isP1: false);
-                CollectList(p2.SocketEffects, inHand: true, isP1: false);
-                if (p2.PlayerEffects.Count > 0)
-                    CollectList(p2.PlayerEffects, inHand: true, isP1: false);
-                CollectList(p2.Stash.Cards, inHand: false, isP1: false);
-            }
-            // B030 源头契约：货架未拥有候选卡（selectionCards）仅采集 WritesSelfCardOnly（TTargetCardSelf）的局外自身面板光环
-            // （如尖刺圆盾 Damage=Shield、广告牌 Shield=SellPrice*Custom_0 等全库 314 张自算面板物品），严格零跨卡/零玩家属性泄漏。
-            if (hasSelectionSelfAura && selectionCards != null)
-            {
-                for (int i = 0; i < selectionCards.Count; i++)
+
+                void CollectList(IReadOnlyList<CardInstance> cards, bool inHand, bool isP1)
                 {
-                    var card = selectionCards[i];
-                    if (card.IsDestroyed || card.IsDisabled || card.ActiveAuras.Count == 0) continue;
-                    var auras = card.ActiveAuras;
-                    for (int j = 0; j < auras.Count; j++)
+                    for (int i = 0; i < cards.Count; i++)
                     {
-                        var aura = auras[j];
-                        var meta = GetCompiledMeta(aura);
-                        if (!meta.WritesSelfCardOnly || !meta.WorksInOutOfCombat || !meta.ActiveInHand) continue;
-                        bool isEnchAura = card.IsEnchantmentAura(aura);
-                        AddCollectedAura(card, aura, meta, isP1: true, isEnchAura);
+                        var card = cards[i];
+                        if (card.IsDestroyed || card.IsDisabled || card.ActiveAuras.Count == 0) continue;
+                        var auras = card.ActiveAuras;
+                        for (int j = 0; j < auras.Count; j++)
+                        {
+                            var aura = auras[j];
+                            var meta = GetCompiledMeta(aura);
+                            if (isCombat ? !meta.WorksInCombat : !meta.WorksInOutOfCombat) continue;
+                            bool activeInOk = inHand
+                                ? meta.ActiveInHand
+                                : (isCombat ? meta.ActiveInStashCombat : meta.ActiveInStashOutOfCombat);
+                            if (!activeInOk) continue;
+                            if (meta.IsSelectionSetTarget && !hasSelectionCards) continue;
+
+                            bool isEnchAura = card.IsEnchantmentAura(aura);
+                            AddCollectedAura(card, aura, meta, isP1, isEnchAura);
+                        }
+                    }
+                }
+
+                if (hasP1Aura)
+                {
+                    CollectList(p1.Hand.Cards, inHand: true, isP1: true);
+                    CollectList(p1.Skills, inHand: true, isP1: true);
+                    CollectList(p1.SocketEffects, inHand: true, isP1: true);
+                    if (p1.PlayerEffects.Count > 0)
+                        CollectList(p1.PlayerEffects, inHand: true, isP1: true);
+                    CollectList(p1.Stash.Cards, inHand: false, isP1: true);
+
+                    if (hasExternalAura && externalAuraCards != null)
+                    {
+                        if (p1.PlayerEffects.Count > 0)
+                        {
+                            var peSet = scratch.ExternalDedupSet;
+                            var dedup = scratch.ExternalDedupList;
+                            peSet.Clear();
+                            dedup.Clear();
+                            for (int i = 0; i < p1.PlayerEffects.Count; i++)
+                                peSet.Add(p1.PlayerEffects[i]);
+                            for (int i = 0; i < externalAuraCards.Count; i++)
+                            {
+                                if (!peSet.Contains(externalAuraCards[i]))
+                                    dedup.Add(externalAuraCards[i]);
+                            }
+                            if (dedup.Count > 0)
+                                CollectList(dedup, inHand: true, isP1: true);
+                            peSet.Clear();
+                            dedup.Clear();
+                        }
+                        else
+                        {
+                            CollectList(externalAuraCards, inHand: true, isP1: true);
+                        }
+                    }
+                }
+                if (hasP2Aura && p2 != null)
+                {
+                    CollectList(p2.Hand.Cards, inHand: true, isP1: false);
+                    CollectList(p2.Skills, inHand: true, isP1: false);
+                    CollectList(p2.SocketEffects, inHand: true, isP1: false);
+                    if (p2.PlayerEffects.Count > 0)
+                        CollectList(p2.PlayerEffects, inHand: true, isP1: false);
+                    CollectList(p2.Stash.Cards, inHand: false, isP1: false);
+                }
+                // B030 源头契约：货架未拥有候选卡（selectionCards）仅采集 WritesSelfCardOnly（TTargetCardSelf）的局外自身面板光环
+                // （如尖刺圆盾 Damage=Shield、广告牌 Shield=SellPrice*Custom_0 等全库 314 张自算面板物品），严格零跨卡/零玩家属性泄漏。
+                if (hasSelectionSelfAura && selectionCards != null)
+                {
+                    for (int i = 0; i < selectionCards.Count; i++)
+                    {
+                        var card = selectionCards[i];
+                        if (card.IsDestroyed || card.IsDisabled || card.ActiveAuras.Count == 0) continue;
+                        var auras = card.ActiveAuras;
+                        for (int j = 0; j < auras.Count; j++)
+                        {
+                            var aura = auras[j];
+                            var meta = GetCompiledMeta(aura);
+                            if (!meta.WritesSelfCardOnly || !meta.WorksInOutOfCombat || !meta.ActiveInHand) continue;
+                            bool isEnchAura = card.IsEnchantmentAura(aura);
+                            AddCollectedAura(card, aura, meta, isP1: true, isEnchAura);
+                        }
+                    }
+                }
+
+                if (p1PocketFoldTarget != null || p2PocketFoldTarget != null)
+                {
+                    writtenTagNames.Add("Tiny");
+                }
+
+                // 标签光环与属性光环依赖解耦（B123 固定点收敛架构）
+                hasTagAuras = tagAuras.Count > 0;
+                tagAurasDependOnAttrWrites = false;
+                if (hasTagAuras && nonTagAuras.Count > 0)
+                {
+                    for (int i = 0; i < tagAuras.Count; i++)
+                    {
+                        var te = tagAuras[i];
+                        if (IsAuraDependentOnWrites(te.SourceCard, te.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenSelfAttrNames, writtenPlayerAttrs, writtenTagNames, wroteAnyTag, anyAuraWritesFlying, anyAuraWritesAmmoMax))
+                        {
+                            tagAurasDependOnAttrWrites = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (tagAurasDependOnAttrWrites)
+                {
+                    if (tagWroteAnyTag) wroteAnyTag = true;
+                    foreach (var t in tagWrittenTagNames)
+                        writtenTagNames.Add(t);
+                }
+
+                // 三层依赖剥离（仅针对非纯标签光环，数学等价零语义漂移）
+                independentAuras = scratch.IndependentAuras;
+                var restAuras = scratch.RestAuras;
+                oneHopAuras = scratch.OneHopAuras;
+                cyclicAuras = scratch.CyclicAuras;
+                independentAuras.Clear();
+                restAuras.Clear();
+                oneHopAuras.Clear();
+                cyclicAuras.Clear();
+
+                for (int i = 0; i < nonTagAuras.Count; i++)
+                {
+                    var entry = nonTagAuras[i];
+                    if (IsAuraDependentOnWrites(entry.SourceCard, entry.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenSelfAttrNames, writtenPlayerAttrs, writtenTagNames, wroteAnyTag, anyAuraWritesFlying, anyAuraWritesAmmoMax))
+                        restAuras.Add(entry);
+                    else
+                        independentAuras.Add(entry);
+                }
+
+                if (restAuras.Count > 0)
+                {
+                    writtenGlobalCardAttrs.Clear();
+                    writtenSelfCardAttrs.Clear();
+                    writtenSelfAttrNames.Clear();
+                    writtenPlayerAttrs.Clear();
+                    writtenTagNames.Clear();
+                    bool restWroteAnyTag = false;
+                    bool restWroteFlying = false;
+                    bool restWroteAmmoMax = false;
+                    for (int i = 0; i < restAuras.Count; i++)
+                        RecordWrites(restAuras[i].SourceCard, restAuras[i].Meta, restAuras[i].IsEnchAura, ref restWroteAnyTag, ref restWroteFlying, ref restWroteAmmoMax);
+
+                    if (tagAurasDependOnAttrWrites)
+                    {
+                        bool tagDependsOnRest = false;
+                        for (int i = 0; i < tagAuras.Count; i++)
+                        {
+                            var te = tagAuras[i];
+                            if (IsAuraDependentOnWrites(te.SourceCard, te.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenSelfAttrNames, writtenPlayerAttrs, writtenTagNames, restWroteAnyTag, restWroteFlying, restWroteAmmoMax))
+                            {
+                                tagDependsOnRest = true;
+                                break;
+                            }
+                        }
+                        if (tagDependsOnRest)
+                        {
+                            if (tagWroteAnyTag) restWroteAnyTag = true;
+                            foreach (var t in tagWrittenTagNames)
+                                writtenTagNames.Add(t);
+                        }
+                    }
+
+                    for (int i = 0; i < restAuras.Count; i++)
+                    {
+                        var entry = restAuras[i];
+                        if (IsAuraDependentOnWrites(entry.SourceCard, entry.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenSelfAttrNames, writtenPlayerAttrs, writtenTagNames, restWroteAnyTag, restWroteFlying, restWroteAmmoMax))
+                            cyclicAuras.Add(entry);
+                        else
+                            oneHopAuras.Add(entry);
+                    }
+                }
+
+                if (usePlanCache)
+                {
+                    var pc = planCache!;
+                    pc.ActiveAuras.Clear(); pc.ActiveAuras.AddRange(activeAuras);
+                    pc.TagAuras.Clear(); pc.TagAuras.AddRange(tagAuras);
+                    pc.IndependentAuras.Clear(); pc.IndependentAuras.AddRange(independentAuras);
+                    pc.OneHopAuras.Clear(); pc.OneHopAuras.AddRange(oneHopAuras);
+                    pc.CyclicAuras.Clear(); pc.CyclicAuras.AddRange(cyclicAuras);
+                    pc.StaticIndependentAuras.Clear();
+                    pc.DynamicIndependentAuras.Clear();
+
+                    bool allTagStatic = !tagAurasDependOnAttrWrites;
+                    if (allTagStatic && hasTagAuras)
+                    {
+                        for (int i = 0; i < tagAuras.Count; i++)
+                        {
+                            if (!IsStaticCacheEligible(tagAuras[i], allowTagReads: true))
+                            {
+                                allTagStatic = false;
+                                break;
+                            }
+                        }
+                    }
+                    pc.AllTagAurasStatic = allTagStatic;
+
+                    bool canSplitStatic = !tagAurasDependOnAttrWrites && !hasNonPureTagAuras;
+                    bool staticReqOutput = false;
+                    for (int i = 0; i < independentAuras.Count; i++)
+                    {
+                        var entry = independentAuras[i];
+                        if (canSplitStatic && IsStaticCacheEligible(entry, allowTagReads: allTagStatic))
+                        {
+                            pc.StaticIndependentAuras.Add(entry);
+                            if (entry.Meta.RequireExistingOutputAttr) staticReqOutput = true;
+                        }
+                        else
+                        {
+                            pc.DynamicIndependentAuras.Add(entry);
+                        }
+                    }
+
+                    pc.HasAnyCombatAura = activeAuras.Count > 0;
+                    pc.AnyAuraWritesFlying = anyAuraWritesFlying;
+                    pc.AnyAuraWritesAmmoMax = anyAuraWritesAmmoMax;
+                    pc.HasTagAuras = hasTagAuras;
+                    pc.TagAurasDependOnAttrWrites = tagAurasDependOnAttrWrites;
+                    pc.AnyTagAuraReadsTags = anyTagAuraReadsTags;
+                    pc.HasNonPureTagAuras = hasNonPureTagAuras;
+                    pc.HasRandomOrRangeAura = hasRandomOrRangeAura;
+                    pc.HasStaticRequireExistingOutputAttr = staticReqOutput;
+                    pc.StaticCacheValid = false;
+                    pc.IsPlanBuilt = true;
+                    if (canSplitStatic && inputVersions != null)
+                        pc.BuildIncrementalMetadata();
+
+                    activeAuras = pc.ActiveAuras;
+                    tagAuras = pc.TagAuras;
+                    independentAuras = pc.IndependentAuras;
+                    oneHopAuras = pc.OneHopAuras;
+                    cyclicAuras = pc.CyclicAuras;
+                }
+            }
+
+            var activeCyclicState = cyclicAuraState ?? p1.CyclicAuraRuntime;
+            int effectiveAuraSeed = auraRandomSeed ?? DeriveFallbackAuraSeed(day, hour, p1.PlayerId, p2?.PlayerId);
+            var effectiveLockState = randomLockState;
+            if (effectiveLockState == null && hasRandomOrRangeAura)
+                effectiveLockState = p1.RandomAuraLocks ??= new AuraRandomLockState();
+
+            // 增量快路径：当战斗计划与全量基线已就绪时，先按精确输入版本号探测变动光环：
+            // 1) 无变动时直接零清理、零重算、零快照差量返回（覆盖 90%+ 战斗血量/数值小幅波动调用）；
+            // 2) 有变动时仅重算受影响的少数槽位，其余未变动的静态/动态 Tier 0/1/2 直接零求值回放。
+            if (usePlanCache && inputVersions != null && activeAuras.Count > 0
+                && !tagAurasDependOnAttrWrites && !hasNonPureTagAuras
+                && !(activeCyclicState != null && activeCyclicState.HasActiveCycle))
+            {
+                var pc = planCache!;
+                if (pc.HasFullIncrementalBaseline
+                    && pc.StaticCacheValid
+                    && pc.LastCallTrackedSnapshots == wantSnapshots
+                    && inputVersions.ForceFullReevalVersion == pc.LastForceFullReevalVersion
+                    && inputVersions.TinyVersion == pc.LastTinyVersion
+                    && (!pc.HasStaticRequireExistingOutputAttr || inputVersions.OutputAttrSchemaVersion == pc.LastOutputAttrSchemaVersion)
+                    && pc.AreStaticWatchedSourcesUnchanged())
+                {
+                    Dictionary<CardInstance, RuleExecutionContext.CardOwnerLocation> incOwnerMap;
+                    if (prebuiltCardOwnerMap != null)
+                    {
+                        incOwnerMap = prebuiltCardOwnerMap;
+                    }
+                    else
+                    {
+                        incOwnerMap = scratch.LocalCardOwnerMap;
+                        incOwnerMap.Clear();
+                        PopulateOwnerMap(p1, incOwnerMap);
+                        if (p2 != null) PopulateOwnerMap(p2, incOwnerMap);
+                    }
+                    bool incSkipFlyScan = pc.HasRecordedAffectedTargets && !anyAuraWritesFlying;
+                    bool incTrackFlying = anyAuraWritesFlying
+                        || (!incSkipFlyScan && (SideHasAppliedFlyingAura(p1) || (p2 != null && SideHasAppliedFlyingAura(p2))));
+
+                    if (TryRunIncrementalCombatRecalc(
+                        pc, inputVersions, p1, p2, scope, day, hour, repo, timeMs, sandstormActive,
+                        effectiveAuraSeed, effectiveLockState, incOwnerMap,
+                        incTrackFlying, wantSnapshots, ref snapshotSink, scratch, perf,
+                        out var incTransitions, out noOpUnchanged))
+                    {
+                        return incTransitions;
                     }
                 }
             }
 
+            bool skipFlyingResidualScan = usePlanCache && planCache!.HasRecordedAffectedTargets && !anyAuraWritesFlying;
             bool trackFlying = anyAuraWritesFlying
-                || SideHasAppliedFlyingAura(p1)
-                || (p2 != null && SideHasAppliedFlyingAura(p2));
+                || (!skipFlyingResidualScan && (SideHasAppliedFlyingAura(p1) || (p2 != null && SideHasAppliedFlyingAura(p2))));
             Dictionary<CardInstance, bool>? wasFlying = null;
             Dictionary<CardInstance, CardInstance>? fixedFlyingGranters = null;
             Dictionary<CardInstance, CardInstance>? tier1FlyingGranters = null;
@@ -1503,22 +2377,16 @@ public static class AuraEngine
                 depFlyingGranters.Clear();
             }
 
-            ClearSide(p1);
-            if (p2 != null) ClearSide(p2);
-            ClearSelectionCards(selectionCards);
-            ClearSelectionCards(externalAuraCards);
-
-            // #2689 / Wave4：局外折叠空间（hex_p_pocket_fold）按单一真源在 ClearSide 后注入属性层 AuraAdd["Tiny"]=1，
-            // 使 Loupe / Microfiber 等局外尺寸条件光环与战前 CombatSpawnSim 100% 同步看到缩格尺寸，严守 Layer 1 禁写 *Tags。
-            CardInstance? p1PocketFoldTarget = p1HasPocketFoldOoc
-                ? BazaarCore.Combat.HextechCombatEngine.FindPocketFoldTarget(p1)
-                : null;
-            CardInstance? p2PocketFoldTarget = p2HasPocketFoldOoc
-                ? BazaarCore.Combat.HextechCombatEngine.FindPocketFoldTarget(p2)
-                : null;
-            if (p1PocketFoldTarget != null || p2PocketFoldTarget != null)
+            if (usePlanCache && planCache!.HasRecordedAffectedTargets && !(activeCyclicState != null && activeCyclicState.HasActiveCycle))
             {
-                writtenTagNames.Add("Tiny");
+                planCache.ClearLastAffectedAuraModifiers();
+            }
+            else
+            {
+                ClearSide(p1);
+                if (p2 != null) ClearSide(p2);
+                ClearSelectionCards(selectionCards);
+                ClearSelectionCards(externalAuraCards);
             }
 
             var fixedStaging = scratch.FixedStaging;
@@ -1533,11 +2401,8 @@ public static class AuraEngine
             AuraStagingBuffer? finalDepStaging = null;
             AuraStagingBuffer? finalSeparateTagStaging = null;
             List<AuraEffectTargetsSnapshot>? replayCyclicSnapshots = null;
-
-            // 彻底隔离主战斗 rng：即使历史调用方传入了主 rng，也不消费其任何位；全部真随机节点走独立确定性种子
-            int effectiveAuraSeed = auraRandomSeed ?? DeriveFallbackAuraSeed(day, hour, p1.PlayerId, p2?.PlayerId);
-            var effectiveLockState = randomLockState;
-            var activeCyclicState = cyclicAuraState ?? p1.CyclicAuraRuntime;
+            bool usedCachedStaticTier0 = false;
+            bool builtIncrementalBaselineThisCall = false;
 
             if (activeAuras.Count == 0)
             {
@@ -1546,6 +2411,11 @@ public static class AuraEngine
                     p1PocketFoldTarget.ApplyAuraAttribute("Tiny", "Add", 1.0);
                 if (p2PocketFoldTarget != null)
                     p2PocketFoldTarget.ApplyAuraAttribute("Tiny", "Add", 1.0);
+                if (usePlanCache)
+                {
+                    planCache!.BeginRecordAffectedTargets();
+                    planCache.EndRecordAffectedTargets();
+                }
             }
 
             if (activeAuras.Count > 0)
@@ -1564,120 +2434,12 @@ public static class AuraEngine
                     if (p2 != null) PopulateOwnerMap(p2, ownerMap);
                 }
 
-                // 仅当盘面存在真随机光环（TRangeValue 或显式 TargetCount 的 TTargetCardRandom）时才懒分配锁表，常规局零开销
-                if (effectiveLockState == null)
-                {
-                    for (int i = 0; i < activeAuras.Count; i++)
-                    {
-                        var m = activeAuras[i].Meta;
-                        if (m.HasExplicitRandomTarget || m.ReadsTimeOrRandom)
-                        {
-                            effectiveLockState = p1.RandomAuraLocks ??= new AuraRandomLockState();
-                            break;
-                        }
-                    }
-                }
-
-                // 标签光环与属性光环依赖解耦（B123 固定点收敛架构）：
-                // 有限 30 个 ECardTag 构成有限格，纯标签光环（Cargo Shorts ↔ Beast of Burden、Hunter's Sled ↔ Hunter's Pack、
-                // Equipment Van、Cauldron、Best Friend ↔ Buddy System 等）先于或独立于数值光环执行确定性不动点收敛，
-                // 彻底避免：1) 标签列表排列序乒乓导致 EqualsBuffer 误判不收敛并退回 1 跳冷启动；
-                //          2) 多跳标签链超过 MaxAuraPasses=5 被截断；
-                //          3) 盘面并存真实数值成环光环时把标签光环拖入 1 拍冷启动或脏回放。
-                bool hasTagAuras = tagAuras.Count > 0;
-                bool tagAurasDependOnAttrWrites = false;
-                if (hasTagAuras && nonTagAuras.Count > 0)
-                {
-                    for (int i = 0; i < tagAuras.Count; i++)
-                    {
-                        var te = tagAuras[i];
-                        if (IsAuraDependentOnWrites(te.SourceCard, te.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenPlayerAttrs, writtenTagNames, wroteAnyTag, anyAuraWritesFlying, anyAuraWritesAmmoMax))
-                        {
-                            tagAurasDependOnAttrWrites = true;
-                            break;
-                        }
-                    }
-                }
-
-                // 若标签光环可能受属性光环（如 Tiny 缩格触发 Seafaring）影响，则把标签写集纳入属性光环分层依赖，
-                // 确保属性更新触发标签重收敛后，读标签的属性光环（Multicast/TagCount 等）会在下一轮同步重算。
-                if (tagAurasDependOnAttrWrites)
-                {
-                    if (tagWroteAnyTag) wroteAnyTag = true;
-                    foreach (var t in tagWrittenTagNames)
-                        writtenTagNames.Add(t);
-                }
-
-                // 三层依赖剥离（仅针对非纯标签光环，数学等价零语义漂移）：
-                // - Tier 0 (Independent)：不读任何光环输出 → 仅 Pass 1 执行，跨 Pass 永久冻结；
-                // - Tier 1 (OneHop)：仅读 Tier 0 输出，不读任何剩余光环输出 → 至多 Pass 1~2 执行，Pass 2 后永久冻结并合入 fixedStaging；
-                // - Tier 2 (Cyclic)：读 Rest 输出（真正成环/二跳链，如 HealthMax 环或左脚踩右脚）→ 仅在 Pass 3~5 探测或成环步进。
-                var independentAuras = scratch.IndependentAuras;
-                var restAuras = scratch.RestAuras;
-                var oneHopAuras = scratch.OneHopAuras;
-                var cyclicAuras = scratch.CyclicAuras;
-                independentAuras.Clear();
-                restAuras.Clear();
-                oneHopAuras.Clear();
-                cyclicAuras.Clear();
-
-                for (int i = 0; i < nonTagAuras.Count; i++)
-                {
-                    var entry = nonTagAuras[i];
-                    if (IsAuraDependentOnWrites(entry.SourceCard, entry.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenPlayerAttrs, writtenTagNames, wroteAnyTag, anyAuraWritesFlying, anyAuraWritesAmmoMax))
-                        restAuras.Add(entry);
-                    else
-                        independentAuras.Add(entry);
-                }
-
-                if (restAuras.Count > 0)
-                {
-                    writtenGlobalCardAttrs.Clear();
-                    writtenSelfCardAttrs.Clear();
-                    writtenPlayerAttrs.Clear();
-                    writtenTagNames.Clear();
-                    bool restWroteAnyTag = false;
-                    bool restWroteFlying = false;
-                    bool restWroteAmmoMax = false;
-                    for (int i = 0; i < restAuras.Count; i++)
-                        RecordWrites(restAuras[i].SourceCard, restAuras[i].Meta, restAuras[i].IsEnchAura, ref restWroteAnyTag, ref restWroteFlying, ref restWroteAmmoMax);
-
-                    if (tagAurasDependOnAttrWrites)
-                    {
-                        bool tagDependsOnRest = false;
-                        for (int i = 0; i < tagAuras.Count; i++)
-                        {
-                            var te = tagAuras[i];
-                            if (IsAuraDependentOnWrites(te.SourceCard, te.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenPlayerAttrs, writtenTagNames, restWroteAnyTag, restWroteFlying, restWroteAmmoMax))
-                            {
-                                tagDependsOnRest = true;
-                                break;
-                            }
-                        }
-                        if (tagDependsOnRest)
-                        {
-                            if (tagWroteAnyTag) restWroteAnyTag = true;
-                            foreach (var t in tagWrittenTagNames)
-                                writtenTagNames.Add(t);
-                        }
-                    }
-
-                    for (int i = 0; i < restAuras.Count; i++)
-                    {
-                        var entry = restAuras[i];
-                        if (IsAuraDependentOnWrites(entry.SourceCard, entry.Meta, writtenGlobalCardAttrs, writtenSelfCardAttrs, writtenPlayerAttrs, writtenTagNames, restWroteAnyTag, restWroteFlying, restWroteAmmoMax))
-                            cyclicAuras.Add(entry);
-                        else
-                            oneHopAuras.Add(entry);
-                    }
-                }
-
                 // 无 Tier 2 光环时立刻清理历史成环态，99.9% 普通对局走原零开销快路径
                 if (cyclicAuras.Count == 0 && activeCyclicState != null && activeCyclicState.HasActiveCycle)
                     activeCyclicState.Reset();
 
                 const int MaxAuraPasses = 5;
-                bool trackSnapshots = snapshotSink != null;
+                bool trackSnapshots = wantSnapshots;
                 fixedStaging.Clear();
                 fixedStaging.TrackSnapshots = trackSnapshots;
                 SeedPocketFoldIntoFixedStaging();
@@ -1720,10 +2482,17 @@ public static class AuraEngine
                     return changed;
                 }
 
+                // 若将走 Stage B 且满足战斗静态缓存条件，则把静态独立标签延迟到静态缓存分支统一处理，避免每调用重跑标签收敛
+                bool deferIndependentTagsToStaticCache = usePlanCache
+                    && !tagAurasDependOnAttrWrites
+                    && !hasNonPureTagAuras
+                    && planCache!.AllTagAurasStatic
+                    && !(cyclicAuras.Count > 0 && activeCyclicState != null && activeCyclicState.HasActiveCycle);
+
                 // 独立纯标签光环（不依赖任何属性光环写入，覆盖 99.9% 标签对局）直接前置收敛到唯一不动点并合入 fixedStaging
                 AuraStagingBuffer? fixedIndependentTags = null;
                 bool tagsMergedIntoFixed = false;
-                if (hasTagAuras && !tagAurasDependOnAttrWrites)
+                if (hasTagAuras && !tagAurasDependOnAttrWrites && !deferIndependentTagsToStaticCache)
                 {
                     ReconvergeTags();
                     fixedIndependentTags = committedTags;
@@ -1847,112 +2616,320 @@ public static class AuraEngine
                     }
                 }
 
-                // 阶段 B：常规路径 / 冷启动收敛探测（99.9% 普通局与全部正常收敛型 Tier 2 一步精准算准）
+                // 阶段 B：常规路径 / 冷启动收敛探测
                 if (!handledByStickyCycle)
                 {
-                    if (tagAurasDependOnAttrWrites)
-                        ReconvergeTags();
-
-                    // Pass 1：分别评估 Tier 0 / Tier 1 / Tier 2（提交前均读取清零盘面或已收敛独立标签）
-                    if (perf != null) perf.TotalPasses++;
-                    EvaluateAuraBatch(independentAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, fixedFlyingGranters, fixedStaging, scratch, perf);
-                    EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, tier1FlyingGranters, prevTier1, scratch, perf);
-                    EvaluateAuraBatch(cyclicAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, depFlyingGranters, prevDep, scratch, perf);
-                    AuraStagingBuffer.CommitSplit3(fixedStaging, prevTier1, prevDep);
-                    finalTier1Staging = prevTier1;
-                    finalDepStaging = prevDep;
-
-                    bool tagsChangedAfterPass1 = tagAurasDependOnAttrWrites && ReconvergeTags();
-
-                    // Pass 2：评估 Tier 1 与 Tier 2；若两者均未变化直接收敛；若 Tier 2 为空则在提交 Pass 2 后立即收束
-                    bool needPass3Plus = false;
                     bool tier2Converged = cyclicAuras.Count == 0;
-                    if ((oneHopAuras.Count > 0 || cyclicAuras.Count > 0)
-                        && (!fixedStaging.IsEmpty || !prevTier1.IsEmpty || !prevDep.IsEmpty || tagsChangedAfterPass1 || (tagAurasDependOnAttrWrites && !committedTags.IsEmpty)))
+
+                    if (!tagAurasDependOnAttrWrites && !hasNonPureTagAuras)
                     {
-                        if (perf != null) perf.TotalPasses++;
-                        nextTier1.Clear();
-                        nextTier1.TrackSnapshots = trackSnapshots;
-                        tier1FlyingGranters?.Clear();
-
-                        nextDep.Clear();
-                        nextDep.TrackSnapshots = trackSnapshots;
-                        depFlyingGranters?.Clear();
-
-                        EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, tier1FlyingGranters, nextTier1, scratch, perf);
-                        EvaluateAuraBatch(cyclicAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, depFlyingGranters, nextDep, scratch, perf);
-
-                        bool convergedAtPass2 = nextTier1.EqualsBuffer(prevTier1) && nextDep.EqualsBuffer(prevDep);
-                        if (convergedAtPass2)
+                        // 拓扑序无损快路径（99.9% 战斗/局外对局）：
+                        // 1) Tier 0 (Independent) 零依赖直接提交（战斗内可复用静态 Tier 0 缓冲与静态独立标签，零重算）；
+                        // 2) Tier 1 (OneHop) 仅依赖 Tier 0，读已提交盘面 1 遍即得终值并合并入 fixedStaging（彻底消除旧 Pass 1 脏求值与 Pass 2 返工）；
+                        // 3) Tier 2 (Cyclic) 在终态 Tier 0+1 盘面上仅做真实收敛探测。
+                        if (usePlanCache)
                         {
-                            tier2Converged = true;
+                            var pc = planCache!;
+                            if (pc.StaticCacheValid && pc.StaticCacheTrackedSnapshots == trackSnapshots && pc.AreStaticWatchedSourcesUnchanged())
+                            {
+                                usedCachedStaticTier0 = true;
+                                if (!pc.CachedIndependentTags.IsEmpty)
+                                    pc.CachedIndependentTags.CommitTagsOnly();
+                                if (!pc.StaticFixedStaging.IsEmpty)
+                                    pc.StaticFixedStaging.CommitAttrs();
+                                tagsMergedIntoFixed = true;
+                            }
+                            else
+                            {
+                                pc.CachedIndependentTags.Clear();
+                                if (hasTagAuras && pc.AllTagAurasStatic)
+                                {
+                                    ReconvergeTags();
+                                    if (!committedTags.IsEmpty)
+                                    {
+                                        pc.CachedIndependentTags.TrackSnapshots = trackSnapshots;
+                                        pc.CachedIndependentTags.AppendFrom(committedTags);
+                                    }
+                                    tagsMergedIntoFixed = true;
+                                }
+
+                                pc.StaticFixedStaging.Clear();
+                                pc.StaticFixedStaging.TrackSnapshots = trackSnapshots;
+                                pc.StaticWatchedSources.Clear();
+                                var seenWatched = scratch.ExternalDedupSet;
+                                seenWatched.Clear();
+                                if (hasTagAuras && pc.AllTagAurasStatic)
+                                {
+                                    for (int wi = 0; wi < tagAuras.Count; wi++)
+                                    {
+                                        var te = tagAuras[wi];
+                                        if (te.Meta.ReadSelfOnlyCardAttrs.Length > 0 && seenWatched.Add(te.SourceCard))
+                                            pc.StaticWatchedSources.Add((te.SourceCard, te.SourceCard.NonAuraVersion));
+                                    }
+                                }
+                                for (int wi = 0; wi < pc.StaticIndependentAuras.Count; wi++)
+                                {
+                                    var se = pc.StaticIndependentAuras[wi];
+                                    if (se.Meta.ReadSelfOnlyCardAttrs.Length > 0 && seenWatched.Add(se.SourceCard))
+                                        pc.StaticWatchedSources.Add((se.SourceCard, se.SourceCard.NonAuraVersion));
+                                }
+                                seenWatched.Clear();
+
+                                EvaluateAuraBatch(pc.StaticIndependentAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, flyingGranters: null, pc.StaticFixedStaging, scratch, perf);
+                                if (!pc.StaticFixedStaging.IsEmpty)
+                                    pc.StaticFixedStaging.CommitAttrs();
+
+                                pc.StaticSnapshots.Clear();
+                                if (trackSnapshots)
+                                {
+                                    if (!pc.CachedIndependentTags.IsEmpty)
+                                        pc.CachedIndependentTags.ExportSnapshots(pc.StaticSnapshots);
+                                    if (!pc.StaticFixedStaging.IsEmpty)
+                                        pc.StaticFixedStaging.ExportSnapshots(pc.StaticSnapshots);
+                                }
+                                pc.StaticCacheTrackedSnapshots = trackSnapshots;
+                                pc.StaticCacheValid = true;
+                                usedCachedStaticTier0 = true;
+                            }
+
+                            if (perf != null) perf.TotalPasses++;
+                            if (inputVersions != null && pc.DynamicTier0Slots.Length == pc.DynamicIndependentAuras.Count)
+                            {
+                                // 基线构建模式：逐条求值动态 Tier 0 与 Tier 1 填充记忆槽，供后续 1000+ 次重算实现精准增量复用与零清理早退
+                                int curSide = -1;
+                                for (int di = 0; di < pc.DynamicIndependentAuras.Count; di++)
+                                {
+                                    var de = pc.DynamicIndependentAuras[di];
+                                    var slot = pc.DynamicTier0Slots[di];
+                                    slot.Reset();
+                                    EvaluateSingleAuraIntoSlot(de, slot, p1, p2, scope, day, hour, repo, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, ownerMap, trackFlying, trackSnapshots, ref curSide, scratch, perf);
+                                    if (!slot.Output.IsEmpty)
+                                    {
+                                        slot.Output.CommitAttrs();
+                                        fixedStaging.AppendFrom(slot.Output);
+                                    }
+                                    if (fixedFlyingGranters != null && slot.FlyingGranters.Count > 0)
+                                    {
+                                        for (int fi = 0; fi < slot.FlyingGranters.Count; fi++)
+                                            fixedFlyingGranters[slot.FlyingGranters[fi].Target] = slot.FlyingGranters[fi].Source;
+                                    }
+                                }
+                                if (pc.OneHopSlots.Length == oneHopAuras.Count)
+                                {
+                                    for (int oi = 0; oi < oneHopAuras.Count; oi++)
+                                    {
+                                        var oe = oneHopAuras[oi];
+                                        var slot = pc.OneHopSlots[oi];
+                                        slot.Reset();
+                                        EvaluateSingleAuraIntoSlot(oe, slot, p1, p2, scope, day, hour, repo, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, ownerMap, trackFlying, trackSnapshots, ref curSide, scratch, perf);
+                                        if (!slot.Output.IsEmpty)
+                                        {
+                                            slot.Output.CommitAttrs();
+                                            fixedStaging.AppendFrom(slot.Output);
+                                        }
+                                        if (fixedFlyingGranters != null && slot.FlyingGranters.Count > 0)
+                                        {
+                                            for (int fi = 0; fi < slot.FlyingGranters.Count; fi++)
+                                                fixedFlyingGranters[slot.FlyingGranters[fi].Target] = slot.FlyingGranters[fi].Source;
+                                        }
+                                    }
+                                    builtIncrementalBaselineThisCall = true;
+                                }
+                                scratch.AuraCtx.SelfCard = null;
+                                scratch.AuraCtx.TriggerSourceCard = null;
+                                scratch.AuraCtx.TriggerTargetCard = null;
+                            }
+                            else
+                            {
+                                EvaluateAuraBatch(pc.DynamicIndependentAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, fixedFlyingGranters, fixedStaging, scratch, perf);
+                                if (!fixedStaging.IsEmpty)
+                                    fixedStaging.CommitAttrs();
+                            }
                         }
                         else
                         {
-                            fixedStaging.ClearTargets();
-                            prevTier1.ClearTargets();
-                            prevDep.ClearTargets();
-                            AuraStagingBuffer.CommitSplit3(fixedStaging, nextTier1, nextDep);
-                            if (tagAurasDependOnAttrWrites)
-                                ReconvergeTags();
-                            finalTier1Staging = nextTier1;
-                            finalDepStaging = nextDep;
+                            if (perf != null) perf.TotalPasses++;
+                            EvaluateAuraBatch(independentAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, fixedFlyingGranters, fixedStaging, scratch, perf);
+                            if (!fixedStaging.IsEmpty)
+                                fixedStaging.CommitAttrs();
+                        }
 
-                            if (cyclicAuras.Count > 0)
+                        // Tier 1 (OneHop)：Tier 0 已提交，单遍求值即得数学终值（若已在增量基线构建中逐槽提交则跳过）
+                        if (!builtIncrementalBaselineThisCall && oneHopAuras.Count > 0)
+                        {
+                            EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, tier1FlyingGranters, prevTier1, scratch, perf);
+                            if (!prevTier1.IsEmpty)
                             {
-                                // Tier 1 在 Pass 2 后已彻底定格，并入 fixedStaging，Pass 3..5 仅迭代极少数 Tier 2 光环
-                                if (!nextTier1.IsEmpty)
+                                prevTier1.CommitAttrs();
+                                fixedStaging.AppendFrom(prevTier1);
+                                if (fixedFlyingGranters != null && tier1FlyingGranters != null && tier1FlyingGranters.Count > 0)
                                 {
-                                    fixedStaging.AppendFrom(nextTier1);
-                                    if (fixedFlyingGranters != null && tier1FlyingGranters != null && tier1FlyingGranters.Count > 0)
-                                    {
-                                        foreach (var (tgt, src) in tier1FlyingGranters)
-                                            fixedFlyingGranters[tgt] = src;
-                                        tier1FlyingGranters.Clear();
-                                    }
+                                    foreach (var (tgt, src) in tier1FlyingGranters)
+                                        fixedFlyingGranters[tgt] = src;
+                                    tier1FlyingGranters.Clear();
                                 }
-                                finalTier1Staging = null;
-                                (prevDep, nextDep) = (nextDep, prevDep);
-                                needPass3Plus = true;
+                            }
+                            finalTier1Staging = null;
+                        }
+
+                        // Tier 2 (Cyclic)：在已定格的 Tier 0+1 盘面上执行收敛探测
+                        if (cyclicAuras.Count > 0)
+                        {
+                            EvaluateAuraBatch(cyclicAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, depFlyingGranters, prevDep, scratch, perf);
+                            finalDepStaging = prevDep;
+                            if (prevDep.IsEmpty)
+                            {
+                                tier2Converged = true;
+                            }
+                            else
+                            {
+                                prevDep.Commit();
+                                for (int pass = 2; pass <= MaxAuraPasses; pass++)
+                                {
+                                    if (perf != null) perf.TotalPasses++;
+                                    nextDep.Clear();
+                                    nextDep.TrackSnapshots = trackSnapshots;
+                                    depFlyingGranters?.Clear();
+
+                                    EvaluateAuraBatch(cyclicAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, depFlyingGranters, nextDep, scratch, perf);
+
+                                    if (nextDep.EqualsBuffer(prevDep))
+                                    {
+                                        tier2Converged = true;
+                                        break;
+                                    }
+
+                                    if (usedCachedStaticTier0)
+                                    {
+                                        planCache!.CachedIndependentTags.ClearTargets();
+                                        planCache.StaticFixedStaging.ClearTargets();
+                                    }
+                                    fixedStaging.ClearTargets();
+                                    prevDep.ClearTargets();
+                                    if (usedCachedStaticTier0)
+                                    {
+                                        if (!planCache!.CachedIndependentTags.IsEmpty)
+                                            planCache.CachedIndependentTags.CommitTagsOnly();
+                                        if (!planCache.StaticFixedStaging.IsEmpty)
+                                            planCache.StaticFixedStaging.CommitAttrs();
+                                    }
+                                    AuraStagingBuffer.CommitSplit(fixedStaging, nextDep);
+                                    finalDepStaging = nextDep;
+                                    (prevDep, nextDep) = (nextDep, prevDep);
+                                }
                             }
                         }
                     }
                     else
                     {
-                        tier2Converged = true;
-                    }
+                        if (tagAurasDependOnAttrWrites)
+                            ReconvergeTags();
 
-                    // Pass 3..5：仅重算 Tier 2 成环光环进行收敛探测
-                    if (needPass3Plus)
-                    {
-                        for (int pass = 3; pass <= MaxAuraPasses; pass++)
+                        // 含属性驱动标签或非纯标签光环的回退路径（保持完整 Pass 1..5 联合收敛）
+                        if (perf != null) perf.TotalPasses++;
+                        EvaluateAuraBatch(independentAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, fixedFlyingGranters, fixedStaging, scratch, perf);
+                        EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, tier1FlyingGranters, prevTier1, scratch, perf);
+                        EvaluateAuraBatch(cyclicAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, depFlyingGranters, prevDep, scratch, perf);
+                        AuraStagingBuffer.CommitSplit3(fixedStaging, prevTier1, prevDep);
+                        finalTier1Staging = prevTier1;
+                        finalDepStaging = prevDep;
+
+                        bool tagsChangedAfterPass1 = tagAurasDependOnAttrWrites && ReconvergeTags();
+
+                        bool needPass3Plus = false;
+                        if ((oneHopAuras.Count > 0 || cyclicAuras.Count > 0)
+                            && (!fixedStaging.IsEmpty || !prevTier1.IsEmpty || !prevDep.IsEmpty || tagsChangedAfterPass1 || (tagAurasDependOnAttrWrites && !committedTags.IsEmpty)))
                         {
                             if (perf != null) perf.TotalPasses++;
+                            nextTier1.Clear();
+                            nextTier1.TrackSnapshots = trackSnapshots;
+                            tier1FlyingGranters?.Clear();
+
                             nextDep.Clear();
                             nextDep.TrackSnapshots = trackSnapshots;
                             depFlyingGranters?.Clear();
 
+                            EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, tier1FlyingGranters, nextTier1, scratch, perf);
                             EvaluateAuraBatch(cyclicAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, depFlyingGranters, nextDep, scratch, perf);
 
-                            if (nextDep.EqualsBuffer(prevDep))
+                            bool convergedAtPass2 = nextTier1.EqualsBuffer(prevTier1) && nextDep.EqualsBuffer(prevDep);
+                            if (convergedAtPass2)
                             {
                                 tier2Converged = true;
-                                break;
                             }
+                            else
+                            {
+                                fixedStaging.ClearTargets();
+                                prevTier1.ClearTargets();
+                                prevDep.ClearTargets();
+                                AuraStagingBuffer.CommitSplit3(fixedStaging, nextTier1, nextDep);
+                                if (tagAurasDependOnAttrWrites)
+                                    ReconvergeTags();
+                                finalTier1Staging = nextTier1;
+                                finalDepStaging = nextDep;
 
-                            fixedStaging.ClearTargets();
-                            prevDep.ClearTargets();
-                            AuraStagingBuffer.CommitSplit(fixedStaging, nextDep);
-                            if (tagAurasDependOnAttrWrites)
-                                ReconvergeTags();
-                            finalDepStaging = nextDep;
-                            (prevDep, nextDep) = (nextDep, prevDep);
+                                if (cyclicAuras.Count > 0)
+                                {
+                                    if (!nextTier1.IsEmpty)
+                                    {
+                                        fixedStaging.AppendFrom(nextTier1);
+                                        if (fixedFlyingGranters != null && tier1FlyingGranters != null && tier1FlyingGranters.Count > 0)
+                                        {
+                                            foreach (var (tgt, src) in tier1FlyingGranters)
+                                                fixedFlyingGranters[tgt] = src;
+                                            tier1FlyingGranters.Clear();
+                                        }
+                                    }
+                                    finalTier1Staging = null;
+                                    (prevDep, nextDep) = (nextDep, prevDep);
+                                    needPass3Plus = true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            tier2Converged = true;
+                        }
+
+                        if (needPass3Plus)
+                        {
+                            for (int pass = 3; pass <= MaxAuraPasses; pass++)
+                            {
+                                if (perf != null) perf.TotalPasses++;
+                                nextDep.Clear();
+                                nextDep.TrackSnapshots = trackSnapshots;
+                                depFlyingGranters?.Clear();
+
+                                EvaluateAuraBatch(cyclicAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap, depFlyingGranters, nextDep, scratch, perf);
+
+                                if (nextDep.EqualsBuffer(prevDep))
+                                {
+                                    tier2Converged = true;
+                                    break;
+                                }
+
+                                fixedStaging.ClearTargets();
+                                prevDep.ClearTargets();
+                                AuraStagingBuffer.CommitSplit(fixedStaging, nextDep);
+                                if (tagAurasDependOnAttrWrites)
+                                    ReconvergeTags();
+                                finalDepStaging = nextDep;
+                                (prevDep, nextDep) = (nextDep, prevDep);
+                            }
                         }
                     }
 
                     // 跑满 5 轮仍未收敛 → 捕获到真实反馈环（左脚踩右脚），切换为自洽对称冷启动首轮并持久化 CyclicAuraState
                     if (!tier2Converged && cyclicAuras.Count > 0)
                     {
+                        if (usedCachedStaticTier0)
+                        {
+                            if (!planCache!.CachedIndependentTags.IsEmpty)
+                                fixedStaging.AppendFrom(planCache.CachedIndependentTags);
+                            if (!planCache.StaticFixedStaging.IsEmpty)
+                                fixedStaging.AppendFrom(planCache.StaticFixedStaging);
+                            usedCachedStaticTier0 = false;
+                        }
                         if (tagAurasDependOnAttrWrites)
                         {
                             // 基于干净的 Tier 0+1 fixedStaging 重收敛一次标签并并入 fixedStaging，使成环冷启动始终具备完整收敛标签
@@ -1984,6 +2961,52 @@ public static class AuraEngine
 
                 if (hasTagAuras && !tagsMergedIntoFixed && !committedTags.IsEmpty)
                     finalSeparateTagStaging = committedTags;
+
+                if (usePlanCache)
+                {
+                    if (activeCyclicState != null && activeCyclicState.HasActiveCycle)
+                    {
+                        planCache!.HasRecordedAffectedTargets = false;
+                        planCache.HasFullIncrementalBaseline = false;
+                    }
+                    else
+                    {
+                        var pc = planCache!;
+                        pc.BeginRecordAffectedTargets();
+                        if (usedCachedStaticTier0)
+                        {
+                            pc.RecordAffectedFromBuffer(pc.CachedIndependentTags);
+                            pc.RecordAffectedFromBuffer(pc.StaticFixedStaging);
+                        }
+                        pc.RecordAffectedFromBuffer(fixedStaging);
+                        pc.RecordAffectedFromBuffer(finalTier1Staging);
+                        pc.RecordAffectedFromBuffer(finalDepStaging);
+                        pc.RecordAffectedFromBuffer(finalSeparateTagStaging);
+                        pc.EndRecordAffectedTargets();
+
+                        if (builtIncrementalBaselineThisCall && inputVersions != null)
+                        {
+                            pc.LastTier2Staging.Clear();
+                            pc.LastTier2FlyingGranters.Clear();
+                            pc.LastTier2Snapshots.Clear();
+                            if (finalDepStaging != null && !finalDepStaging.IsEmpty)
+                            {
+                                pc.LastTier2Staging.TrackSnapshots = wantSnapshots;
+                                pc.LastTier2Staging.CopyFrom(finalDepStaging);
+                                if (wantSnapshots)
+                                    pc.LastTier2Staging.ExportSnapshots(pc.LastTier2Snapshots);
+                            }
+                            if (depFlyingGranters != null && depFlyingGranters.Count > 0)
+                            {
+                                foreach (var (tgt, src) in depFlyingGranters)
+                                    pc.LastTier2FlyingGranters.Add((tgt, src));
+                            }
+                            pc.RefreshTier2WatchedSources();
+                            CapturePostCommitBaselineFingerprints(pc, inputVersions, p1, p2, sandstormActive, wantSnapshots);
+                            pc.HasFullIncrementalBaseline = true;
+                        }
+                    }
+                }
             }
 
             // BUG-TXZ5：局外统一投影海克斯减 CD 与最低冷却下限到瞬态 Aura 层（在全部原版光环与折叠空间收敛后运行，零战内双算）
@@ -1992,8 +3015,11 @@ public static class AuraEngine
             if (p2HasHextechOoc && p2 != null)
                 BazaarCore.Combat.HextechCombatEngine.ApplyOutOfCombatHextechCooldownPreview(p2);
 
-            if (snapshotSink != null)
+            if (wantSnapshots)
             {
+                snapshotSink ??= new List<AuraEffectTargetsSnapshot>(64);
+                if (usedCachedStaticTier0 && planCache!.StaticSnapshots.Count > 0)
+                    snapshotSink.AddRange(planCache.StaticSnapshots);
                 AuraStagingBuffer.ExportSnapshotsMerged3(fixedStaging, finalTier1Staging, finalDepStaging, snapshotSink);
                 if (finalSeparateTagStaging != null && !finalSeparateTagStaging.IsEmpty)
                     finalSeparateTagStaging.ExportSnapshots(snapshotSink);
@@ -2031,11 +3057,723 @@ public static class AuraEngine
         }
     }
 
+    private static void RecordSingleEntryWritesIntoSets(
+        in ActiveAuraEntry entry,
+        HashSet<string> writtenGlobalCardAttrs,
+        HashSet<(CardInstance Card, string Attr)> writtenSelfCardAttrs,
+        HashSet<string> writtenSelfAttrNames,
+        HashSet<string> writtenPlayerAttrs,
+        ref bool wroteFlying,
+        ref bool wroteAmmoMax)
+    {
+        var card = entry.SourceCard;
+        var meta = entry.Meta;
+        string? effectiveCardAttr = meta.ActionKind == AuraActionKind.CardModifyAttribute
+            ? ResolveEffectiveCardModifyAttribute(card, meta, entry.IsEnchAura)
+            : meta.WritesCardAttr;
+        bool redirectedCardAttr = !string.Equals(effectiveCardAttr, meta.WritesCardAttr, StringComparison.OrdinalIgnoreCase);
+
+        if (meta.WritesFlying) wroteFlying = true;
+        if (meta.WritesAmmoMax && !redirectedCardAttr) wroteAmmoMax = true;
+
+        if (effectiveCardAttr != null)
+        {
+            if (meta.WritesSelfCardOnly)
+            {
+                writtenSelfCardAttrs.Add((card, effectiveCardAttr));
+                writtenSelfAttrNames.Add(effectiveCardAttr);
+                if (!redirectedCardAttr && meta.WritesValueOrPrice)
+                {
+                    writtenSelfCardAttrs.Add((card, "Value")); writtenSelfAttrNames.Add("Value");
+                    writtenSelfCardAttrs.Add((card, "SellPrice")); writtenSelfAttrNames.Add("SellPrice");
+                    writtenSelfCardAttrs.Add((card, "BuyPrice")); writtenSelfAttrNames.Add("BuyPrice");
+                }
+                if (!redirectedCardAttr && meta.WritesCooldown)
+                {
+                    writtenSelfCardAttrs.Add((card, "CooldownMax")); writtenSelfAttrNames.Add("CooldownMax");
+                    writtenSelfCardAttrs.Add((card, "Cooldown")); writtenSelfAttrNames.Add("Cooldown");
+                    writtenSelfCardAttrs.Add((card, "FlatCooldownReduction")); writtenSelfAttrNames.Add("FlatCooldownReduction");
+                    writtenSelfCardAttrs.Add((card, "PercentCooldownReduction")); writtenSelfAttrNames.Add("PercentCooldownReduction");
+                    writtenSelfCardAttrs.Add((card, "CooldownDisabled")); writtenSelfAttrNames.Add("CooldownDisabled");
+                    if (effectiveCardAttr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+                        || effectiveCardAttr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase))
+                    {
+                        writtenSelfCardAttrs.Add((card, "__HasCooldown")); writtenSelfAttrNames.Add("__HasCooldown");
+                    }
+                }
+                if (!redirectedCardAttr && meta.WritesTempoCost)
+                {
+                    writtenSelfCardAttrs.Add((card, "TempoCost")); writtenSelfAttrNames.Add("TempoCost");
+                    writtenSelfCardAttrs.Add((card, "FlatTempoCostReduction")); writtenSelfAttrNames.Add("FlatTempoCostReduction");
+                    writtenSelfCardAttrs.Add((card, "PercentTempoCostReduction")); writtenSelfAttrNames.Add("PercentTempoCostReduction");
+                }
+            }
+            else
+            {
+                writtenGlobalCardAttrs.Add(effectiveCardAttr);
+                if (!redirectedCardAttr && meta.WritesValueOrPrice)
+                {
+                    writtenGlobalCardAttrs.Add("Value");
+                    writtenGlobalCardAttrs.Add("SellPrice");
+                    writtenGlobalCardAttrs.Add("BuyPrice");
+                }
+                if (!redirectedCardAttr && meta.WritesCooldown)
+                {
+                    writtenGlobalCardAttrs.Add("CooldownMax");
+                    writtenGlobalCardAttrs.Add("Cooldown");
+                    writtenGlobalCardAttrs.Add("FlatCooldownReduction");
+                    writtenGlobalCardAttrs.Add("PercentCooldownReduction");
+                    writtenGlobalCardAttrs.Add("CooldownDisabled");
+                    if (effectiveCardAttr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
+                        || effectiveCardAttr.Equals("CooldownDisabled", StringComparison.OrdinalIgnoreCase))
+                    {
+                        writtenGlobalCardAttrs.Add("__HasCooldown");
+                    }
+                }
+                if (!redirectedCardAttr && meta.WritesTempoCost)
+                {
+                    writtenGlobalCardAttrs.Add("TempoCost");
+                    writtenGlobalCardAttrs.Add("FlatTempoCostReduction");
+                    writtenGlobalCardAttrs.Add("PercentTempoCostReduction");
+                }
+            }
+        }
+        if (meta.WritesPlayerAttr != null)
+        {
+            string pa = meta.WritesPlayerAttr;
+            writtenPlayerAttrs.Add(pa);
+            if (pa.Equals("HealthMax", StringComparison.OrdinalIgnoreCase))
+            {
+                writtenPlayerAttrs.Add("HealthMax"); writtenPlayerAttrs.Add("Health");
+                writtenPlayerAttrs.Add("MissingHealth"); writtenPlayerAttrs.Add("HealthPercent");
+            }
+            else if (pa.Equals("Health", StringComparison.OrdinalIgnoreCase))
+            {
+                writtenPlayerAttrs.Add("Health"); writtenPlayerAttrs.Add("MissingHealth"); writtenPlayerAttrs.Add("HealthPercent");
+            }
+            else if (pa.Equals("Rage", StringComparison.OrdinalIgnoreCase) || pa.Equals("RageMax", StringComparison.OrdinalIgnoreCase))
+            {
+                writtenPlayerAttrs.Add("Rage"); writtenPlayerAttrs.Add("RageMax");
+                writtenPlayerAttrs.Add("Enraged"); writtenPlayerAttrs.Add("EnragedDuration"); writtenPlayerAttrs.Add("EnragedDurationMax");
+            }
+            else if (pa.Equals("Enraged", StringComparison.OrdinalIgnoreCase)
+                || pa.Equals("EnragedDuration", StringComparison.OrdinalIgnoreCase)
+                || pa.Equals("EnragedDurationMax", StringComparison.OrdinalIgnoreCase))
+            {
+                writtenPlayerAttrs.Add("Enraged"); writtenPlayerAttrs.Add("EnragedDuration"); writtenPlayerAttrs.Add("EnragedDurationMax");
+            }
+            else if (pa.Equals("TempoGainCooldownMax", StringComparison.OrdinalIgnoreCase)
+                || pa.Equals("FlatTempoGainCooldownReduction", StringComparison.OrdinalIgnoreCase)
+                || pa.Equals("PercentTempoGainCooldownReduction", StringComparison.OrdinalIgnoreCase))
+            {
+                writtenPlayerAttrs.Add("TempoGainCooldownMax");
+                writtenPlayerAttrs.Add("FlatTempoGainCooldownReduction");
+                writtenPlayerAttrs.Add("PercentTempoGainCooldownReduction");
+            }
+        }
+    }
+
+    private static void ComputeLiveBoardDomainFingerprints(
+        CombatAuraPlanCache pc,
+        CombatAuraInputVersions inputVersions,
+        PlayerState p1,
+        PlayerState? p2,
+        out ulong hsfFp,
+        out ulong flyFp,
+        out ulong hcFp,
+        out ulong ammoFp,
+        out ulong extCardVerSum)
+    {
+        hsfFp = 14695981039346656037UL;
+        flyFp = 14695981039346656037UL;
+        hcFp = 14695981039346656037UL;
+        ammoFp = 14695981039346656037UL;
+        extCardVerSum = 0;
+
+        bool needHsf = pc.AnyDynamicReadsGenericStatus;
+        bool needFly = pc.AnyDynamicReadsFlying;
+        bool needHc = pc.AnyDynamicReadsHeatedChilled;
+        bool needAmmo = pc.AnyDynamicReadsAmmo;
+        bool needExt = inputVersions.HasExternalCardWriters && pc.WatchedGlobalCardAttrs.Count > 0;
+        if (!needHsf && !needFly && !needHc && !needAmmo && !needExt)
+            return;
+
+        void ScanList(List<CardInstance> cards, ref ulong hsf, ref ulong fly, ref ulong hc, ref ulong ammo, ref ulong extSum)
+        {
+            for (int i = 0; i < cards.Count; i++)
+            {
+                var c = cards[i];
+                if (needHsf)
+                {
+                    hsf = MixFnv64(hsf, (ulong)(uint)c.FreezeMs);
+                    hsf = MixFnv64(hsf, (ulong)(uint)c.SlowMs);
+                    hsf = MixFnv64(hsf, (ulong)(uint)c.HasteMs);
+                    hsf = MixFnv64(hsf, (c.IsDestroyed ? 1UL : 0UL) | (c.IsDisabled ? 2UL : 0UL));
+                }
+                if (needFly)
+                    fly = MixFnv64(fly, c.GetAttribute("Flying") > 0 ? 1UL : 0UL);
+                if (needHc)
+                    hc = MixFnv64(hc, (c.Heated ? 1UL : 0UL) | (c.Chilled ? 2UL : 0UL));
+                if (needAmmo)
+                {
+                    ammo = MixFnv64(ammo, (ulong)(uint)c.CurrentAmmo);
+                    ammo = MixFnv64(ammo, (ulong)(uint)c.EffectiveAmmoMax);
+                }
+                if (needExt)
+                    unchecked { extSum += (ulong)(uint)c.NonAuraVersion; }
+            }
+        }
+
+        ScanList(p1.Hand.Cards, ref hsfFp, ref flyFp, ref hcFp, ref ammoFp, ref extCardVerSum);
+        if (p1.Stash.Cards.Count > 0)
+            ScanList(p1.Stash.Cards, ref hsfFp, ref flyFp, ref hcFp, ref ammoFp, ref extCardVerSum);
+        if (p2 != null)
+        {
+            ScanList(p2.Hand.Cards, ref hsfFp, ref flyFp, ref hcFp, ref ammoFp, ref extCardVerSum);
+            if (p2.Stash.Cards.Count > 0)
+                ScanList(p2.Stash.Cards, ref hsfFp, ref flyFp, ref hcFp, ref ammoFp, ref extCardVerSum);
+        }
+    }
+
+    private static void CapturePostCommitBaselineFingerprints(
+        CombatAuraPlanCache pc,
+        CombatAuraInputVersions inputVersions,
+        PlayerState p1,
+        PlayerState? p2,
+        bool? sandstormActive,
+        bool trackedSnapshots)
+    {
+        for (int k = 0; k < pc.WatchedPlayerAttrs.Count; k++)
+        {
+            string pa = pc.WatchedPlayerAttrs[k];
+            pc.LastPostCommitP1PlayerVals[k] = p1.GetAttribute(pa);
+            pc.LastPostCommitP2PlayerVals[k] = p2 != null ? p2.GetAttribute(pa) : 0.0;
+        }
+        for (int k = 0; k < pc.WatchedGlobalCardAttrs.Count; k++)
+            pc.LastGlobalCardAttrVers[k] = inputVersions.GetCardAttrVersion(pc.WatchedGlobalCardAttrs[k]);
+
+        ComputeLiveBoardDomainFingerprints(
+            pc, inputVersions, p1, p2,
+            out pc.LastHasteSlowFreezeFp,
+            out pc.LastFlyingFp,
+            out pc.LastHeatedChilledFp,
+            out pc.LastAmmoFp,
+            out pc.LastExternalCardsNonAuraSum);
+
+        pc.LastCallTrackedSnapshots = trackedSnapshots;
+        pc.LastForceFullReevalVersion = inputVersions.ForceFullReevalVersion;
+        pc.LastOutputAttrSchemaVersion = inputVersions.OutputAttrSchemaVersion;
+        pc.LastTinyVersion = inputVersions.TinyVersion;
+        pc.LastAmmoVersion = inputVersions.AmmoVersion;
+        pc.LastSandstorm = sandstormActive == true;
+    }
+
+    private static bool FlyingGrantersEqual(
+        List<(CardInstance Target, CardInstance Source)> cached,
+        Dictionary<CardInstance, CardInstance> probe)
+    {
+        if (cached.Count != probe.Count) return false;
+        for (int i = 0; i < cached.Count; i++)
+        {
+            if (!probe.TryGetValue(cached[i].Target, out var src) || !ReferenceEquals(src, cached[i].Source))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool EvaluateSingleAuraIntoSlot(
+        in ActiveAuraEntry entry,
+        MemoizedAuraSlot slot,
+        PlayerState p1,
+        PlayerState? p2,
+        RuleScope scope,
+        int day,
+        int hour,
+        GameDataRepository? repo,
+        int timeMs,
+        bool? sandstormActive,
+        Random effectiveRng,
+        int auraRandomSeed,
+        AuraRandomLockState? randomLockState,
+        Dictionary<CardInstance, RuleExecutionContext.CardOwnerLocation> ownerMap,
+        bool trackFlying,
+        bool trackSnapshots,
+        ref int curSide,
+        ThreadScratch scratch,
+        AuraPerfCounter? perf)
+    {
+        var ctx = scratch.AuraCtx;
+        int wantSide = entry.IsP1 ? 0 : 1;
+        if (wantSide != curSide)
+        {
+            curSide = wantSide;
+            var owner = entry.IsP1 ? p1 : p2!;
+            var opp = entry.IsP1 ? p2 : p1;
+            ctx.ResetForAuraPass(
+                repo!, scope, owner, opp, effectiveRng, p1.PlayerId,
+                day, hour, timeMs, currentEncounterId: null, visitedEncounters: null, selectionCards: null, sandstormActive);
+            ctx.CardOwnerMap = ownerMap;
+        }
+
+        if (perf != null) perf.AppliedAurasEvaluated++;
+
+        var probe = scratch.SingleAuraProbe;
+        probe.Clear();
+        probe.TrackSnapshots = trackSnapshots;
+        var probeFly = (trackFlying && entry.Meta.WritesFlying) ? scratch.SingleAuraFlying : null;
+        probeFly?.Clear();
+
+        var card = entry.SourceCard;
+        var aura = entry.Aura;
+        ctx.SelfCard = card;
+        ctx.TriggerSourceCard = card;
+        ctx.TriggerTargetCard = null;
+
+        bool prereqOk = aura.Prerequisites == null || aura.Prerequisites.Count == 0
+            || ValueAndConditionEvaluator.EvaluatePrerequisites(aura.Prerequisites, ctx);
+        if (prereqOk && aura.Action != null)
+        {
+            ApplyAuraAction(aura.Action, card, aura, entry.Meta, entry.IsEnchAura, ctx, auraRandomSeed, randomLockState, probeFly, probe, scratch);
+        }
+
+        slot.LastSourceNonAuraVersion = card.NonAuraVersion;
+
+        bool sameOutput = slot.HasOutput
+            && slot.Output.EqualsBuffer(probe)
+            && (probeFly == null ? slot.FlyingGranters.Count == 0 : FlyingGrantersEqual(slot.FlyingGranters, probeFly));
+        if (sameOutput)
+            return false;
+
+        slot.Output.TrackSnapshots = trackSnapshots;
+        slot.Output.CopyFrom(probe);
+        slot.FlyingGranters.Clear();
+        if (probeFly != null && probeFly.Count > 0)
+        {
+            foreach (var (tgt, src) in probeFly)
+                slot.FlyingGranters.Add((tgt, src));
+        }
+        slot.CachedSnapshots.Clear();
+        if (trackSnapshots && !slot.Output.IsEmpty)
+            slot.Output.ExportSnapshots(slot.CachedSnapshots);
+        slot.HasOutput = true;
+        return true;
+    }
+
+    private static bool IsSlotExternallyDirty(
+        MemoizedAuraSlot slot,
+        CardInstance sourceCard,
+        bool[] changedPlayer,
+        bool[] changedGlobalCard,
+        byte changedStatusMask,
+        bool ammoChanged,
+        bool sandstormChanged,
+        bool outputSchemaChanged)
+    {
+        if (slot.NeverMemoize || !slot.HasOutput) return true;
+        if (slot.ReadsSelfOnly && sourceCard.NonAuraVersion != slot.LastSourceNonAuraVersion) return true;
+        if ((slot.StatusReadMask & changedStatusMask) != 0) return true;
+        if (slot.ReadsAmmo && ammoChanged) return true;
+        if (slot.ReadsSandstorm && sandstormChanged) return true;
+        if (slot.RequireExistingOutputAttr && outputSchemaChanged) return true;
+
+        var pIdx = slot.PlayerAttrIndices;
+        for (int i = 0; i < pIdx.Length; i++)
+        {
+            if (changedPlayer[pIdx[i]]) return true;
+        }
+        var gIdx = slot.GlobalCardAttrIndices;
+        for (int i = 0; i < gIdx.Length; i++)
+        {
+            if (changedGlobalCard[gIdx[i]]) return true;
+        }
+        return false;
+    }
+
+    private static bool IsTier2ExternallyDirty(
+        CombatAuraPlanCache pc,
+        bool[] changedPlayer,
+        bool[] changedGlobalCard,
+        byte changedStatusMask,
+        bool ammoChanged,
+        bool sandstormChanged,
+        bool outputSchemaChanged)
+    {
+        if (pc.CyclicAuras.Count == 0) return false;
+        if (pc.Tier2NeverMemoize) return true;
+        if ((pc.Tier2StatusReadMask & changedStatusMask) != 0) return true;
+        if (pc.Tier2ReadsAmmo && ammoChanged) return true;
+        if (pc.Tier2ReadsSandstorm && sandstormChanged) return true;
+        if (pc.Tier2RequireExistingOutputAttr && outputSchemaChanged) return true;
+        if (!pc.AreTier2WatchedSourcesUnchanged()) return true;
+
+        var pIdx = pc.Tier2PlayerAttrIndices;
+        for (int i = 0; i < pIdx.Length; i++)
+        {
+            if (changedPlayer[pIdx[i]]) return true;
+        }
+        var gIdx = pc.Tier2GlobalCardAttrIndices;
+        for (int i = 0; i < gIdx.Length; i++)
+        {
+            if (changedGlobalCard[gIdx[i]]) return true;
+        }
+        return false;
+    }
+
+    private static bool TryRunIncrementalCombatRecalc(
+        CombatAuraPlanCache pc,
+        CombatAuraInputVersions inputVersions,
+        PlayerState p1,
+        PlayerState? p2,
+        RuleScope scope,
+        int day,
+        int hour,
+        GameDataRepository? repo,
+        int timeMs,
+        bool? sandstormActive,
+        int effectiveAuraSeed,
+        AuraRandomLockState? effectiveLockState,
+        Dictionary<CardInstance, RuleExecutionContext.CardOwnerLocation> ownerMap,
+        bool trackFlying,
+        bool wantSnapshots,
+        ref List<AuraEffectTargetsSnapshot>? snapshotSink,
+        ThreadScratch scratch,
+        AuraPerfCounter? perf,
+        out List<AuraFlyingTransition> transitions,
+        out bool noOpUnchanged)
+    {
+        transitions = EmptyFlyingTransitions;
+        noOpUnchanged = false;
+
+        var changedPlayer = pc.ScratchChangedPlayerFlags;
+        for (int k = 0; k < pc.WatchedPlayerAttrs.Count; k++)
+        {
+            string pa = pc.WatchedPlayerAttrs[k];
+            double v1 = p1.GetAttribute(pa);
+            double v2 = p2 != null ? p2.GetAttribute(pa) : 0.0;
+            pc.ScratchCurP1PlayerVals[k] = v1;
+            pc.ScratchCurP2PlayerVals[k] = v2;
+            changedPlayer[k] = Math.Abs(v1 - pc.LastPostCommitP1PlayerVals[k]) > 1e-9
+                || Math.Abs(v2 - pc.LastPostCommitP2PlayerVals[k]) > 1e-9;
+        }
+
+        ComputeLiveBoardDomainFingerprints(
+            pc, inputVersions, p1, p2,
+            out ulong curHsfFp, out ulong curFlyFp, out ulong curHcFp, out ulong curAmmoFp, out ulong curExtSum);
+
+        bool externalCardsChanged = inputVersions.HasExternalCardWriters && curExtSum != pc.LastExternalCardsNonAuraSum;
+        var changedGlobalCard = pc.ScratchChangedCardAttrFlags;
+        for (int k = 0; k < pc.WatchedGlobalCardAttrs.Count; k++)
+        {
+            int curV = inputVersions.GetCardAttrVersion(pc.WatchedGlobalCardAttrs[k]);
+            pc.ScratchCurGlobalCardAttrVers[k] = curV;
+            changedGlobalCard[k] = externalCardsChanged || curV != pc.LastGlobalCardAttrVers[k];
+        }
+
+        byte changedStatusMask = 0;
+        if (pc.AnyDynamicReadsGenericStatus && curHsfFp != pc.LastHasteSlowFreezeFp)
+            changedStatusMask |= AuraCompiledMeta.StatusMaskGeneric;
+        if (pc.AnyDynamicReadsFlying && curFlyFp != pc.LastFlyingFp)
+            changedStatusMask |= AuraCompiledMeta.StatusMaskFlying;
+        if (pc.AnyDynamicReadsHeatedChilled && curHcFp != pc.LastHeatedChilledFp)
+            changedStatusMask |= AuraCompiledMeta.StatusMaskHeatedChilled;
+
+        bool ammoChanged = pc.AnyDynamicReadsAmmo && (inputVersions.AmmoVersion != pc.LastAmmoVersion || curAmmoFp != pc.LastAmmoFp);
+        bool sandstormChanged = pc.AnyDynamicReadsSandstorm && ((sandstormActive == true) != pc.LastSandstorm);
+        bool outputSchemaChanged = inputVersions.OutputAttrSchemaVersion != pc.LastOutputAttrSchemaVersion;
+
+        var changedWriteGlobalCardAttrs = scratch.WrittenGlobalCardAttrs;
+        var changedWriteSelfCardAttrs = scratch.WrittenSelfCardAttrs;
+        var changedWriteSelfAttrNames = scratch.WrittenSelfAttrNames;
+        var changedWritePlayerAttrs = scratch.WrittenPlayerAttrs;
+        var emptyTagSet = scratch.WrittenTagNames;
+        changedWriteGlobalCardAttrs.Clear();
+        changedWriteSelfCardAttrs.Clear();
+        changedWriteSelfAttrNames.Clear();
+        changedWritePlayerAttrs.Clear();
+        emptyTagSet.Clear();
+        bool changedWroteFlying = false;
+        bool changedWroteAmmoMax = false;
+
+        var effectiveRng = new Random(effectiveAuraSeed);
+        int curSide = -1;
+
+        // 阶段 I：清盘前探测所有输入变动的动态 Tier 0 光环（Tier 0 零光环依赖，读当前盘面与清盘后严格数学等价）
+        bool anyTier0Changed = false;
+        for (int i = 0; i < pc.DynamicIndependentAuras.Count; i++)
+        {
+            var entry = pc.DynamicIndependentAuras[i];
+            var slot = pc.DynamicTier0Slots[i];
+            if (!IsSlotExternallyDirty(slot, entry.SourceCard, changedPlayer, changedGlobalCard, changedStatusMask, ammoChanged, sandstormChanged, outputSchemaChanged))
+                continue;
+            if (EvaluateSingleAuraIntoSlot(entry, slot, p1, p2, scope, day, hour, repo, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, ownerMap, trackFlying, wantSnapshots, ref curSide, scratch, perf))
+            {
+                anyTier0Changed = true;
+                RecordSingleEntryWritesIntoSets(entry, changedWriteGlobalCardAttrs, changedWriteSelfCardAttrs, changedWriteSelfAttrNames, changedWritePlayerAttrs, ref changedWroteFlying, ref changedWroteAmmoMax);
+            }
+        }
+
+        // 阶段 II：若 Tier 0 零变化，则在清盘前探测所有输入变动的 Tier 1 光环（Tier 1 不读 Tier 1/2 写集，读当前盘面同样严格数学等价）
+        bool anyTier1Changed = false;
+        if (!anyTier0Changed)
+        {
+            for (int i = 0; i < pc.OneHopAuras.Count; i++)
+            {
+                var entry = pc.OneHopAuras[i];
+                var slot = pc.OneHopSlots[i];
+                if (!IsSlotExternallyDirty(slot, entry.SourceCard, changedPlayer, changedGlobalCard, changedStatusMask, ammoChanged, sandstormChanged, outputSchemaChanged))
+                    continue;
+                if (EvaluateSingleAuraIntoSlot(entry, slot, p1, p2, scope, day, hour, repo, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, ownerMap, trackFlying, wantSnapshots, ref curSide, scratch, perf))
+                {
+                    anyTier1Changed = true;
+                    RecordSingleEntryWritesIntoSets(entry, changedWriteGlobalCardAttrs, changedWriteSelfCardAttrs, changedWriteSelfAttrNames, changedWritePlayerAttrs, ref changedWroteFlying, ref changedWroteAmmoMax);
+                }
+            }
+        }
+
+        bool tier2ExtDirty = IsTier2ExternallyDirty(pc, changedPlayer, changedGlobalCard, changedStatusMask, ammoChanged, sandstormChanged, outputSchemaChanged);
+
+        // 阶段 III：零变动直接早退！（不清理、不重算、不推进 AttributeVersion、不触发快照差量）
+        if (!anyTier0Changed && !anyTier1Changed && !tier2ExtDirty)
+        {
+            scratch.AuraCtx.SelfCard = null;
+            scratch.AuraCtx.TriggerSourceCard = null;
+            scratch.AuraCtx.TriggerTargetCard = null;
+            for (int k = 0; k < pc.WatchedPlayerAttrs.Count; k++)
+            {
+                pc.LastPostCommitP1PlayerVals[k] = pc.ScratchCurP1PlayerVals[k];
+                pc.LastPostCommitP2PlayerVals[k] = pc.ScratchCurP2PlayerVals[k];
+            }
+            for (int k = 0; k < pc.WatchedGlobalCardAttrs.Count; k++)
+                pc.LastGlobalCardAttrVers[k] = pc.ScratchCurGlobalCardAttrVers[k];
+            pc.LastHasteSlowFreezeFp = curHsfFp;
+            pc.LastFlyingFp = curFlyFp;
+            pc.LastHeatedChilledFp = curHcFp;
+            pc.LastAmmoFp = curAmmoFp;
+            pc.LastExternalCardsNonAuraSum = curExtSum;
+            pc.LastOutputAttrSchemaVersion = inputVersions.OutputAttrSchemaVersion;
+            pc.LastAmmoVersion = inputVersions.AmmoVersion;
+            pc.LastSandstorm = sandstormActive == true;
+            noOpUnchanged = true;
+            return true;
+        }
+
+        // 阶段 IV：发生实际变动 → 精准靶向清理并按层选择性重算/回放
+        Dictionary<CardInstance, bool>? wasFlying = null;
+        if (trackFlying)
+        {
+            wasFlying = scratch.WasFlying;
+            wasFlying.Clear();
+            CaptureFlyingState(p1, wasFlying);
+            if (p2 != null) CaptureFlyingState(p2, wasFlying);
+        }
+
+        if (perf != null) perf.TotalPasses++;
+
+        void CommitTier0AndTier1FromCache(bool includeTier1)
+        {
+            if (!pc.CachedIndependentTags.IsEmpty)
+                pc.CachedIndependentTags.CommitTagsOnly();
+            if (!pc.StaticFixedStaging.IsEmpty)
+                pc.StaticFixedStaging.CommitAttrs();
+            for (int i = 0; i < pc.DynamicTier0Slots.Length; i++)
+            {
+                if (!pc.DynamicTier0Slots[i].Output.IsEmpty)
+                    pc.DynamicTier0Slots[i].Output.CommitAttrs();
+            }
+            if (includeTier1)
+            {
+                for (int i = 0; i < pc.OneHopSlots.Length; i++)
+                {
+                    if (!pc.OneHopSlots[i].Output.IsEmpty)
+                        pc.OneHopSlots[i].Output.CommitAttrs();
+                }
+            }
+        }
+
+        pc.ClearLastAffectedAuraModifiers();
+        CommitTier0AndTier1FromCache(includeTier1: !anyTier0Changed);
+
+        // 若 Tier 0 发生了变化，则在最新 Tier 0 盘面上仅重算外部输入变动或依赖了变更 Tier 0 写集的 Tier 1 光环
+        if (anyTier0Changed)
+        {
+            curSide = -1;
+            for (int i = 0; i < pc.OneHopAuras.Count; i++)
+            {
+                var entry = pc.OneHopAuras[i];
+                var slot = pc.OneHopSlots[i];
+                bool dirty = IsSlotExternallyDirty(slot, entry.SourceCard, changedPlayer, changedGlobalCard, changedStatusMask, ammoChanged, sandstormChanged, outputSchemaChanged)
+                    || IsAuraDependentOnWrites(entry.SourceCard, entry.Meta, changedWriteGlobalCardAttrs, changedWriteSelfCardAttrs, changedWriteSelfAttrNames, changedWritePlayerAttrs, emptyTagSet, wroteAnyTag: false, changedWroteFlying, changedWroteAmmoMax);
+                if (dirty)
+                {
+                    if (EvaluateSingleAuraIntoSlot(entry, slot, p1, p2, scope, day, hour, repo, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, ownerMap, trackFlying, wantSnapshots, ref curSide, scratch, perf))
+                    {
+                        anyTier1Changed = true;
+                        RecordSingleEntryWritesIntoSets(entry, changedWriteGlobalCardAttrs, changedWriteSelfCardAttrs, changedWriteSelfAttrNames, changedWritePlayerAttrs, ref changedWroteFlying, ref changedWroteAmmoMax);
+                    }
+                }
+            }
+            for (int i = 0; i < pc.OneHopSlots.Length; i++)
+            {
+                if (!pc.OneHopSlots[i].Output.IsEmpty)
+                    pc.OneHopSlots[i].Output.CommitAttrs();
+            }
+        }
+
+        scratch.AuraCtx.SelfCard = null;
+        scratch.AuraCtx.TriggerSourceCard = null;
+        scratch.AuraCtx.TriggerTargetCard = null;
+
+        // 判断 Tier 2 是否受本轮变动影响；若未受影响则直接零求值回放 LastTier2Staging
+        bool needTier2Reeval = tier2ExtDirty;
+        if (!needTier2Reeval && pc.CyclicAuras.Count > 0 && (anyTier0Changed || anyTier1Changed))
+        {
+            for (int i = 0; i < pc.CyclicAuras.Count; i++)
+            {
+                var ce = pc.CyclicAuras[i];
+                if (IsAuraDependentOnWrites(ce.SourceCard, ce.Meta, changedWriteGlobalCardAttrs, changedWriteSelfCardAttrs, changedWriteSelfAttrNames, changedWritePlayerAttrs, emptyTagSet, wroteAnyTag: false, changedWroteFlying, changedWroteAmmoMax))
+                {
+                    needTier2Reeval = true;
+                    break;
+                }
+            }
+        }
+
+        if (pc.CyclicAuras.Count > 0)
+        {
+            if (!needTier2Reeval)
+            {
+                if (!pc.LastTier2Staging.IsEmpty)
+                    pc.LastTier2Staging.Commit();
+            }
+            else
+            {
+                const int MaxAuraPasses = 5;
+                var prevDep = scratch.StagingA;
+                var nextDep = scratch.StagingB;
+                var depFly = trackFlying ? scratch.FlyingGranters : null;
+                prevDep.Clear();
+                nextDep.Clear();
+                prevDep.TrackSnapshots = wantSnapshots;
+                depFly?.Clear();
+
+                EvaluateAuraBatch(pc.CyclicAuras, p1, p2, scope, day, hour, repo, selectionCards: null, currentEncounterId: null, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters: null, ownerMap, depFly, prevDep, scratch, perf);
+                AuraStagingBuffer finalDep = prevDep;
+                bool converged = prevDep.IsEmpty;
+                if (!converged)
+                {
+                    prevDep.Commit();
+                    for (int pass = 2; pass <= MaxAuraPasses; pass++)
+                    {
+                        if (perf != null) perf.TotalPasses++;
+                        nextDep.Clear();
+                        nextDep.TrackSnapshots = wantSnapshots;
+                        depFly?.Clear();
+                        EvaluateAuraBatch(pc.CyclicAuras, p1, p2, scope, day, hour, repo, selectionCards: null, currentEncounterId: null, timeMs, sandstormActive, effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters: null, ownerMap, depFly, nextDep, scratch, perf);
+                        if (nextDep.EqualsBuffer(prevDep))
+                        {
+                            converged = true;
+                            break;
+                        }
+                        pc.ClearLastAffectedAuraModifiers();
+                        prevDep.ClearTargets();
+                        CommitTier0AndTier1FromCache(includeTier1: true);
+                        nextDep.Commit();
+                        finalDep = nextDep;
+                        (prevDep, nextDep) = (nextDep, prevDep);
+                    }
+                }
+
+                if (!converged)
+                {
+                    // 新形成真实反馈环：回退至完整冷启动成环流程
+                    pc.HasFullIncrementalBaseline = false;
+                    pc.HasRecordedAffectedTargets = false;
+                    return false;
+                }
+
+                pc.LastTier2Staging.Clear();
+                pc.LastTier2FlyingGranters.Clear();
+                pc.LastTier2Snapshots.Clear();
+                if (!finalDep.IsEmpty)
+                {
+                    pc.LastTier2Staging.TrackSnapshots = wantSnapshots;
+                    pc.LastTier2Staging.CopyFrom(finalDep);
+                    if (wantSnapshots)
+                        pc.LastTier2Staging.ExportSnapshots(pc.LastTier2Snapshots);
+                }
+                if (depFly != null && depFly.Count > 0)
+                {
+                    foreach (var (tgt, src) in depFly)
+                        pc.LastTier2FlyingGranters.Add((tgt, src));
+                }
+                pc.RefreshTier2WatchedSources();
+            }
+        }
+
+        // 刷新靶向清理集合与提交后基线指纹
+        pc.BeginRecordAffectedTargets();
+        pc.RecordAffectedFromBuffer(pc.CachedIndependentTags);
+        pc.RecordAffectedFromBuffer(pc.StaticFixedStaging);
+        for (int i = 0; i < pc.DynamicTier0Slots.Length; i++)
+            pc.RecordAffectedFromBuffer(pc.DynamicTier0Slots[i].Output);
+        for (int i = 0; i < pc.OneHopSlots.Length; i++)
+            pc.RecordAffectedFromBuffer(pc.OneHopSlots[i].Output);
+        pc.RecordAffectedFromBuffer(pc.LastTier2Staging);
+        pc.EndRecordAffectedTargets();
+
+        CapturePostCommitBaselineFingerprints(pc, inputVersions, p1, p2, sandstormActive, wantSnapshots);
+
+        if (wantSnapshots)
+        {
+            snapshotSink ??= new List<AuraEffectTargetsSnapshot>(64);
+            if (pc.StaticSnapshots.Count > 0)
+                snapshotSink.AddRange(pc.StaticSnapshots);
+            for (int i = 0; i < pc.DynamicTier0Slots.Length; i++)
+            {
+                var snaps = pc.DynamicTier0Slots[i].CachedSnapshots;
+                if (snaps.Count > 0) snapshotSink.AddRange(snaps);
+            }
+            for (int i = 0; i < pc.OneHopSlots.Length; i++)
+            {
+                var snaps = pc.OneHopSlots[i].CachedSnapshots;
+                if (snaps.Count > 0) snapshotSink.AddRange(snaps);
+            }
+            if (pc.LastTier2Snapshots.Count > 0)
+                snapshotSink.AddRange(pc.LastTier2Snapshots);
+        }
+
+        if (trackFlying && wasFlying != null)
+        {
+            var mergedFly = scratch.FlyingGranters;
+            mergedFly.Clear();
+            for (int i = 0; i < pc.LastTier2FlyingGranters.Count; i++)
+                mergedFly.TryAdd(pc.LastTier2FlyingGranters[i].Target, pc.LastTier2FlyingGranters[i].Source);
+            for (int i = 0; i < pc.OneHopSlots.Length; i++)
+            {
+                var fg = pc.OneHopSlots[i].FlyingGranters;
+                for (int fi = 0; fi < fg.Count; fi++)
+                    mergedFly.TryAdd(fg[fi].Target, fg[fi].Source);
+            }
+            for (int i = 0; i < pc.DynamicTier0Slots.Length; i++)
+            {
+                var fg = pc.DynamicTier0Slots[i].FlyingGranters;
+                for (int fi = 0; fi < fg.Count; fi++)
+                    mergedFly.TryAdd(fg[fi].Target, fg[fi].Source);
+            }
+            var trList = new List<AuraFlyingTransition>();
+            CollectFlyingTransitions(p1, wasFlying, mergedFly, trList);
+            if (p2 != null) CollectFlyingTransitions(p2, wasFlying, mergedFly, trList);
+            transitions = trList.Count == 0 ? EmptyFlyingTransitions : trList;
+        }
+        return true;
+    }
+
     private static bool IsAuraDependentOnWrites(
         CardInstance sourceCard,
         AuraCompiledMeta meta,
         HashSet<string> writtenGlobalCardAttrs,
         HashSet<(CardInstance Card, string Attr)> writtenSelfCardAttrs,
+        HashSet<string> writtenSelfAttrNames,
         HashSet<string> writtenPlayerAttrs,
         HashSet<string> writtenTagNames,
         bool wroteAnyTag,
@@ -2085,15 +3823,12 @@ public static class AuraEngine
                         return true;
                 }
             }
-            if (writtenSelfCardAttrs.Count > 0)
+            if (writtenSelfAttrNames.Count > 0)
             {
-                foreach (var (_, attr) in writtenSelfCardAttrs)
+                for (int i = 0; i < gReads.Length; i++)
                 {
-                    for (int i = 0; i < gReads.Length; i++)
-                    {
-                        if (string.Equals(gReads[i], attr, StringComparison.OrdinalIgnoreCase))
-                            return true;
-                    }
+                    if (writtenSelfAttrNames.Contains(gReads[i]))
+                        return true;
                 }
             }
         }
@@ -2298,34 +4033,22 @@ public static class AuraEngine
     {
         if (perf != null) perf.TotalPasses++;
         EvaluateAuraBatch(independentAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, auraRandomSeed, randomLockState, visitedEncounters, ownerMap, fixedFlyingGranters, fixedStaging, scratch, perf);
-        EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, auraRandomSeed, randomLockState, visitedEncounters, ownerMap, tier1FlyingGranters, prevTier1, scratch, perf);
-        AuraStagingBuffer.CommitSplit(fixedStaging, prevTier1);
+        if (!fixedStaging.IsEmpty)
+            fixedStaging.CommitAttrs();
 
-        AuraStagingBuffer finalTier1 = prevTier1;
-        if (oneHopAuras.Count > 0 && (!fixedStaging.IsEmpty || !prevTier1.IsEmpty))
+        if (oneHopAuras.Count > 0)
         {
-            if (perf != null) perf.TotalPasses++;
-            nextTier1.Clear();
-            nextTier1.TrackSnapshots = trackSnapshots;
-            tier1FlyingGranters?.Clear();
-            EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, auraRandomSeed, randomLockState, visitedEncounters, ownerMap, tier1FlyingGranters, nextTier1, scratch, perf);
-            if (!nextTier1.EqualsBuffer(prevTier1))
+            EvaluateAuraBatch(oneHopAuras, p1, p2, scope, day, hour, repo, selectionCards, currentEncounterId, timeMs, sandstormActive, effectiveRng, auraRandomSeed, randomLockState, visitedEncounters, ownerMap, tier1FlyingGranters, prevTier1, scratch, perf);
+            if (!prevTier1.IsEmpty)
             {
-                fixedStaging.ClearTargets();
-                prevTier1.ClearTargets();
-                AuraStagingBuffer.CommitSplit(fixedStaging, nextTier1);
-                finalTier1 = nextTier1;
-            }
-        }
-
-        if (!finalTier1.IsEmpty)
-        {
-            fixedStaging.AppendFrom(finalTier1);
-            if (fixedFlyingGranters != null && tier1FlyingGranters != null && tier1FlyingGranters.Count > 0)
-            {
-                foreach (var (tgt, src) in tier1FlyingGranters)
-                    fixedFlyingGranters[tgt] = src;
-                tier1FlyingGranters.Clear();
+                prevTier1.CommitAttrs();
+                fixedStaging.AppendFrom(prevTier1);
+                if (fixedFlyingGranters != null && tier1FlyingGranters != null && tier1FlyingGranters.Count > 0)
+                {
+                    foreach (var (tgt, src) in tier1FlyingGranters)
+                        fixedFlyingGranters[tgt] = src;
+                    tier1FlyingGranters.Clear();
+                }
             }
         }
     }
@@ -3225,7 +4948,7 @@ public static class AuraEngine
         return false;
     }
 
-    private sealed class AuraStagingBuffer
+    internal sealed class AuraStagingBuffer
     {
         public readonly List<(CardInstance Target, string Attr, string Op, double Value)> CardAttrs = new(32);
         public readonly List<(CardInstance Target, string Attr, string Op, double Value, string? EnchOwner)> EnchCardAttrs = new(4);
@@ -3301,6 +5024,14 @@ public static class AuraEngine
                 var playerList = bag.PlayerIds.Count > 0 ? new List<string>(bag.PlayerIds) : (IReadOnlyList<string>)Array.Empty<string>();
                 sink.Add(new AuraEffectTargetsSnapshot(key.SourceCardId, key.AuraId, cardList, playerList));
             }
+        }
+
+        public void CopyFrom(AuraStagingBuffer other)
+        {
+            bool keepSnapshots = TrackSnapshots;
+            Clear();
+            TrackSnapshots = keepSnapshots;
+            AppendFrom(other);
         }
 
         public void AppendFrom(AuraStagingBuffer other)
@@ -3489,7 +5220,7 @@ public static class AuraEngine
             third.CommitRemovedTags();
         }
 
-        private void CommitAttrs()
+        public void CommitAttrs()
         {
             for (int i = 0; i < CardAttrs.Count; i++)
             {

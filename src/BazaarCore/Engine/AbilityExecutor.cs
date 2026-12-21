@@ -93,9 +93,9 @@ public static class AbilityExecutor
         "TTriggerOnCardPerformedBurn", "TTriggerOnCardPerformedCharge", "TTriggerOnCardPerformedDamage",
         "TTriggerOnCardPerformedDestruction", "TTriggerOnCardPerformedFreeze", "TTriggerOnCardPerformedHaste",
         "TTriggerOnCardPerformedHeal", "TTriggerOnCardPerformedOverHeal", "TTriggerOnCardPerformedPoison",
-        "TTriggerOnCardPerformedRegen", "TTriggerOnCardPerformedReload", "TTriggerOnCardPerformedShield",
+        "TTriggerOnCardPerformedRage", "TTriggerOnCardPerformedRegen", "TTriggerOnCardPerformedReload", "TTriggerOnCardPerformedShield",
         "TTriggerOnCardPerformedSlow", "TTriggerOnCardAttributeChanged", "TTriggerOnPlayerAttributeChanged",
-        "TTriggerOnPlayerDamaged", "TTriggerOnPlayerEnraged", "TTriggerOnPlayerEnrageEnded", "TTriggerOnPlayerRagedWhileEnraged",
+        "TTriggerOnPlayerDamaged", "TTriggerOnPlayerEnraged", "TTriggerOnPlayerEnrageEnded", "TTriggerOnPlayerRaged", "TTriggerOnPlayerRagedWhileEnraged",
         "TTriggerOnPlayerDied", "TTriggerOnPlayerLeveledUp", "TTriggerOnPlayerLifeStealed",
         "TTriggerOnPlayerShielded", "TTriggerOnFightStarted", "TTriggerOnFightEnded",
         "TTriggerOnEncounterSelected", "TTriggerOnEncounterEntered", "TTriggerOnEncounterExited",
@@ -442,6 +442,7 @@ public static class AbilityExecutor
             case "TTriggerOnCardPerformedHeal":
             case "TTriggerOnCardPerformedOverHeal":
             case "TTriggerOnCardPerformedPoison":
+            case "TTriggerOnCardPerformedRage":
             case "TTriggerOnCardPerformedRegen":
             case "TTriggerOnCardPerformedReload":
             case "TTriggerOnCardPerformedShield":
@@ -450,12 +451,12 @@ public static class AbilityExecutor
                 bool sOk = trigger.Subject == null
                     ? true
                     : (trigger.Subject.Type?.StartsWith("TTargetPlayer", StringComparison.Ordinal) == true
-                        ? (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Subject, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer))
+                        ? MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx)
                         : (eventSourceCard != null && MatchesCardSubject(trigger.Subject, ownerCard, ownerPlayer, eventSourceCard, ctx)));
                 bool tOk = trigger.Target == null
                     ? true
                     : (trigger.Target.Type?.StartsWith("TTargetPlayer", StringComparison.Ordinal) == true
-                        ? (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Target, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer))
+                        ? MatchesPlayerSubjectZeroAlloc(trigger.Target, ownerCard, eventSubjectPlayer, ctx)
                         : (eventTargetCard != null && MatchesCardSubject(trigger.Target, ownerCard, ownerPlayer, eventTargetCard, ctx)));
                 return sOk && tOk;
             }
@@ -467,16 +468,15 @@ public static class AbilityExecutor
                     return false;
                 if (trigger.ChangeType == "Gain" && curVal <= prevVal) return false;
                 if (trigger.ChangeType == "Loss" && curVal >= prevVal) return false;
-                var ownerCtx = ctx.WithCards(ownerCard);
                 var prevNode = trigger.GetPreviousValueNode(GameDatabaseLoader.JsonOptions);
                 double? expectedPrev = prevNode != null
-                    ? ValueAndConditionEvaluator.EvaluateValue(prevNode, ownerCtx, 0)
+                    ? EvaluateTriggerValueWithOwnerZeroAlloc(prevNode, ownerCard, ctx)
                     : trigger.PreviousValue;
                 if (expectedPrev.HasValue && Math.Abs(prevVal - expectedPrev.Value) > 1e-6)
                     return false;
                 var curNode = trigger.GetCurrentValueNode(GameDatabaseLoader.JsonOptions);
                 double? expectedCur = curNode != null
-                    ? ValueAndConditionEvaluator.EvaluateValue(curNode, ownerCtx, 0)
+                    ? EvaluateTriggerValueWithOwnerZeroAlloc(curNode, ownerCard, ctx)
                     : trigger.CurrentValue;
                 if (expectedCur.HasValue)
                 {
@@ -508,7 +508,7 @@ public static class AbilityExecutor
                     return false;
                 if (trigger.ChangeType == "Gain" && curVal <= prevVal) return false;
                 if (trigger.ChangeType == "Loss" && curVal >= prevVal) return false;
-                bool pOk = trigger.Subject == null || (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Subject, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer));
+                bool pOk = trigger.Subject == null || MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx);
                 bool sOk = trigger.Source == null || (eventSourceCard != null && MatchesCardSubject(trigger.Source, ownerCard, ownerPlayer, eventSourceCard, ctx));
                 return pOk && sOk;
             }
@@ -521,7 +521,7 @@ public static class AbilityExecutor
                     if (!ValueAndConditionEvaluator.Compare(curVal, cmpOp, trigger.ComparisonAmount.Value))
                         return false;
                 }
-                bool pOk = trigger.Subject == null || (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Subject, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer));
+                bool pOk = trigger.Subject == null || MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx);
                 bool sOk = trigger.Source == null || (eventSourceCard != null && MatchesCardSubject(trigger.Source, ownerCard, ownerPlayer, eventSourceCard, ctx));
                 return pOk && sOk;
             }
@@ -535,7 +535,7 @@ public static class AbilityExecutor
                     if (!ValueAndConditionEvaluator.Compare(curVal, op, trigger.ComparisonAmount.Value))
                         return false;
                 }
-                bool pOk = trigger.Subject == null || (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Subject, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer));
+                bool pOk = trigger.Subject == null || MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx);
                 bool sOk = trigger.Source == null || (eventSourceCard != null && MatchesCardSubject(trigger.Source, ownerCard, ownerPlayer, eventSourceCard, ctx));
                 return pOk && sOk;
             }
@@ -545,7 +545,7 @@ public static class AbilityExecutor
                 if (curVal <= 0) return false;
                 var cmpNode = trigger.GetComparisonValueNode(GameDatabaseLoader.JsonOptions);
                 double? cmpAmt = cmpNode != null
-                    ? ValueAndConditionEvaluator.EvaluateValue(cmpNode, ctx.WithCards(ownerCard), 0)
+                    ? EvaluateTriggerValueWithOwnerZeroAlloc(cmpNode, ownerCard, ctx)
                     : trigger.GetFixedComparisonValue() ?? trigger.ComparisonAmount;
                 if (cmpAmt.HasValue)
                 {
@@ -553,14 +553,14 @@ public static class AbilityExecutor
                     if (!ValueAndConditionEvaluator.Compare(curVal, op, cmpAmt.Value))
                         return false;
                 }
-                bool pOk = trigger.Subject == null || (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Subject, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer));
+                bool pOk = trigger.Subject == null || MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx);
                 bool sOk = trigger.Source == null || (eventSourceCard != null && MatchesCardSubject(trigger.Source, ownerCard, ownerPlayer, eventSourceCard, ctx));
                 return pOk && sOk;
             }
 
             case "TTriggerOnPlayerLeveledUp":
             {
-                bool pOk = trigger.Subject == null || (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Subject, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer));
+                bool pOk = trigger.Subject == null || MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx);
                 if (!pOk) return false;
                 // P2-22：直接读取强类型 NewLevel，避免被强类型属性遮蔽而落空
                 int? targetLevel = trigger.Level ?? trigger.NewLevel;
@@ -587,10 +587,18 @@ public static class AbilityExecutor
             }
 
             case "TTriggerOnPlayerEnraged":
-            case "TTriggerOnPlayerEnrageEnded":
+            case "TTriggerOnPlayerRaged":
             case "TTriggerOnPlayerRagedWhileEnraged":
+            {
+                // 对齐原版 ITTriggerPlayerBaseWithCardSource：同时支持 Subject（玩家）与可选 Source（触发源卡）过滤
+                bool pOk = trigger.Subject == null || MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx);
+                bool sOk = trigger.Source == null || (eventSourceCard != null && MatchesCardSubject(trigger.Source, ownerCard, ownerPlayer, eventSourceCard, ctx));
+                return pOk && sOk;
+            }
+
+            case "TTriggerOnPlayerEnrageEnded":
             case "TTriggerOnPlayerDied":
-                return trigger.Subject == null || (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Subject, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer));
+                return trigger.Subject == null || MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx);
 
             case "TTriggerOnFightStarted":
                 return string.IsNullOrEmpty(trigger.CombatType) || string.Equals(trigger.CombatType, combatType, StringComparison.OrdinalIgnoreCase);
@@ -616,12 +624,88 @@ public static class AbilityExecutor
             case "TTriggerOnRunStarted":
             case "TTriggerOnSandstorm":
                 return trigger.Subject == null
-                    || (eventSubjectPlayer != null && TargetResolver.ResolvePlayers(trigger.Subject, ctx.WithCards(ownerCard)).Contains(eventSubjectPlayer));
+                    || MatchesPlayerSubjectZeroAlloc(trigger.Subject, ownerCard, eventSubjectPlayer, ctx);
 
             default:
                 RuleExecutionContext.NotifyUnknownRuleType(ctx, "TTrigger", eventType);
                 return false;
         }
+    }
+
+    private static bool MatchesPlayerSubjectZeroAlloc(RuleNode target, CardInstance ownerCard, PlayerState? candidate, RuleExecutionContext ctx)
+    {
+        if (candidate == null) return false;
+        var prevSelf = ctx.SelfCard;
+        var prevSrc = ctx.TriggerSourceCard;
+        var prevTgt = ctx.TriggerTargetCard;
+        ctx.SelfCard = ownerCard;
+        ctx.TriggerSourceCard = null;
+        ctx.TriggerTargetCard = null;
+        var players = TargetResolver.RentPlayerList(out bool pooled);
+        try
+        {
+            TargetResolver.ResolvePlayersInto(target, ctx, players);
+            for (int i = 0; i < players.Count; i++)
+            {
+                if (ReferenceEquals(players[i], candidate)) return true;
+            }
+            return false;
+        }
+        finally
+        {
+            TargetResolver.ReturnPlayerList(players, pooled);
+            ctx.SelfCard = prevSelf;
+            ctx.TriggerSourceCard = prevSrc;
+            ctx.TriggerTargetCard = prevTgt;
+        }
+    }
+
+    private static double EvaluateTriggerValueWithOwnerZeroAlloc(RuleNode valNode, CardInstance ownerCard, RuleExecutionContext ctx)
+    {
+        var prevSelf = ctx.SelfCard;
+        var prevSrc = ctx.TriggerSourceCard;
+        var prevTgt = ctx.TriggerTargetCard;
+        ctx.SelfCard = ownerCard;
+        ctx.TriggerSourceCard = null;
+        ctx.TriggerTargetCard = null;
+        try
+        {
+            return ValueAndConditionEvaluator.EvaluateValue(valNode, ctx, 0);
+        }
+        finally
+        {
+            ctx.SelfCard = prevSelf;
+            ctx.TriggerSourceCard = prevSrc;
+            ctx.TriggerTargetCard = prevTgt;
+        }
+    }
+
+    /// <summary>唯一入口收敛：当玩家 Rage 达到或超过 RageMax 且尚未狂暴时，重置 Rage、激活 Enraged 并派发 PlayerEnraged / TTriggerOnPlayerEnraged。</summary>
+    private static void TryCheckAndEnterEnraged(RuleExecutionContext ctx, CardInstance sourceCard, PlayerState target, string? actionType)
+    {
+        int rageMax = SafeMath.ToSafeInt(target.GetAttribute("RageMax"), 1, SafeMath.DefaultCombatMax);
+        if (target.Rage < rageMax || target.IsEnraged)
+            return;
+
+        double beforeZeroRage = target.GetAttribute("Rage");
+        target.Rage = 0;
+        target.EnragedRemainingMs = SafeMath.ToSafeInt(target.GetAttribute("EnragedDurationMax"), 1000, SafeMath.DefaultCombatMax);
+        target.CombatAdd["Enraged"] = 1.0;
+        target.CombatAdd["EnragedDuration"] = target.EnragedRemainingMs;
+        if (Math.Abs(beforeZeroRage) > 1e-6)
+            DispatchDetailed(ctx, "TTriggerOnPlayerAttributeChanged", ctx.SelfPlayer, sourceCard, null, target, "Rage", beforeZeroRage, 0);
+        ctx.EmitCombatEvent?.Invoke(new CombatEvent
+        {
+            TimeMs = ctx.TimeMs,
+            Type = CombatEventType.PlayerEnraged,
+            SourcePlayerId = ctx.SelfPlayer.PlayerId,
+            TargetPlayerId = target.PlayerId,
+            SourceCardInstanceId = sourceCard.InstanceId,
+            AbilityId = ctx.ActiveExecution.AbilityId,
+            ActionType = actionType,
+            IsSkillSource = sourceCard.Template.Type == "Skill"
+        });
+        DispatchDetailed(ctx, "TTriggerOnPlayerEnraged", ctx.SelfPlayer, sourceCard, null, target);
     }
 
     private static string NormalizeRunOutcome(string outcome)
@@ -1029,30 +1113,13 @@ public static class AbilityExecutor
                         }
                         if (Math.Abs(curRage - prevRage) > 1e-6)
                             DispatchDetailed(ctx, "TTriggerOnPlayerAttributeChanged", ctx.SelfPlayer, sourceCard, null, target, "Rage", prevRage, curRage);
-
-                        int rageMax = SafeMath.ToSafeInt(target.GetAttribute("RageMax"), 1, SafeMath.DefaultCombatMax);
-                        if (target.Rage >= rageMax && !target.IsEnraged)
+                        if (amount > 0)
                         {
-                            double beforeZeroRage = target.GetAttribute("Rage");
-                            target.Rage = 0;
-                            target.EnragedRemainingMs = SafeMath.ToSafeInt(target.GetAttribute("EnragedDurationMax"), 1000, SafeMath.DefaultCombatMax);
-                            target.CombatAdd["Enraged"] = 1.0;
-                            target.CombatAdd["EnragedDuration"] = target.EnragedRemainingMs;
-                            if (Math.Abs(beforeZeroRage) > 1e-6)
-                                DispatchDetailed(ctx, "TTriggerOnPlayerAttributeChanged", ctx.SelfPlayer, sourceCard, null, target, "Rage", beforeZeroRage, 0);
-                            ctx.EmitCombatEvent?.Invoke(new CombatEvent
-                            {
-                                TimeMs = ctx.TimeMs,
-                                Type = CombatEventType.PlayerEnraged,
-                                SourcePlayerId = ctx.SelfPlayer.PlayerId,
-                                TargetPlayerId = target.PlayerId,
-                                SourceCardInstanceId = sourceCard.InstanceId,
-                                AbilityId = ctx.ActiveExecution.AbilityId,
-                                ActionType = action.Type,
-                                IsSkillSource = sourceCard.Template.Type == "Skill"
-                            });
-                            DispatchDetailed(ctx, "TTriggerOnPlayerEnraged", ctx.SelfPlayer, sourceCard, null, target);
+                            DispatchDetailed(ctx, "TTriggerOnCardPerformedRage", ctx.SelfPlayer, sourceCard, null, target, "Rage", prevRage, curRage);
+                            DispatchDetailed(ctx, "TTriggerOnPlayerRaged", ctx.SelfPlayer, sourceCard, null, target, "Rage", prevRage, curRage);
                         }
+
+                        TryCheckAndEnterEnraged(ctx, sourceCard, target, action.Type);
                     }
                     return true;
                 }
@@ -1363,8 +1430,19 @@ public static class AbilityExecutor
                     var durationTarget = ResolveDurationTarget(action.Duration, ctx.Scope);
                     bool isTimedCombat = ctx.Scope == RuleScope.InCombat && action.Duration?.Type == "TCombatDuration";
                     int timedDurationMs = isTimedCombat ? Math.Max(1, action.Duration!.DurationInMs ?? 1000) : 0;
+                    bool isRageAttr = string.Equals(attr, "Rage", StringComparison.OrdinalIgnoreCase);
                     foreach (var target in TargetResolver.ResolvePlayers(action.Target, ctx))
                     {
+                        if (isRageAttr && target.IsEnraged)
+                        {
+                            // D1-P2-03 唯一入口收敛：狂暴期间经 TActionPlayerModifyAttribute 注入正向怒气时同样冻结并派发 TTriggerOnPlayerRagedWhileEnraged
+                            bool isPositiveRageGain =
+                                (string.Equals(op, "Add", StringComparison.OrdinalIgnoreCase) && val > 0)
+                                || (string.Equals(op, "Set", StringComparison.OrdinalIgnoreCase) && val > target.Rage);
+                            if (isPositiveRageGain)
+                                DispatchDetailed(ctx, "TTriggerOnPlayerRagedWhileEnraged", ctx.SelfPlayer, sourceCard, null, target, "Rage", target.Rage, target.Rage);
+                            continue;
+                        }
                         double prev = target.GetAttribute(attr);
                         int timedTokenId = 0;
                         if (isTimedCombat && ctx.OnTimedPlayerAttributeModifierWithTokenApplied != null
@@ -1406,6 +1484,15 @@ public static class AbilityExecutor
                             });
                         }
                         DispatchDetailed(ctx, "TTriggerOnPlayerAttributeChanged", ctx.SelfPlayer, sourceCard, null, target, attr, prev, cur);
+                        if (isRageAttr)
+                        {
+                            if (delta > 0)
+                            {
+                                DispatchDetailed(ctx, "TTriggerOnCardPerformedRage", ctx.SelfPlayer, sourceCard, null, target, "Rage", prev, cur);
+                                DispatchDetailed(ctx, "TTriggerOnPlayerRaged", ctx.SelfPlayer, sourceCard, null, target, "Rage", prev, cur);
+                            }
+                            TryCheckAndEnterEnraged(ctx, sourceCard, target, action.Type);
+                        }
                     }
                     return true;
                 }
@@ -1911,12 +1998,14 @@ public static class AbilityExecutor
                                 else
                                     card.CombatAdd["Flying"] = nextCombatFly;
                                 card.MarkAttributeDirty();
+                                card.MarkNonAuraDirty();
                             }
                         }
                         else if (card.CombatAdd.TryGetValue("Flying", out var negSuppress) && negSuppress < 0)
                         {
                             card.CombatAdd.Remove("Flying");
                             card.MarkAttributeDirty();
+                            card.MarkNonAuraDirty();
                         }
                         ApplyFlyingTransition(ctx, cardOwner, sourceCard, card, next, action.Type);
                         DispatchDetailed(ctx, "TTriggerOnCardAttributeChanged", cardOwner, sourceCard, card, cardOwner, "Flying", next ? 0 : 1, next ? 1 : 0);

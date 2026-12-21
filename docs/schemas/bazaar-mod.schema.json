@@ -3857,6 +3857,11 @@
           "type": "boolean",
           "default": false,
           "description": "是否清除原版卡牌任务（true 时客户端隐藏原版任务进度条与任务条目）"
+        },
+        "instanceOnly": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否严格限定仅按 InstanceId 匹配（如灵魂缝合、镜像左右反转、动态步骤卡），绝不写入 TemplateId/CustomCardId 桶以免污染同模板其他副本"
         }
       }
     },

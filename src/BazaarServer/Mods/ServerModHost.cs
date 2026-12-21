@@ -5,9 +5,12 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using BazaarCore.Data;
+using BazaarCore.Engine;
 using BazaarCore.Models;
 using BazaarCore.Mods;
+using BazaarCore.Runtime;
 using BazaarServer.Data;
 using BazaarServer.Game;
 
@@ -868,6 +871,12 @@ public sealed class ServerModHost
         return result;
     }
 
+    private static readonly Regex GraftAttrPlaceholderRegex = new(@"\{attr\.([A-Za-z0-9_]+)\}", RegexOptions.Compiled);
+    private static readonly HashSet<string> GraftDurationAttrNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CooldownMax", "HasteAmount", "SlowAmount", "FreezeAmount", "ChargeAmount"
+    };
+
     private CustomCardVisualBinding BuildGraftedCardBinding(
         RunState.CardEntry entry,
         GraftedCardData grafted,
@@ -880,16 +889,24 @@ public sealed class ServerModHost
             : new CustomCardVisualBinding
             {
                 InstanceId = entry.InstanceId,
-                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : (tpl?.Id ?? entry.TemplateId.ToString()),
+                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : $"graft:{entry.InstanceId}",
                 ModId = "wonderland-expeditions",
-                StandaloneTemplateId = entry.TemplateId.ToString(),
-                BaseVisualTemplateId = entry.TemplateId.ToString(),
+                StandaloneTemplateId = string.Empty,
+                BaseVisualTemplateId = string.Empty,
                 CardType = tpl?.Type ?? entry.Type.ToString(),
                 Size = entry.Size.ToString(),
                 VisualTarget = CustomCardVisualBinding.ResolveDefaultVisualTarget(tpl?.Type ?? entry.Type.ToString()),
                 IsPatchOverride = true,
                 IsCustomBorrowShell = false,
             };
+        // 严格实例级隔离：绝不通过原版 TemplateId 污染场上/背包中的同模板未缝合副本
+        b.InstanceId = entry.InstanceId;
+        b.InstanceOnly = true;
+        if (existing == null)
+        {
+            b.StandaloneTemplateId = string.Empty;
+            b.BaseVisualTemplateId = string.Empty;
+        }
 
         string hostTitleEn = !string.IsNullOrWhiteSpace(b.TitleEn)
             ? b.TitleEn!
@@ -911,22 +928,54 @@ public sealed class ServerModHost
         b.TitleZh = $"【缝合】{hostTitleZh} × {donorTitleZh}";
         b.TitleEn = $"[Grafted] {hostTitleEn} x {donorTitleEn}";
 
+        // 为客户端填充当前品阶有效属性回退表，防止非枚举属性或缝合新增属性出现裸露 attr.* 占位符
+        var core = entry.CoreCard;
+        string tierKey = (core?.Tier ?? CardTier.Bronze).ToString();
+        b.TierAttributes ??= new Dictionary<string, Dictionary<string, double>>(StringComparer.OrdinalIgnoreCase);
+        if (!b.TierAttributes.TryGetValue(tierKey, out var tierAttrMap) || tierAttrMap == null)
+        {
+            tierAttrMap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            b.TierAttributes[tierKey] = tierAttrMap;
+        }
+        PopulateTierAttributesFromCoreCard(core, grafted, tierAttrMap);
+
         // 确保主卡原有双语文案完整保留
         if (b.ActiveTooltipsZh.Count == 0 && b.PassiveTooltipsZh.Count == 0 && tpl?.Localization?.Tooltips is { Count: > 0 })
         {
             AppendLocalizedTemplateTooltips(tpl, b.ActiveTooltipsZh, b.PassiveTooltipsZh);
+            ResolveHostGraftedTooltipLines(core, tierAttrMap, b.ActiveTooltipsZh);
+            ResolveHostGraftedTooltipLines(core, tierAttrMap, b.PassiveTooltipsZh);
         }
 
-        // 追加灵魂缝合副段中文摘要与供体词条
+        // 若主卡携带有效主附魔且尚未写入 EnchantTooltipsZh，补齐其本地化词条，避免覆盖原版被动区时丢失主附魔文案
+        if (core != null
+            && !string.IsNullOrWhiteSpace(core.Enchantment)
+            && !string.Equals(core.Enchantment, "Tiny", StringComparison.OrdinalIgnoreCase)
+            && !b.EnchantTooltipsZh.ContainsKey(core.Enchantment))
+        {
+            var primaryEnchLines = TooltipFormatter.FormatEnchantmentTooltipsForInstance(core, core.Enchantment, _registry.ActiveLocalization);
+            if (primaryEnchLines.Count > 0)
+            {
+                b.EnchantTooltipsZh[core.Enchantment] = primaryEnchLines;
+            }
+        }
+
+        // 追加灵魂缝合副段中文摘要与供体词条（供体未迁入宿主的属性及 Custom_* 服务端直接插值，绝不泄露 attr.* 或串读宿主 Custom_*）
         string summaryLine = string.IsNullOrWhiteSpace(grafted.GraftedSummaryZh)
             ? $"【灵魂缝合·{donorTitleZh}】已融合供体属性、标签、附魔与主被动效果。"
             : $"【灵魂缝合·{donorTitleZh}】{grafted.GraftedSummaryZh}";
         b.PassiveTooltipsZh.Add(summaryLine);
         if (donorTpl?.Localization?.Tooltips is { Count: > 0 })
         {
+            CardTier donorTier = core?.Tier ?? CardTier.Bronze;
+            double attrScale = string.Equals(grafted.RecipeId, GraftedCardData.RecipeDualCore, StringComparison.OrdinalIgnoreCase) ? 1.0 : 0.75;
+            var donorProbe = new CardInstance(donorTpl, donorTier);
+
             var donorActive = new List<string>();
             var donorPassive = new List<string>();
             AppendLocalizedTemplateTooltips(donorTpl, donorActive, donorPassive);
+            ResolveDonorGraftedTooltipLines(core, donorProbe, attrScale, tierAttrMap, donorActive);
+            ResolveDonorGraftedTooltipLines(core, donorProbe, attrScale, tierAttrMap, donorPassive);
             for (int i = 0; i < donorActive.Count; i++)
                 b.ActiveTooltipsZh.Add($"〔缝合主动〕{donorActive[i]}");
             for (int i = 0; i < donorPassive.Count; i++)
@@ -952,12 +1001,16 @@ public sealed class ServerModHost
                 InstanceId = oppInstId,
                 CustomTemplateId = $"opp_graft:{oppInstId}",
                 ModId = "wonderland-expeditions",
+                StandaloneTemplateId = string.Empty,
+                BaseVisualTemplateId = string.Empty,
                 CardType = "Item",
                 Size = "Medium",
                 VisualTarget = "Item",
                 IsPatchOverride = true,
                 IsCustomBorrowShell = false,
             };
+        b.InstanceId = oppInstId;
+        b.InstanceOnly = true;
 
         var donorTpl = !string.IsNullOrWhiteSpace(grafted.DonorTemplateId)
             ? effRepo.GetCard(grafted.DonorTemplateId)
@@ -975,9 +1028,30 @@ public sealed class ServerModHost
         b.PassiveTooltipsZh.Add(summaryLine);
         if (donorTpl?.Localization?.Tooltips is { Count: > 0 })
         {
+            CardTier donorTier = CardTier.Gold;
+            double attrScale = string.Equals(grafted.RecipeId, GraftedCardData.RecipeDualCore, StringComparison.OrdinalIgnoreCase) ? 1.0 : 0.75;
+            var donorProbe = new CardInstance(donorTpl, donorTier);
+
+            b.TierAttributes ??= new Dictionary<string, Dictionary<string, double>>(StringComparer.OrdinalIgnoreCase);
+            if (!b.TierAttributes.TryGetValue(donorTier.ToString(), out var tierAttrMap) || tierAttrMap == null)
+            {
+                tierAttrMap = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                b.TierAttributes[donorTier.ToString()] = tierAttrMap;
+            }
+            if (grafted.GraftedAttrBonuses != null)
+            {
+                foreach (var (k, v) in grafted.GraftedAttrBonuses)
+                {
+                    if (!string.IsNullOrWhiteSpace(k) && double.IsFinite(v))
+                        tierAttrMap[k] = v;
+                }
+            }
+
             var donorActive = new List<string>();
             var donorPassive = new List<string>();
             AppendLocalizedTemplateTooltips(donorTpl, donorActive, donorPassive);
+            ResolveDonorGraftedTooltipLines(null, donorProbe, attrScale, tierAttrMap, donorActive);
+            ResolveDonorGraftedTooltipLines(null, donorProbe, attrScale, tierAttrMap, donorPassive);
             for (int i = 0; i < donorActive.Count; i++)
                 b.ActiveTooltipsZh.Add($"〔缝合主动〕{donorActive[i]}");
             for (int i = 0; i < donorPassive.Count; i++)
@@ -985,6 +1059,121 @@ public sealed class ServerModHost
         }
         b.DescZh = string.IsNullOrWhiteSpace(b.DescZh) ? summaryLine : $"{b.DescZh}\n{summaryLine}";
         return b;
+    }
+
+    private static void PopulateTierAttributesFromCoreCard(
+        CardInstance? core,
+        GraftedCardData? grafted,
+        Dictionary<string, double> tierAttrMap)
+    {
+        if (core != null)
+        {
+            foreach (var key in core.BaseAttributes.Keys)
+            {
+                if (string.IsNullOrWhiteSpace(key)) continue;
+                double val = core.GetAttribute(key);
+                if (double.IsFinite(val)) tierAttrMap[key] = val;
+            }
+            foreach (var key in core.PermanentAdd.Keys)
+            {
+                if (string.IsNullOrWhiteSpace(key)) continue;
+                double val = core.GetAttribute(key);
+                if (double.IsFinite(val)) tierAttrMap[key] = val;
+            }
+        }
+        if (grafted?.GraftedAttrBonuses != null)
+        {
+            foreach (var (key, bonus) in grafted.GraftedAttrBonuses)
+            {
+                if (string.IsNullOrWhiteSpace(key)) continue;
+                double val = core != null ? core.GetAttribute(key) : bonus;
+                if (double.IsFinite(val)) tierAttrMap[key] = val;
+            }
+        }
+    }
+
+    private static bool CoreCardHasAttributeKey(CardInstance? core, string attrName)
+    {
+        if (core == null || string.IsNullOrWhiteSpace(attrName)) return false;
+        if (core.BaseAttributes.ContainsKey(attrName) || core.PermanentAdd.ContainsKey(attrName))
+            return true;
+        if (core.GraftedData?.GraftedAttrBonuses != null && core.GraftedData.GraftedAttrBonuses.ContainsKey(attrName))
+            return true;
+        return Math.Abs(core.GetAttribute(attrName)) > 1e-9;
+    }
+
+    private static string FormatGraftAttrValue(string attrName, double rawVal)
+    {
+        bool isDur = GraftDurationAttrNames.Contains(attrName);
+        double disp = isDur && Math.Abs(rawVal) >= 100.0 ? rawVal / 1000.0 : rawVal;
+        double rounded = Math.Round(disp, isDur ? 2 : 1);
+        return rounded.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static void ResolveHostGraftedTooltipLines(
+        CardInstance? core,
+        Dictionary<string, double> tierAttrMap,
+        List<string> lines)
+    {
+        if (core == null || lines.Count == 0) return;
+        for (int i = 0; i < lines.Count; i++)
+        {
+            string line = lines[i];
+            if (string.IsNullOrEmpty(line) || line.IndexOf("{attr.", StringComparison.Ordinal) < 0) continue;
+            foreach (Match m in GraftAttrPlaceholderRegex.Matches(line))
+            {
+                string attrName = m.Groups[1].Value;
+                if (string.IsNullOrWhiteSpace(attrName)) continue;
+                if (!tierAttrMap.ContainsKey(attrName))
+                {
+                    double val = core.GetAttribute(attrName);
+                    if (double.IsFinite(val)) tierAttrMap[attrName] = val;
+                }
+            }
+        }
+    }
+
+    private static void ResolveDonorGraftedTooltipLines(
+        CardInstance? hostCore,
+        CardInstance donorProbe,
+        double attrScale,
+        Dictionary<string, double> tierAttrMap,
+        List<string> lines)
+    {
+        if (lines.Count == 0) return;
+        for (int i = 0; i < lines.Count; i++)
+        {
+            string line = lines[i];
+            if (string.IsNullOrEmpty(line) || line.IndexOf("{attr.", StringComparison.Ordinal) < 0) continue;
+            lines[i] = GraftAttrPlaceholderRegex.Replace(line, m =>
+            {
+                string attrName = m.Groups[1].Value;
+                if (string.IsNullOrWhiteSpace(attrName)) return m.Value;
+
+                bool isCustomAttr = attrName.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase);
+                bool hostHasAttr = !isCustomAttr && CoreCardHasAttributeKey(hostCore, attrName);
+                if (hostHasAttr)
+                {
+                    double hostVal = hostCore!.GetAttribute(attrName);
+                    if (double.IsFinite(hostVal) && !tierAttrMap.ContainsKey(attrName))
+                        tierAttrMap[attrName] = hostVal;
+                    return m.Value;
+                }
+
+                // 供体 Custom_* 或未迁入宿主的属性直接按供体真实数值插值，避免串读宿主 Custom_* 或裸露 attr.*
+                double donorVal = donorProbe.GetAttribute(attrName);
+                if (!isCustomAttr && Math.Abs(attrScale - 1.0) >= 1e-9 && Math.Abs(donorVal) > 1e-9)
+                {
+                    donorVal = Math.Abs(donorVal) >= 1.0
+                        ? Math.Round(donorVal * attrScale)
+                        : Math.Round(donorVal * attrScale, 3);
+                }
+                if (!double.IsFinite(donorVal)) donorVal = 0.0;
+                if (!isCustomAttr && !tierAttrMap.ContainsKey(attrName))
+                    tierAttrMap[attrName] = donorVal;
+                return FormatGraftAttrValue(attrName, donorVal);
+            });
+        }
     }
 
     private void AppendLocalizedTemplateTooltips(
@@ -1019,16 +1208,18 @@ public sealed class ServerModHost
             : new CustomCardVisualBinding
             {
                 InstanceId = entry.InstanceId,
-                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : entry.TemplateId.ToString(),
+                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : $"dynstep:{entry.InstanceId}",
                 ModId = "wonderland-expeditions",
-                StandaloneTemplateId = entry.TemplateId.ToString(),
-                BaseVisualTemplateId = entry.TemplateId.ToString(),
+                StandaloneTemplateId = string.Empty,
+                BaseVisualTemplateId = string.Empty,
                 CardType = entry.Type.ToString(),
                 Size = entry.Size.ToString(),
                 VisualTarget = CustomCardVisualBinding.ResolveDefaultVisualTarget(entry.Type.ToString()),
                 IsPatchOverride = true,
                 IsCustomBorrowShell = false,
             };
+        b.InstanceId = entry.InstanceId;
+        b.InstanceOnly = true;
 
         if (!string.IsNullOrWhiteSpace(dyn.TitleZh)) b.TitleZh = dyn.TitleZh!;
         if (!string.IsNullOrWhiteSpace(dyn.TitleEn)) b.TitleEn = dyn.TitleEn;
@@ -1055,16 +1246,18 @@ public sealed class ServerModHost
             : new CustomCardVisualBinding
             {
                 InstanceId = entry.InstanceId,
-                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : tpl.Id,
+                CustomTemplateId = !string.IsNullOrWhiteSpace(entry.CustomCardId) ? entry.CustomCardId! : $"mirror:{entry.InstanceId}",
                 ModId = "mirror-world",
-                StandaloneTemplateId = entry.TemplateId.ToString(),
-                BaseVisualTemplateId = entry.TemplateId.ToString(),
+                StandaloneTemplateId = string.Empty,
+                BaseVisualTemplateId = string.Empty,
                 CardType = tpl.Type,
                 Size = tpl.Size,
                 VisualTarget = CustomCardVisualBinding.ResolveDefaultVisualTarget(tpl.Type),
                 IsPatchOverride = true,
                 IsCustomBorrowShell = false,
             };
+        b.InstanceId = entry.InstanceId;
+        b.InstanceOnly = true;
 
         b.FlipArtHorizontal = true;
 

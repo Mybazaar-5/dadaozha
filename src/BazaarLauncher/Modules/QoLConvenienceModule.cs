@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using BazaarGameShared.Domain.Core.Types;
@@ -800,6 +801,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     // ReplayState
     private static Type _replayStateType;
     private static FieldInfo _replayWasPvpField;
+    private static FieldInfo _replayExitRequestedField;
     private static PropertyInfo _replayIsReplayingProp;
     private static MethodInfo _replayExitMethod;
 
@@ -821,7 +823,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static MethodInfo _skillResetPosMethod;
     private static MethodInfo _skillResetRigMethod;
     private static MethodInfo _skillShowVfxMethod;
-    private static int _cardFaceUpHash = Animator.StringToHash("FaceUp");
+    private static int _cardFaceUpHash;
     private static bool _cardFaceUpHashResolved;
 
     // ChestSceneController
@@ -1239,6 +1241,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         if (_replayStateType != null)
         {
             _replayWasPvpField ??= _replayStateType.GetField("_wasPVPCombat", anyInst);
+            _replayExitRequestedField ??= _replayStateType.GetField("_exitRequested", anyInst);
             _replayIsReplayingProp ??= _replayStateType.GetProperty("IsReplaying", anyInst);
             _replayExitMethod ??= _replayStateType.GetMethod("Exit", anyInst, null, Type.EmptyTypes, null);
         }
@@ -1277,6 +1280,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             _cardFaceUpHashResolved = true;
             try
             {
+                _cardFaceUpHash = Animator.StringToHash("FaceUp");
                 var animDefType = GameInspector.FindTypeSafe("AnimationParameterDefinitions", "TheBazaar.AnimationParameterDefinitions");
                 var faceUpFld = animDefType?.GetField("CardFaceUpParam", anyStatic);
                 if (faceUpFld != null)
@@ -1520,6 +1524,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             {
                 patcher.TryPatchMethod(
                     onEnter,
+                    prefix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ReplayStateOnEnterPrefix)),
                     postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ReplayStateOnEnterPostfix)),
                     optional: true,
                     label: "QoL.ReplayState.OnEnter");
@@ -2458,17 +2463,52 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
     // ── [减负 1] AutoSkipPvePostCombat ───────────────────────────────────────
 
-    private static void ReplayStateOnEnterPostfix(object __instance)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static float ReadUnityRealtimeRaw() => Time.realtimeSinceStartup;
+
+    private static float SafeRealtimeSinceStartup()
+    {
+        try { return ReadUnityRealtimeRaw(); }
+        catch { return 0f; }
+    }
+
+    /// <summary>
+    /// 在原版 ReplayState.OnEnter() 执行前完成当次状态复位，防止 OnEnter 内部同步触发
+    /// UpdateVictoriesAndPrestige() 或用户提前点回放/战报所置标志被 Postfix 误清。
+    /// </summary>
+    private static void ReplayStateOnEnterPrefix()
     {
         try
         {
             _pveReplayReady = false;
             _pveReplayUserCancelled = false;
             _pveReplayAutoSkipTriggered = false;
-            _pveReplayEnteredAt = Time.realtimeSinceStartup;
-            _pveReplayIsPvp = __instance != null && _replayWasPvpField?.GetValue(__instance) is bool pvp && pvp;
+            _pveReplayIsPvp = false;
+            _pveReplayEnteredAt = SafeRealtimeSinceStartup();
         }
         catch { }
+    }
+
+    /// <summary>
+    /// 原版 ReplayState.OnEnter() 会在首个 await 前写入 _wasPVPCombat；
+    /// Postfix 仅补充刷新 _pveReplayIsPvp，严禁覆写 _pveReplayReady / _pveReplayUserCancelled / _pveReplayAutoSkipTriggered。
+    /// </summary>
+    private static void ReplayStateOnEnterPostfix(object __instance)
+    {
+        SyncLiveReplayIsPvp(__instance);
+    }
+
+    private static bool SyncLiveReplayIsPvp(object replayState)
+    {
+        try
+        {
+            if (replayState != null && _replayWasPvpField?.GetValue(replayState) is bool pvp && pvp)
+            {
+                _pveReplayIsPvp = true;
+            }
+        }
+        catch { }
+        return _pveReplayIsPvp;
     }
 
     private static void ReplayStateReadyPostfix()
@@ -2493,6 +2533,16 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             return;
         }
 
+        // 实时兜底复核 _wasPVPCombat 与 _exitRequested，确保绝不误跳 PvP 或重复触发退场
+        if (SyncLiveReplayIsPvp(curState)) return;
+        if (_pveReplayUserCancelled) return;
+        if (_replayExitRequestedField?.GetValue(curState) is bool exitRequested && exitRequested)
+        {
+            _pveReplayAutoSkipTriggered = true;
+            _pveReplayReady = false;
+            return;
+        }
+
         bool isReplaying = _replayIsReplayingProp?.GetValue(curState) is bool rep && rep;
         var bm = GameInspector.GetBoardManagerCached();
         bool isRecapOpen = bm != null && !(bm is UnityEngine.Object bmUo && bmUo == null)
@@ -2506,7 +2556,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
         var dataState = GameInspector.GetDataCurrentState();
         string runStateName = GameInspector.GetMember(dataState, "StateName")?.ToString() ?? string.Empty;
-        float elapsed = Time.realtimeSinceStartup - _pveReplayEnteredAt;
+        float elapsed = SafeRealtimeSinceStartup() - _pveReplayEnteredAt;
 
         bool canSkip = QoLDecisionCore.ShouldAutoSkipPveReplay(
             featureEnabled: true,

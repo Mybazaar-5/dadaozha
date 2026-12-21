@@ -12,7 +12,7 @@ internal sealed partial class Desktop
 {
     int right14;
     TMP_Text detail14;
-    static readonly string[] names14 = { "金框", "翠栏", "铜章", "棱格", "简报" };
+    internal static readonly string[] StylePresetNames = { "金框", "翠栏", "铜章", "棱格", "简报" };
     static readonly string[] hues14 = { "#FFD48B", "#83E1D4", "#FFC481", "#F0BB70", "#E8CC94" };
     string Gold14 => hues14[right14];
 

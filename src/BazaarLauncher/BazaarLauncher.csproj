@@ -70,6 +70,8 @@
     <ProjectReference Include="..\BazaarModSdk\BazaarModSdk.csproj" />
     <!-- BUG-N06 双端共享纯数学公式单源链接，零外部 DLL 依赖 -->
     <Compile Include="..\BazaarCore\Models\CardGemLayoutMath.cs" Link="Shared\CardGemLayoutMath.cs" />
+    <!-- Code178-R8 PC 端快捷买入/出售提示金币图标内嵌资源 -->
+    <EmbeddedResource Include="Modules\DesktopR16\coin.png" LogicalName="coin.png" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="BepInEx"><HintPath>$(BepInExCore)\BepInEx.dll</HintPath><Private>false</Private></Reference>

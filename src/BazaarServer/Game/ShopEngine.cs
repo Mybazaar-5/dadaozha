@@ -109,6 +109,9 @@ public sealed class ShopEngine
     /// <summary>V4 可选历史图鉴目录引用（供档案馆 H2 PreRollHistoricalRevisions 商店预掷历史旧版使用）。</summary>
     public HistoricalCardCatalog? HistoricalCatalog { get; set; }
 
+    /// <summary>V4 奇境商店预抽历史版本（PreRollHistoricalRevisions）改写 HistoricalCardOverrides 后回调 RunEngine 刷新仓库与全盘重绑。</summary>
+    public Action? OnHistoricalOverridesMutated { get; set; }
+
     /// <summary>判定指定商店规则是否声明了奇境商品商店模式（而非仅用于 TagBlindChoice 的候选标签池）。</summary>
     public static bool IsShopRulesMerchant(EncounterShopRules? shopRules)
         => shopRules != null && (
@@ -7797,6 +7800,7 @@ public sealed class ShopEngine
 
         int attempts = 0;
         int maxAttempts = Math.Max(40, candidatePool.Count * 2);
+        bool mutatedHistoricalOverrides = false;
         while (dealtList.Count < targetCount && usedWidth < MaxShelfSlotWidth && attempts++ < maxAttempts)
         {
             bool wantCrossHero = shopRules.CrossHeroRatio > 0.0 && shelfRng.NextDouble() < Math.Clamp(shopRules.CrossHeroRatio, 0.0, 1.0);
@@ -7845,6 +7849,7 @@ public sealed class ShopEngine
                 {
                     _run.CustomRules.HistoricalCardOverrides ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     _run.CustomRules.HistoricalCardOverrides[cand.Id] = revKey!;
+                    mutatedHistoricalOverrides = true;
                 }
             }
             else
@@ -7871,6 +7876,11 @@ public sealed class ShopEngine
             usedTemplateIds.Add(cand.Id);
             dealtList.Add(entry);
             usedWidth += slotWidth;
+        }
+
+        if (mutatedHistoricalOverrides)
+        {
+            OnHistoricalOverridesMutated?.Invoke();
         }
     }
 

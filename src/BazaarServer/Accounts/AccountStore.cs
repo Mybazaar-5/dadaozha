@@ -811,8 +811,6 @@ public sealed class AccountStore : IDisposable
             acc.LocalRankPoints = Math.Clamp(acc.LocalRankPoints, 0, LocalRankStarsPerDivision - 1);
         }
         acc.LocalRankRating = Math.Clamp(acc.LocalRankRating, 0, 99999);
-        if (!acc.UnlockAllFoilCardSkins)
-            acc.AutoEquipAllFoilSkins = false;
     }
 
     private static string SerializeCareerJson(Account acc)
@@ -1687,10 +1685,10 @@ public sealed class AccountStore : IDisposable
     }
 
     /// <summary>
-    /// 切换「一键解锁全闪卡」与「一键自动装备全闪卡」开关（严禁修改或清空玩家真实开箱的 OpenedCardSkinIds）。
-    /// - equipAll=true：开启全闪卡解锁并开启自动装备；
-    /// - unequipAll=true：仅关闭自动装备（不破坏解锁态，除非同时显式传 unlockAllFoilCardSkins=false）；
-    /// - 关闭 UnlockAllFoilCardSkins 时自动联动关闭 AutoEquipAllFoilSkins 并立即无损回退至玩家真实开箱集合。
+    /// 独立切换「解锁全部闪卡」与「自动装备闪卡」双开关（严禁修改或清空玩家真实开箱的 OpenedCardSkinIds）：
+    /// - 两个开关 100% 独立持久化，互不强制开启或关闭；
+    /// - equipAll=true（一键双开快捷操作）：同时开启全闪卡解锁与自动装备；
+    /// - unequipAll=true：仅关闭自动装备（不破坏解锁态，除非同时显式传 unlockAllFoilCardSkins=false）。
     /// </summary>
     public FoilSkinPreferencesSnapshot UpdateFoilSkinPreferences(
         Account acc,
@@ -1722,17 +1720,11 @@ public sealed class AccountStore : IDisposable
             if (unlockAllFoilCardSkins.HasValue)
             {
                 nextUnlock = unlockAllFoilCardSkins.Value;
-                if (!nextUnlock)
-                    nextAuto = false;
             }
             if (autoEquipAllFoilSkins.HasValue)
             {
                 nextAuto = autoEquipAllFoilSkins.Value;
-                if (nextAuto && (!unlockAllFoilCardSkins.HasValue || unlockAllFoilCardSkins.Value))
-                    nextUnlock = true;
             }
-            if (!nextUnlock)
-                nextAuto = false;
 
             acc.UnlockAllFoilCardSkins = nextUnlock;
             acc.AutoEquipAllFoilSkins = nextAuto;

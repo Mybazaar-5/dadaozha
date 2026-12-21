@@ -460,6 +460,12 @@ public static class CombatSimulator
                 set.Add("SellPrice");
                 set.Add("BuyPrice");
             }
+            else if (attr.Equals("__HasCooldown", StringComparison.OrdinalIgnoreCase))
+            {
+                set.Add("__HasCooldown");
+                set.Add("CooldownMax");
+                set.Add("CooldownDisabled");
+            }
             else if (attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
                 || attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
                 || attr.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
@@ -490,16 +496,16 @@ public static class CombatSimulator
             return !string.IsNullOrEmpty(norm) && PlayerAttrs.Contains(norm);
         }
 
-        public bool MatchesCardAttr(CardInstance? card, string? attr)
+        public bool MatchesCardAttr(CardInstance? card, string? attr, bool nonNativeOutputAttrTransitioned = true)
         {
             if (HasUnknownAura) return true;
             if (string.IsNullOrEmpty(attr)) return false;
             if (GlobalCardAttrs.Contains(attr)) return true;
             if (card != null && SelfOnlyCardAttrs.TryGetValue(card, out var selfSet) && selfSet.Contains(attr))
                 return true;
-            if (RequireExistingOutputAttrs.Contains(attr))
+            if (RequireExistingOutputAttrs.Contains(attr) && nonNativeOutputAttrTransitioned)
             {
-                // 若卡牌原生 Base/Enchantment 已具备该属性，则 HasNonAuraAttribute 恒为 true 无需重算；仅非原生属性可能跨键跃迁
+                // 若卡牌原生 Base/Enchantment 已具备该属性，则 HasNonAuraAttribute 恒为 true 无需重算；仅非原生属性真实发生有无键跃迁时才标脏
                 if (card == null || (!card.BaseAttributes.ContainsKey(attr) && !card.EnchantmentBaseAttributes.ContainsKey(attr)))
                     return true;
             }
@@ -510,8 +516,7 @@ public static class CombatSimulator
                 || attr.Equals("Heated", StringComparison.OrdinalIgnoreCase)
                 || attr.Equals("Chilled", StringComparison.OrdinalIgnoreCase)))
                 return true;
-            if (DependsOnCardAmmo && (attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase)
-                || attr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase)))
+            if (DependsOnCardAmmo && attr.Equals("Ammo", StringComparison.OrdinalIgnoreCase))
                 return true;
             if (DependsOnCardTags && (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase)
                 || attr.Equals("Flying", StringComparison.OrdinalIgnoreCase)))
@@ -594,6 +599,19 @@ public static class CombatSimulator
         public TemporaryTransformFrame? StackFrame { get; init; }
     }
 
+    private sealed class CardAttrKeyComparer : IEqualityComparer<(CardInstance Card, string Attr)>
+    {
+        public static readonly CardAttrKeyComparer Instance = new();
+
+        public bool Equals((CardInstance Card, string Attr) x, (CardInstance Card, string Attr) y)
+            => ReferenceEquals(x.Card, y.Card) && string.Equals(x.Attr, y.Attr, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((CardInstance Card, string Attr) obj)
+            => HashCode.Combine(
+                System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj.Card),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Attr));
+    }
+
     private sealed class CachedCardSnapshotAttrs
     {
         public int Version = -1;
@@ -612,6 +630,11 @@ public static class CombatSimulator
         public int SellPrice;
         public bool AuraHeated;
         public bool AuraChilled;
+        public bool AuraFlying;
+        public bool HasActiveCooldown;
+        public bool CanCrit;
+        public bool DependsOnOwnerCrit;
+        public int RawCritChance;
         public IReadOnlyList<string>? Tags;
         public IReadOnlyList<string>? HiddenTags;
         public IReadOnlyList<string>? Heroes;
@@ -803,6 +826,9 @@ public static class CombatSimulator
         int tickStatGainExecs = 0;
         int auraRecalcDepth = 0;
         var auraTracker = new CombatAuraDependencyTracker();
+        var combatAuraPlanCache = new AuraEngine.CombatAuraPlanCache();
+        var combatAuraInputVersions = new AuraEngine.CombatAuraInputVersions();
+        var knownNonNativeOutputAttrKeys = new HashSet<(CardInstance Card, string Attr)>(CardAttrKeyComparer.Instance);
         bool auraDirty = false;
 
         // 轻量打野任务探针绑定（questProbe == null 时零分配、零采样开销）
@@ -1114,6 +1140,31 @@ public static class CombatSimulator
         void RefreshCombatAuraDependencyMask()
         {
             auraTracker.Rebuild(p1, p2);
+            combatAuraPlanCache.InvalidateAll();
+            knownNonNativeOutputAttrKeys.Clear();
+            if (auraTracker.RequireExistingOutputAttrs.Count > 0)
+            {
+                void SeedKnownOutputKeys(List<CardInstance> list)
+                {
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var c = list[i];
+                        foreach (var reqAttr in auraTracker.RequireExistingOutputAttrs)
+                        {
+                            if (!c.BaseAttributes.ContainsKey(reqAttr)
+                                && !c.EnchantmentBaseAttributes.ContainsKey(reqAttr)
+                                && c.HasNonAuraAttribute(reqAttr))
+                            {
+                                knownNonNativeOutputAttrKeys.Add((c, reqAttr));
+                            }
+                        }
+                    }
+                }
+                SeedKnownOutputKeys(p1.Hand.Cards);
+                SeedKnownOutputKeys(p2.Hand.Cards);
+                if (p1.Stash.Cards.Count > 0) SeedKnownOutputKeys(p1.Stash.Cards);
+                if (p2.Stash.Cards.Count > 0) SeedKnownOutputKeys(p2.Stash.Cards);
+            }
         }
 
         void RecalculateCombatAurasIfDynamic()
@@ -1134,7 +1185,34 @@ public static class CombatSimulator
 
         void MarkCardAttrDirty(CardInstance? card, string? attr)
         {
-            if (auraTracker.MatchesCardAttr(card, attr))
+            if (string.IsNullOrEmpty(attr)) return;
+            combatAuraInputVersions.BumpCardAttr(attr);
+            if (attr.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
+            {
+                combatAuraInputVersions.BumpTiny();
+                combatAuraPlanCache.InvalidateStaticStaging();
+            }
+            bool nonNativeOutputTransitioned = false;
+            if (auraTracker.RequireExistingOutputAttrs.Contains(attr))
+            {
+                if (card == null)
+                {
+                    nonNativeOutputTransitioned = true;
+                }
+                else if (!card.BaseAttributes.ContainsKey(attr) && !card.EnchantmentBaseAttributes.ContainsKey(attr))
+                {
+                    bool hasNow = card.HasNonAuraAttribute(attr);
+                    nonNativeOutputTransitioned = hasNow
+                        ? knownNonNativeOutputAttrKeys.Add((card, attr))
+                        : knownNonNativeOutputAttrKeys.Remove((card, attr));
+                }
+                if (nonNativeOutputTransitioned)
+                {
+                    combatAuraInputVersions.BumpOutputAttrSchema();
+                    combatAuraPlanCache.InvalidateStaticStaging();
+                }
+            }
+            if (auraTracker.MatchesCardAttr(card, attr, nonNativeOutputTransitioned))
                 auraDirty = true;
         }
 
@@ -1146,6 +1224,7 @@ public static class CombatSimulator
 
         void MarkCardAmmoDirty()
         {
+            combatAuraInputVersions.BumpAmmo();
             if (auraTracker.DependsOnCardAmmo || auraTracker.HasUnknownAura)
                 auraDirty = true;
         }
@@ -1154,7 +1233,7 @@ public static class CombatSimulator
         {
             if (!auraDirty) return;
             auraDirty = false;
-            RecalculateCombatAuras(emitFlyingTriggers);
+            RecalculateCombatAuras(emitFlyingTriggers, allowCyclicStep: true, fromDirtyFlush: true);
             ClampSideAmmo(p1);
             ClampSideAmmo(p2);
         }
@@ -1375,9 +1454,12 @@ public static class CombatSimulator
             }
         }
 
-        void RecalculateCombatAuras(bool emitFlyingTriggers = true, bool allowCyclicStep = true)
+        void RecalculateCombatAuras(bool emitFlyingTriggers = true, bool allowCyclicStep = true, bool fromDirtyFlush = false)
         {
             auraDirty = false;
+            if (!fromDirtyFlush)
+                combatAuraInputVersions.BumpForceFullReeval();
+            combatAuraInputVersions.HasExternalCardWriters = hexRuntime != null || (mechanicRuntime != null && mechanicRuntime.HasCustomInterceptors);
             if (auraRecalcDepth >= 4) return;
             bool hasPrevTrackedAuras = prevAuraTargets != null && prevAuraTargets.Count > 0;
             if (!auraTracker.HasAnyCombatAura && !AuraEngine.HasAnyAuraSource(p1, p2) && !AuraEngine.HasAnyAppliedAuraModifiers(p1, p2) && !hasPrevTrackedAuras)
@@ -1445,7 +1527,9 @@ public static class CombatSimulator
                     auraRandomSeed: combatAuraSeed,
                     randomLockState: combatAuraRandomLocks,
                     cyclicAuraState: combatCyclicAuraState,
-                    allowCyclicStep: allowCyclicStep);
+                    allowCyclicStep: allowCyclicStep,
+                    planCache: combatAuraPlanCache,
+                    inputVersions: combatAuraInputVersions);
                 if (fightStarted && metricsSink != null)
                 {
                     int p1MaxDelta = p1.HealthMax - p1MaxBefore;
@@ -2469,6 +2553,8 @@ public static class CombatSimulator
                     if (evName is "TTriggerOnCardPerformedDestruction" or "TTriggerOnCardDisabled")
                     {
                         CancelPendingMulticasts(tgt ?? src);
+                        if (evName == "TTriggerOnCardDisabled")
+                            combatAuraPlanCache.InvalidateAll();
                     }
                     if (evName is "TTriggerOnCardPerformedDestruction" or "TTriggerOnCardRepaired")
                     {
@@ -3528,41 +3614,56 @@ public static class CombatSimulator
                 if (isSubjectSide && savingCard != null && !ReferenceEquals(card, savingCard)) return;
 
                 var ab = entry.Ability;
-                var abCtx = baseCtx.WithCards(card, sourceCard, targetCard);
-                // D1-P2-06：每次触发实时注入沙暴态（含禁用沙暴与自定义 SandstormStartOffsetMs）
-                ValueAndConditionEvaluator.SetSandstormActive(abCtx, sandstormActive);
+                // 零分配前置过滤：绝大多数候选技能不匹配触发器或前置条件，复用 baseCtx 现场保存/还原卡片引用，仅真正入队或执行时才克隆独立 abCtx
+                var prevSelfCard = baseCtx.SelfCard;
+                var prevTrigSrcCard = baseCtx.TriggerSourceCard;
+                var prevTrigTgtCard = baseCtx.TriggerTargetCard;
+                baseCtx.SelfCard = card;
+                baseCtx.TriggerSourceCard = sourceCard;
+                baseCtx.TriggerTargetCard = targetCard;
+                ValueAndConditionEvaluator.SetSandstormActive(baseCtx, sandstormActive);
 
+                RuleExecutionContext CloneBoundCtx()
+                {
+                    var cloned = baseCtx.WithCards(card, sourceCard, targetCard);
+                    ValueAndConditionEvaluator.SetSandstormActive(cloned, sandstormActive);
+                    return cloned;
+                }
+
+                try
+                {
                 if (executeAllImmediate)
                 {
-                    if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", abCtx))
+                    if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", baseCtx))
                         return;
 
                     var immCounterKind = SelfCounterAbilityClassifier.Classify(card, ab, eventType, isCombat: true);
                     if (immCounterKind == SelfCounterAbilityKind.ConditionalPostReset)
                     {
                         localDeferredCounters ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
-                        localDeferredCounters.Add((owner, card, ab, abCtx, true));
+                        localDeferredCounters.Add((owner, card, ab, CloneBoundCtx(), true));
                     }
                     else if (immCounterKind == SelfCounterAbilityKind.LimiterIncrement)
                     {
-                        if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                        if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, baseCtx))
                             return;
                         localDeferredCounters ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
-                        localDeferredCounters.Add((owner, card, ab, abCtx, false));
+                        localDeferredCounters.Add((owner, card, ab, CloneBoundCtx(), false));
                     }
                     else if (ab.Action?.Type is "TActionCardTransform" or "TActionCardTransformDestroyed" or "TActionCardMirrorTransform")
                     {
                         if (!TryReserveAbilityLimit(card, ab))
                             return;
                         localImmediateTransforms ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext)>(2);
-                        localImmediateTransforms.Add((owner, card, ab, abCtx));
+                        localImmediateTransforms.Add((owner, card, ab, CloneBoundCtx()));
                     }
                     else
                     {
-                        if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                        if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, baseCtx))
                             return;
                         if (!TryReserveAbilityLimit(card, ab))
                             return;
+                        var abCtx = CloneBoundCtx();
                         // 先序 Immediate 状态修改（如 Grabinator 0/1/6）立即执行，供后续联动能力（2）实时读取最新 Custom_*
                         FlushDirtyAurasIfNeeded();
                         var prevAb = activeExec.AbilityId;
@@ -3604,17 +3705,17 @@ public static class CombatSimulator
                         && !ReferenceEquals(sourceCard, card))
                         return;
 
-                    if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", abCtx))
+                    if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", baseCtx))
                         return;
 
                     // 条件触发后的计数重置（如 28 个战斗技能 Ab[2] Counter Reset）：
                     // 延迟至同轮末尾并实时重估 Prerequisites，确保先序 ThresholdIncrement 已完成递增且主效果 Ab[0] 已消费阈值。
                     localDeferredCounters ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
-                    localDeferredCounters.Add((owner, card, ab, abCtx, true));
+                    localDeferredCounters.Add((owner, card, ab, CloneBoundCtx(), true));
                     return;
                 }
 
-                if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, abCtx))
+                if (!ValueAndConditionEvaluator.EvaluatePrerequisites(ab.Prerequisites, baseCtx))
                     return;
 
                 if (eventType == "TTriggerOnCardAttributeChanged"
@@ -3623,7 +3724,7 @@ public static class CombatSimulator
                     && !ReferenceEquals(sourceCard, card))
                     return;
 
-                if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", abCtx))
+                if (!AbilityExecutor.MatchesTrigger(ab.Trigger, eventType, card, owner, sourceCard, targetCard, subjectPlayer, attrChanged, prev, cur, combatType, "", baseCtx))
                     return;
 
                 if (isSelfCardFired)
@@ -3631,10 +3732,11 @@ public static class CombatSimulator
                     if (!TryReserveAbilityLimit(card, ab))
                         return;
                     localImmediate ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext)>(4);
-                    localImmediate.Add((owner, card, ab, abCtx));
+                    localImmediate.Add((owner, card, ab, CloneBoundCtx()));
                 }
                 else if (counterKind == SelfCounterAbilityKind.ThresholdIncrement)
                 {
+                    var abCtx = CloneBoundCtx();
                     // 阈值触发型自增计数（如 Shield Bash / Flurry of Blows / Alacrity 等 28 个战斗技能 Ab[1]）：
                     // 在同轮匹配循环内就地立即递增，确保紧随其后的主效果 Ab[0] 在第 N 次事件当刻立即满足阈值（消除每 N 次退化为 N+1 次缺陷）。
                     FlushDirtyAurasIfNeeded();
@@ -3661,7 +3763,7 @@ public static class CombatSimulator
                     // 限次型自增计数（Equal 0 / LessThan 上界保护，如 Hard Shell / Rigged / Healthy Jolt / Jack of All Trades）：
                     // 在同轮匹配完成后即时更新，确保首次/前 N 次主效果顺利通过门控，且不占用 250ms ICD 槽位。
                     localDeferredCounters ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext, bool)>(2);
-                    localDeferredCounters.Add((owner, card, ab, abCtx, false));
+                    localDeferredCounters.Add((owner, card, ab, CloneBoundCtx(), false));
                 }
                 else if (isSyncRootEvent
                     || string.Equals(card.Template.Type, "PlayerEffect", StringComparison.OrdinalIgnoreCase)
@@ -3677,7 +3779,7 @@ public static class CombatSimulator
                         tickImmediateExecs++;
                     }
                     localImmediate ??= new List<(PlayerState, CardInstance, AbilityDefinition, RuleExecutionContext)>(4);
-                    localImmediate.Add((owner, card, ab, abCtx));
+                    localImmediate.Add((owner, card, ab, CloneBoundCtx()));
                 }
                 else
                 {
@@ -3720,6 +3822,13 @@ public static class CombatSimulator
                         });
                         queuedTriggerTotal++;
                     }
+                }
+                }
+                finally
+                {
+                    baseCtx.SelfCard = prevSelfCard;
+                    baseCtx.TriggerSourceCard = prevTrigSrcCard;
+                    baseCtx.TriggerTargetCard = prevTrigTgtCard;
                 }
             }
 
@@ -4011,6 +4120,53 @@ public static class CombatSimulator
             }
         }
 
+        // BUG-4WL6（天穹锻炉）：将战中海克斯临时升阶回调接通至 CombatEventType.CardUpgraded + 拓扑/光环重算 + TTriggerOnCardUpgraded，
+        // 确保客户端战斗回放实时呈现升阶动画/边框变化，且新阶基础属性、解锁光环与能力立即生效。
+        if (hexRuntime != null)
+        {
+            hexRuntime.OnCardTemporarilyUpgraded = (upgOwner, upgCard, newTier, upgTimeMs) =>
+            {
+                CardInstance? hexSkillCard = null;
+                for (int si = 0; si < upgOwner.Skills.Count; si++)
+                {
+                    var sk = upgOwner.Skills[si];
+                    if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(sk.Template.Id, out var hid)
+                        && string.Equals(hid, "hex_p_sky_forge", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hexSkillCard = sk;
+                        break;
+                    }
+                }
+
+                if (recordEvents)
+                {
+                    Emit(new CombatEvent
+                    {
+                        TimeMs = upgTimeMs,
+                        Type = CombatEventType.CardUpgraded,
+                        SourcePlayerId = upgOwner.PlayerId,
+                        TargetPlayerId = upgOwner.PlayerId,
+                        SourceCardInstanceId = hexSkillCard?.InstanceId,
+                        TriggerSourceCardInstanceId = hexSkillCard?.InstanceId ?? upgCard.InstanceId,
+                        TargetCardInstanceId = upgCard.InstanceId,
+                        Value = (int)newTier,
+                        Detail = newTier.ToString(),
+                        ActionType = "TActionCardUpgrade",
+                        IsSkillSource = hexSkillCard != null
+                    });
+                }
+
+                InvalidateCardOwnerMap();
+                triggerIndexDirty = true;
+                tempoIntervalDirty = true;
+                RefreshCombatAuraDependencyMask();
+                auraDirty = true;
+                FlushDirtyAurasIfNeeded();
+
+                DispatchEvent("TTriggerOnCardUpgraded", upgOwner, upgCard, upgCard, upgOwner);
+            };
+        }
+
         void ProcessIcdQueues()
         {
             if (queuedTriggerTotal <= 0) return;
@@ -4202,6 +4358,20 @@ public static class CombatSimulator
                     bool keyDeleted = hadKeyBefore && !exp.Card.HasAnyAttributeKey(exp.Attribute);
                     if (Math.Abs(cur - prev) > 1e-6 || keyDeleted || derivedCdChanged)
                     {
+                        combatAuraInputVersions.BumpCardAttr(exp.Attribute);
+                        if (derivedCdChanged)
+                            combatAuraInputVersions.BumpCardAttr("CooldownMax");
+                        if (exp.Attribute.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
+                        {
+                            combatAuraInputVersions.BumpTiny();
+                            combatAuraPlanCache.InvalidateStaticStaging();
+                        }
+                        if (keyDeleted)
+                        {
+                            knownNonNativeOutputAttrKeys.Remove((exp.Card, exp.Attribute));
+                            combatAuraInputVersions.BumpOutputAttrSchema();
+                            combatAuraPlanCache.InvalidateStaticStaging();
+                        }
                         var owner = FindCardOwnerFast(exp.Card) ?? p2;
                         if (exp.Attribute.Equals("Tiny", StringComparison.OrdinalIgnoreCase))
                         {
@@ -4522,6 +4692,7 @@ public static class CombatSimulator
                 if (Math.Abs(baseC8) > 1e-9)
                     card.CombatAdd["Custom_8"] = -baseC8;
                 card.MarkAttributeDirty();
+                card.MarkNonAuraDirty();
                 MarkCardAttrDirty(card, "Custom_8");
             }
             RecalculateCombatAurasIfDynamic();
@@ -4914,7 +5085,9 @@ public static class CombatSimulator
                     prebuiltCardOwnerMap: cardOwnerMap,
                     auraRandomSeed: combatAuraSeed,
                     randomLockState: combatAuraRandomLocks,
-                    cyclicAuraState: combatCyclicAuraState);
+                    cyclicAuraState: combatCyclicAuraState,
+                    planCache: combatAuraPlanCache,
+                    inputVersions: combatAuraInputVersions);
                 ClampSideAmmo(p1);
                 ClampSideAmmo(p2);
                 tempoIntervalDirty = true;
@@ -6944,10 +7117,6 @@ public static class CombatSimulator
             return SafeMath.ToSafeInt(raw * mult, 0, SafeMath.CardAttributeCap);
         }
 
-        static bool CardCanCritInCombat(CardInstance c)
-            => c.HasHiddenTag("CanCrit")
-            || (string.Equals(c.Template.Type, "Item", StringComparison.OrdinalIgnoreCase) && c.HasActiveCooldown);
-
         static int ReadCooldownMaxMs(CardInstance c, double sideModCdr, int sideMinFloorMs)
             => ComputeEffectiveCardCooldownMaxMs(c, sideModCdr, sideMinFloorMs);
 
@@ -7081,14 +7250,32 @@ public static class CombatSimulator
                         cached = new CachedCardSnapshotAttrs();
                         attrCache[c] = cached;
                     }
-                    if (cached.Version != c.AttributeVersion || cached.OwnerCritStamp != ownerCritStamp)
+                    if (cached.Version != c.AttributeVersion)
                     {
-                        bool canCrit = CardCanCritInCombat(c);
+                        bool hasActiveCd = c.HasActiveCooldown;
+                        bool canCrit = c.HasHiddenTag("CanCrit")
+                            || (string.Equals(c.Template.Type, "Item", StringComparison.OrdinalIgnoreCase) && hasActiveCd);
                         int rawCrit = ReadIntAttr(c, "CritChance");
                         int rawMulticast = Math.Max(0, ReadIntAttr(c, "Multicast"));
+                        bool dependsOwnerCrit = canCrit;
+                        if (!dependsOwnerCrit)
+                        {
+                            for (int ci = 0; ci < CardCritOutputPairs.Length; ci++)
+                            {
+                                if (c.HasAnyAttributeKey(CardCritOutputPairs[ci].CritAttr))
+                                {
+                                    dependsOwnerCrit = true;
+                                    break;
+                                }
+                            }
+                        }
 
                         cached.Version = c.AttributeVersion;
                         cached.OwnerCritStamp = ownerCritStamp;
+                        cached.HasActiveCooldown = hasActiveCd;
+                        cached.CanCrit = canCrit;
+                        cached.DependsOnOwnerCrit = dependsOwnerCrit;
+                        cached.RawCritChance = rawCrit;
                         cached.AmmoMax = c.EffectiveAmmoMax;
                         cached.CooldownMaxMs = ReadCooldownMaxMs(c, sideModCdr, sideMinFloorMs);
                         cached.DamageAmount = ScalePositiveDisplayInt(ReadIntAttr(c, "DamageAmount"), sideDmgDotMult);
@@ -7100,28 +7287,42 @@ public static class CombatSimulator
                         cached.CritChance = canCrit
                             ? SafeMath.ToSafeInt((double)rawCrit + ownerCritChance + sideBonusCrit, 0, SafeMath.CardAttributeCap)
                             : Math.Clamp(rawCrit, 0, SafeMath.CardAttributeCap);
-                        cached.Multicast = (sideBonusMulticast > 0 && c.HasActiveCooldown)
+                        cached.Multicast = (sideBonusMulticast > 0 && hasActiveCd)
                             ? Math.Clamp(Math.Max(1, rawMulticast) + sideBonusMulticast, 1, MaxMulticastCasts)
                             : rawMulticast;
                         cached.Lifesteal = ReadIntAttr(c, "Lifesteal");
                         cached.SellPrice = c.GetSellPrice(prices);
                         cached.AuraHeated = c.GetAttribute("Heated") > 0;
                         cached.AuraChilled = c.GetAttribute("Chilled") > 0;
+                        cached.AuraFlying = c.GetAttribute("Flying") > 0 || c.HasTag("Flying");
                         cached.Tags = c.GetAllTags().ToArray();
                         cached.HiddenTags = c.GetAllHiddenTags().ToArray();
                         cached.Heroes = c.GetAllHeroes().ToArray();
                         cached.CustomAttrs = ReadCustomAttrsSparse(c);
                         cached.ExtraAttrs = ReadExtraAttrsSparse(c, owner, canCrit, sideCritPctDelta);
                     }
+                    else if (cached.DependsOnOwnerCrit && cached.OwnerCritStamp != ownerCritStamp)
+                    {
+                        cached.OwnerCritStamp = ownerCritStamp;
+                        cached.CritChance = cached.CanCrit
+                            ? SafeMath.ToSafeInt((double)cached.RawCritChance + ownerCritChance + sideBonusCrit, 0, SafeMath.CardAttributeCap)
+                            : Math.Clamp(cached.RawCritChance, 0, SafeMath.CardAttributeCap);
+                        cached.ExtraAttrs = ReadExtraAttrsSparse(c, owner, cached.CanCrit, sideCritPctDelta);
+                    }
                 }
                 else
                 {
-                    bool canCrit = CardCanCritInCombat(c);
+                    bool hasActiveCd = c.HasActiveCooldown;
+                    bool canCrit = c.HasHiddenTag("CanCrit")
+                        || (string.Equals(c.Template.Type, "Item", StringComparison.OrdinalIgnoreCase) && hasActiveCd);
                     int rawCrit = ReadIntAttr(c, "CritChance");
                     int rawMulticast = Math.Max(0, ReadIntAttr(c, "Multicast"));
                     cached = new CachedCardSnapshotAttrs
                     {
                         OwnerCritStamp = ownerCritStamp,
+                        HasActiveCooldown = hasActiveCd,
+                        CanCrit = canCrit,
+                        RawCritChance = rawCrit,
                         AmmoMax = c.EffectiveAmmoMax,
                         CooldownMaxMs = ReadCooldownMaxMs(c, sideModCdr, sideMinFloorMs),
                         DamageAmount = ScalePositiveDisplayInt(ReadIntAttr(c, "DamageAmount"), sideDmgDotMult),
@@ -7133,13 +7334,14 @@ public static class CombatSimulator
                         CritChance = canCrit
                             ? SafeMath.ToSafeInt((double)rawCrit + ownerCritChance + sideBonusCrit, 0, SafeMath.CardAttributeCap)
                             : Math.Clamp(rawCrit, 0, SafeMath.CardAttributeCap),
-                        Multicast = (sideBonusMulticast > 0 && c.HasActiveCooldown)
+                        Multicast = (sideBonusMulticast > 0 && hasActiveCd)
                             ? Math.Clamp(Math.Max(1, rawMulticast) + sideBonusMulticast, 1, MaxMulticastCasts)
                             : rawMulticast,
                         Lifesteal = ReadIntAttr(c, "Lifesteal"),
                         SellPrice = c.GetSellPrice(prices),
                         AuraHeated = c.GetAttribute("Heated") > 0,
                         AuraChilled = c.GetAttribute("Chilled") > 0,
+                        AuraFlying = c.GetAttribute("Flying") > 0 || c.HasTag("Flying"),
                         Tags = c.GetAllTags().ToArray(),
                         HiddenTags = c.GetAllHiddenTags().ToArray(),
                         Heroes = c.GetAllHeroes().ToArray(),
@@ -7148,16 +7350,21 @@ public static class CombatSimulator
                     };
                 }
 
-                double cd = Math.Max(sideMinFloorMs, cached.CooldownMaxMs > 0 ? cached.CooldownMaxMs : ReadCooldownMaxMs(c, sideModCdr, sideMinFloorMs));
+                float progress01 = 0f;
+                if (cached.HasActiveCooldown)
+                {
+                    double cd = Math.Max(sideMinFloorMs, cached.CooldownMaxMs > 0 ? cached.CooldownMaxMs : ReadCooldownMaxMs(c, sideModCdr, sideMinFloorMs));
+                    progress01 = (float)Math.Clamp(c.CooldownProgressMs / cd, 0, 1);
+                }
                 var frame = new CardCooldownFrame
                 {
                     InstanceId = c.InstanceId,
-                    Progress01 = c.HasActiveCooldown ? (float)Math.Clamp(c.CooldownProgressMs / cd, 0, 1) : 0f,
+                    Progress01 = progress01,
                     IsHasted = c.HasteMs > 0,
                     IsSlowed = c.SlowMs > 0,
                     IsFrozen = c.FreezeMs > 0,
-                    // 修复 P1-6：使用 IsCardFlying 覆盖光环赋予的飞行态；严格区分 IsTransformed 与真实摧毁/禁用
-                    IsFlying = IsCardFlying(c),
+                    // 修复 P1-6：使用 cached.AuraFlying 覆盖光环赋予的飞行态；严格区分 IsTransformed 与真实摧毁/禁用
+                    IsFlying = c.IsFlying || cached.AuraFlying,
                     IsDestroyed = !c.IsTransformed && (c.IsDestroyed || c.IsDisabled),
                     Ammo = c.CurrentAmmo,
                     HasteMs = c.HasteMs,

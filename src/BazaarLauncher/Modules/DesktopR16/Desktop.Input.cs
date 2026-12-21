@@ -66,7 +66,8 @@ internal sealed partial class Desktop
             label: "DesktopR16.HealthBarController.UpdateMaxHealth");
 
         // EncounterController.ProceedClick 已由 CompatAuditPatch.UpperAreaRootFix 唯一挂载并委托至 OnEncounterProceedClick；
-        // 若后续需要独立挂载，可按架构门禁决定是否启用。
+        // ItemController.DoDrop（Code178-R8 快捷买入）统一由本 Patcher 托管，卸载自动释放。
+        InitExtra178();
         _patcher.LogSummary("[DesktopR16] 补丁安装汇总");
     }
 
@@ -100,6 +101,7 @@ internal sealed partial class Desktop
 
     bool Preview5(Component c, PointerEventData ev)
     {
+        if (Pref("original178")) return true;
         var data = Get(c, "CurrentTooltipData");
         var card = Get(c, "CardData");
         if (card?.GetType().Name != "CombatEncounterCard" || data?.GetType().Name != "CardTooltipData" || Get(data, "Monster") == null || Get(data, "CardInstance") != card || !Selected5(card)) return true;
@@ -401,6 +403,7 @@ internal sealed partial class Desktop
                 if (actions5) MaskObject6(actions5, modal || ReadingWild16());
                 bool hide = modal || actions5 || menu14 && menu14.activeSelf;
                 SyncEvent7(mod);
+                TickExtra178(mod);
                 bool detail = hide || tooltip && tooltip.gameObject.activeInHierarchy || Get(mod, "_encounterPreviewGo") is GameObject p && p && p.activeInHierarchy;
                 if (detail || hasDetail5) Mask5(mod, "_combatControlGo", detail);
                 Dock6(detail);

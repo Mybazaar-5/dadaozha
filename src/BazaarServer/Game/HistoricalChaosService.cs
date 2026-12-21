@@ -38,7 +38,10 @@ public static class HistoricalChaosService
     /// 遍历对局内全部 Item / Skill，将 <see cref="CardInstance"/> 绑定至 <paramref name="newRepo"/> 对应模板，
     /// 完整保留三层附魔（严守 Rule I）、三层属性修正、合法可见标签（严守 Layer 1 禁写 Tiny）、方向反转、灵魂缝合与跨尺寸无损重排。
     /// </summary>
-    public static int RebindCardsForHistoricalOverrides(RunState run, GameDataRepository newRepo)
+    public static int RebindCardsForHistoricalOverrides(
+        RunState run,
+        GameDataRepository newRepo,
+        ICollection<string>? tierChangedCardIds = null)
     {
         ArgumentNullException.ThrowIfNull(run);
         ArgumentNullException.ThrowIfNull(newRepo);
@@ -63,6 +66,7 @@ public static class HistoricalChaosService
 
             var oldCore = entry.CoreCard;
             var oldSize = entry.Size;
+            var prevEntryTier = entry.Tier;
             var clampedTier = SpawnQueryEngine.ClampToSupportedTier(newTpl, oldCore.Tier);
 
             var rebound = new CardInstance(newTpl, clampedTier, enchantment: null, instanceId: entry.InstanceId);
@@ -200,10 +204,36 @@ public static class HistoricalChaosService
             var newSize = entry.Type == ECardType.Skill
                 ? ShopEngine.ParseSize(newTpl.Size)
                 : ToEntryCardSize(rebound.EffectiveSize);
-            entry.Tier = ShopEngine.ParseTier(rebound.Tier.ToString());
+            var newEntryTier = ShopEngine.ParseTier(rebound.Tier.ToString());
+            bool tierChanged = newEntryTier != prevEntryTier;
+            entry.Tier = newEntryTier;
             entry.Size = newSize;
             entry.BindAlignedCoreCard(rebound);
             EnchantmentConvergenceHub.RegisterEntryEnchantmentState(run, entry, bumpRevisionIfMultiEnchant: false);
+
+            // Bug J 根治：历史版本重绑（跨日版本乱战/摇号/奇境预抽）后必须同步刷新标准买卖价、全量有效属性、标签与强推字典，
+            // 并收集品阶被钳制变更的玩家卡牌 ID 供上游向客户端发射 GameSimEventCardUpgraded，防止客户端 Tier/属性与服务端脱节导致商店融合卡死。
+            var stdPrices = newRepo.GameMode.StandardPrices;
+            if (entry.Type == ECardType.Item)
+            {
+                var baseSize = ShopEngine.ParseSize(rebound.Template.Size);
+                var (buy, sell) = ShopEngine.PriceFor(baseSize, newEntryTier, stdPrices);
+                if (!entry.IsFreeCandidate)
+                    entry.Attributes[ECardAttributeType.BuyPrice] = buy;
+                if (!rebound.BaseAttributes.ContainsKey("SellPrice") && !rebound.PermanentAdd.ContainsKey("SellPrice"))
+                    entry.Attributes[ECardAttributeType.SellPrice] = sell;
+            }
+            else if (entry.Type == ECardType.Skill)
+            {
+                if (!entry.IsFreeCandidate)
+                    entry.Attributes[ECardAttributeType.BuyPrice] = stdPrices.GetSkillBuyPrice(rebound.Tier);
+                entry.Attributes[ECardAttributeType.SellPrice] = stdPrices.GetSkillSellPrice(rebound.Tier);
+            }
+            _ = run.SyncEntryFromCoreCardAndDiff(entry, stdPrices, emitAuraRefreshEvent: false);
+            foreach (var (attrType, attrVal) in entry.Attributes)
+                entry.PendingForceSyncAttributes[attrType] = attrVal;
+            if (tierChanged && entry.Owner == ECombatantId.Player)
+                tierChangedCardIds?.Add(entry.InstanceId);
 
             if (entry.Type == ECardType.Item && entry.Owner == ECombatantId.Player)
             {
