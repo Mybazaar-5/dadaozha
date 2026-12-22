@@ -71,8 +71,8 @@ public sealed class ShopEngine
         {
             [EHero.Pygmalien] = "5df1c571-e80e-492d-ae4c-78e4fb1e1ee8", // Pygmalien's Loft (Start Skill)
             [EHero.Dooley] = "69bc6d15-487a-43cd-9b7f-d0652853d991",    // Dooley's Crib (Start Run)
-            [EHero.Mak] = "001a960b-7ffb-4156-9fc1-1121eb93fb9e",       // Mak's Laboratory (Start Run)
-            [EHero.Stelle] = "d6c69fd2-7493-4b55-af18-eab0695cf16a",    // Stelle's Workshop (Start Run)
+            [EHero.Mak] = "054e937d-553e-41a5-951b-62550f870f93",       // Zosima (Level Up)（S21 移除 Mak's Laboratory，改用资产完备的 Mak 技能遭遇）
+            [EHero.Stelle] = "210003fa-a20d-4ad1-9ada-d5fad5bf9f89",    // Nufu（S21 移除 Stelle's Workshop，改用资产完备的通用技能遭遇）
             [EHero.Jules] = "c4e01347-bcbc-e164-c848-544774f80599",     // Nonna (Jules 专属资产有效技能开局)
             // Vanessa's Quarters (6e33409d / b10b084f) 的 ArtKey (c85a98b4c88018cd07424b5007424b50) 缺失于 catalog.bin，
             // 在 ResolveValidStarterEncounterId 中将被白名单自动拦下并切往 Nufu，同时仍复用 6e33409d 的精选技能列表，避免客户端 InvalidKeyException。
@@ -1285,14 +1285,7 @@ public sealed class ShopEngine
                     tierExemptIds.Add(econId);
             }
 
-            // Patch 20.2：Grand Opening（Days 3–9）接入中槽奇遇池
-            if (actualDay is >= 3 and <= 9)
-            {
-                if (TryIncludeGuidOnlyEvent(allHourlyEvents, includedEventIds, CardPool.GrandOpeningEncounterId, IsEligibleEncounter))
-                    tierExemptIds.Add(CardPool.GrandOpeningEncounterId);
-            }
-
-            // Patch 20.2：Mysterious Portal（实测 Day 6+）与 The Cult（实测 Day 6+）接入中槽奇遇池
+            // Patch 20.2：Mysterious Portal（实测 Day 6+）与 The Cult（实测 Day 6+）接入中槽奇遇池（S21 已移除 Grand Opening）
             double cultMysteryMult = GetCategoryMultiplier(EEncounterWeightCategory.EventCultAndMystery);
             if (actualDay >= 6 && cultMysteryMult > 0.0)
             {
@@ -3439,6 +3432,13 @@ public sealed class ShopEngine
 
         var spawnContext = coreTpl?.SelectionContext?.SpawnContext ?? poolTpl?.SelectionContext?.SpawnContext;
         var goodsKind = ResolveMerchantGoodsKind(poolTpl, coreTpl, spawnContext, isMerchant);
+
+        // S21 旅行社（The Travel Agent）改版为直出 3 张探险门票，带官方 Day < 6 / < 9 / < 10 过期前置；
+        // 按自建服「远征门票永不过期」规则，Day 6+ / 无尽高天进旅行社时统一按 Day 5 评估门票前置，确保 3 张门票全天可买。
+        if (string.Equals(encounterTemplateId, CardPool.TravelAgentEncounterId, StringComparison.OrdinalIgnoreCase) && day >= 6)
+        {
+            ctx.CurrentDay = 5;
+        }
 
         // V13.1 问题 #6：无尽/加时天数（Day > NumberOfDays，如 Day 11+）遇 Wishing Fountain 等仅定义 Day 1..10 分支的事件时，
         // 若原始天数无法命中任何 TPrerequisiteRun 天数分支、而钳制至 NumberOfDays（Day 10）可命中，则优雅回退至上限日，
@@ -7428,8 +7428,7 @@ public sealed class ShopEngine
 
         string id = poolTpl?.Id ?? coreTpl?.Id ?? string.Empty;
         if (id.Equals(CardArchetypeIndex.NufuEncounterId, StringComparison.OrdinalIgnoreCase) ||
-            id.Equals(CardArchetypeIndex.ZurphinsSafariEncounterId, StringComparison.OrdinalIgnoreCase) ||
-            id.Equals(CardArchetypeIndex.StatiaEncounterId, StringComparison.OrdinalIgnoreCase))
+            id.Equals(CardArchetypeIndex.ZurphinsSafariEncounterId, StringComparison.OrdinalIgnoreCase))
         {
             return MerchantGoodsKind.Skill;
         }

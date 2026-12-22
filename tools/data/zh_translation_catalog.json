@@ -1905,6 +1905,7 @@
     "The first time you use an item, {ability.1} of your Tools start Flying": "首次使用物品时，己方{ability.1}件工具开始飞行",
     "The first time you use an item, {ability.1} of your Tools starts Flying": "首次使用物品时，己方{ability.1}件工具开始飞行",
     "The first time you would be defeated, Heal to full, remove all Burn and Poison, and permanently lose 10% Max Health": "你首次即将被击败时，恢复至满生命值，清除所有灼烧和剧毒，并永久失去 10% 最大生命值",
+    "The first time you would be defeated, permanently destroy this and Heal to full": "你首次即将被击败时，永久摧毁此物品并回满生命值",
     "The first time your enemy falls below half Health , Burn {ability.0}": "敌人生命值首次降至一半以下时，造成{ability.0}灼烧",
     "The first time your enemy falls below half Health , your items' Cooldowns are halved": "敌人生命值首次降至一半以下时，己方物品冷却时间减半",
     "The first time your enemy falls below half Health each fight, gain {ability.0} Tempo": "每场战斗中敌人生命值首次降至一半以下时，获得{ability.0}节奏",
@@ -2262,6 +2263,7 @@
     "Transform your leftmost Medium item into another item of the same size and tier": "将你最左侧的中型物品变形为另一件同尺寸、同品阶的物品",
     "Transform your leftmost socket effect into another socket effect": "将你最左侧的槽位效果变形为另一种槽位效果",
     "Trap Package": "陷阱组合包",
+    "Trap Training": "陷阱训练",
     "Treasure Location": "宝藏之地",
     "Treasure Trove": "宝藏库",
     "Two of your slots become Coolers (Items here are Chilled) and get a Chilled skill": "你的两个槽位变为冷藏箱（此处物品获得霜冻效果），并获得一项霜冻技能",
@@ -2274,6 +2276,7 @@
     "Upgrade All Bronze": "升级全部青铜物品",
     "Upgrade Bronze": "升级青铜物品",
     "Upgrade Silver": "升级白银物品",
+    "Upgrade a Weapon": "升级一件武器",
     "Upgrade all your Bronze-tier items": "升级你所有的青铜级物品",
     "Upgrade item": "升级物品",
     "Upgrade your Cores. If it is already Diamond, reduce your Cores' Cooldown by {ability.0} second instead": "升级你的核心。若其已是钻石级，改为使其冷却时间缩短 {ability.0} 秒",
@@ -3670,6 +3673,7 @@
     "Your leftmost Weapon gains {ability.0.mod} Damage for each Weapon you have (including Stash) [{ability.0}]": "你每拥有一件武器（含储物箱），你最左侧的武器获得 {ability.0.mod} 伤害 [{ability.0}]",
     "Your leftmost Weapon gains {ability.0.mod} Damage per Level [{ability.0}]": "每升一级，你最左侧的武器获得 {ability.0.mod} 伤害 [{ability.0}]",
     "Your leftmost Weapon gains {ability.0}. If you have a Tool, it gains an additional {ability.0}": "你最左侧的武器获得 {ability.0}。若你拥有工具，额外获得 {ability.0}",
+    "Your leftmost item gains the Trap type": "你最左侧的物品获得陷阱类型",
     "Your leftmost item gains the Weapon type": "你最左侧的物品获得武器标签",
     "Your leftmost item has +{aura.0} and +{aura.1}": "你最左侧的物品拥有 +{aura.0} 和 +{aura.1}",
     "Your leftmost item is a Relic": "你最左侧的物品视为圣物",
@@ -3770,10 +3774,6 @@
     "{ability.2.targets} of your items start Flying": "己方{ability.2.targets}件物品开始飞行"
   },
   "cardOverrides": {
-    "cb0fd755-c9d9-4e2b-9096-de13c3773d30": {
-      "title": "浏览全部门票",
-      "description": "改为自选购买任意门票"
-    },
     "6840ec1d-f9fc-443c-a7f8-4b9e6cbf0313": {
       "title": "庞然巨钳",
       "tooltips": {
@@ -3792,16 +3792,16 @@
         ]
       }
     },
-    "ef12c160-99ce-4171-a7ba-7fccaaafa239": {
-      "title": "先发制人",
-      "tooltips": {
-        "1": "当你使用一件物品时，你所有的物品失去 10% 暴击率"
-      }
-    },
     "c08396cd-ffc6-4b3f-86f8-18c053bee76f": {
       "title": "健硕体魄",
       "tooltips": {
         "0": "你获得等同于你所有武器总伤害 {aura.9} 倍的最大生命值 [{aura.0}]"
+      }
+    },
+    "ef12c160-99ce-4171-a7ba-7fccaaafa239": {
+      "title": "先发制人",
+      "tooltips": {
+        "1": "当你使用一件物品时，你所有的物品失去 10% 暴击率"
       }
     }
   },

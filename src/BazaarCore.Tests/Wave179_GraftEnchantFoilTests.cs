@@ -581,7 +581,7 @@ public sealed class Wave179_GraftEnchantFoilTests : IClassFixture<Wave2CLauncher
 
                 // 未解锁全闪卡时，已拥有闪卡数仍为真实开出的 2 张，不偷开未解锁闪卡
                 var (totalA, ownedA, openedA) = TempoNetEndpoints.GetFoilCardSkinCounts(acc, accounts, SharedFx.Repo);
-                Assert.Equal(1241, totalA);
+                Assert.Equal(1303, totalA);
                 Assert.Equal(2, ownedA);
                 Assert.Equal(2, openedA);
 
@@ -601,7 +601,7 @@ public sealed class Wave179_GraftEnchantFoilTests : IClassFixture<Wave2CLauncher
                 Assert.False(prefUnlockOnly.AutoEquipAllFoilSkins);
 
                 var (_, ownedB, _) = TempoNetEndpoints.GetFoilCardSkinCounts(acc, accounts, SharedFx.Repo);
-                Assert.Equal(1241, ownedB);
+                Assert.Equal(1303, ownedB);
                 var unlockOnlyLoadout = TempoNetEndpoints.BuildEffectiveHeroLoadoutsResponse(acc, accounts, SharedFx.Repo);
                 var vanessaUnlockOnly = unlockOnlyLoadout.loadouts.Single(l => l.heroId == "Vanessa");
                 Assert.Single(vanessaUnlockOnly.cardSkinIds);

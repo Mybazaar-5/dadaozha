@@ -76,7 +76,7 @@ public sealed class Wave3GhostAndL10nTests : IClassFixture<SharedGameDataFixture
         Assert.False(PvpGhostPool.IsInvalidOrPlaceholderArtKey("03a0afb53e4751e4d9b440c93bbd3a06"));
 
         // 2. 真实 GameData.db 中的未发布空图/占位卡必须被严格拦截
-        const string flamingBatonId = "ecdfef20-2c77-45b1-8afb-35cf2fdd3a40"; // Hero8 Never + 空 ArtKey
+        const string flamingBatonId = "2746687c-9d98-4c6b-824e-8bd37405a491"; // Hero8 Never + 空 ArtKey
         const string smallTemplateId = "273b7c90-a4be-4226-b374-94a7c01f07d9"; // [SMALL ITEM TEMPLATE] + Placeholder
         const string debugKatanaId = "3dad7f2f-1a54-4d3a-8615-1ce8ed4dd543"; // [DEBUG] Katana 1
         var flamingBaton = repo.GetCard(flamingBatonId);
@@ -162,7 +162,7 @@ public sealed class Wave3GhostAndL10nTests : IClassFixture<SharedGameDataFixture
         {
             const string pipeOrganId = "410dbcde-16e1-4b92-9e12-cc7b9fa90600";
             const string trumpetId = "794c2d7e-f6b0-45d5-ae2c-7e31899d962e";
-            const string flamingBatonId = "ecdfef20-2c77-45b1-8afb-35cf2fdd3a40";
+            const string flamingBatonId = "2746687c-9d98-4c6b-824e-8bd37405a491";
             const string missingTemplateId = "99999999-9999-9999-9999-999999999999";
 
             // 构造同目录资产白名单：仅收录 Trumpet 与 Pipe Organ，不含 Flaming Baton 与不存在模板
@@ -227,7 +227,7 @@ public sealed class Wave3GhostAndL10nTests : IClassFixture<SharedGameDataFixture
         var repo = _fx.Repo;
         const string pipeOrganId = "410dbcde-16e1-4b92-9e12-cc7b9fa90600";
         const string trumpetId = "794c2d7e-f6b0-45d5-ae2c-7e31899d962e";
-        const string flamingBatonId = "ecdfef20-2c77-45b1-8afb-35cf2fdd3a40";
+        const string flamingBatonId = "2746687c-9d98-4c6b-824e-8bd37405a491";
 
         // 1. ToPlayerState 面对直接传入的含空图占位物品非豁免镜像时，必须剔除占位物品并记入审计
         var dirtyBoard = new PvpGhostPool.GhostBoard
@@ -302,7 +302,7 @@ public sealed class Wave3GhostAndL10nTests : IClassFixture<SharedGameDataFixture
     {
         const string pipeOrganId = "410dbcde-16e1-4b92-9e12-cc7b9fa90600";
         const string trumpetId = "794c2d7e-f6b0-45d5-ae2c-7e31899d962e";
-        const string flamingBatonId = "ecdfef20-2c77-45b1-8afb-35cf2fdd3a40";
+        const string flamingBatonId = "2746687c-9d98-4c6b-824e-8bd37405a491";
 
         string tempDir = CreateTempDir("runengine_revalidate");
         try

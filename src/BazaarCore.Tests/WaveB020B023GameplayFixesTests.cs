@@ -41,7 +41,7 @@ public sealed class WaveB020B023GameplayFixesTests
     private const string IdolOfDecayId = "8a9b0c1d-2e3f-4a5b-6c7d-8e9f0a1b2c3d";
     private const string EternalTorchId = "9b0c1d2e-3f4a-5b6c-7d8e-9f0a1b2c3d4e";
     private const string HeavyCrossbowId = "7a7e373f-bbbb-4085-94a8-07b4a45f9065";
-    private const string ShinyLevelUpStepId = "e286d583-65b1-4fc3-b76e-c182c5c34604";
+    private const string ShinyLevelUpStepId = "8f0ee98c-3d74-4879-ae38-ae6498cd6f0d"; // S21 Pip - Enchanted Item Reward
     private const string RegalBladeId = "6ada601b-88a5-4eaf-8813-805bd51c7f9b";
     private const string HaladieId = "a490a838-37ed-4812-88fa-9e9a88d2eb8d";
     private const string SpareChangeId = "f212afe2-08d1-40e3-978b-762d345bc7e5";
@@ -228,7 +228,7 @@ public sealed class WaveB020B023GameplayFixesTests
         {
             var pUpg = new PlayerState("p_b022_upg", "Pyg", HeroNames.Pygmalien, 500, 10, 50, 5);
             var h1 = new CardInstance(hexLuckyTpl, CardTier.Silver, instanceId: "skl_h1");
-            var h2 = new CardInstance(hexPrismaticTpl, CardTier.Silver, instanceId: "skl_h2");
+            var h2 = new CardInstance(hexPrismaticTpl, CardTier.Diamond, instanceId: "skl_h2");
             var rs = new CardInstance(realSkillTpl, CardTier.Silver, instanceId: "skl_rs");
             pUpg.Skills.Add(h1);
             pUpg.Skills.Add(h2);
@@ -236,7 +236,7 @@ public sealed class WaveB020B023GameplayFixesTests
             var uCtx = new RuleExecutionContext(repo, RuleScope.OutOfCombat, pUpg, null, new Random(seed));
             AbilityExecutor.ExecuteAction(randomUpgradeSkillAction, rs, uCtx);
             Assert.Equal(CardTier.Silver, h1.Tier);
-            Assert.Equal(CardTier.Silver, h2.Tier);
+            Assert.Equal(CardTier.Diamond, h2.Tier);
             Assert.Equal(CardTier.Gold, rs.Tier);
         }
     }
@@ -705,26 +705,20 @@ public sealed class WaveB020B023GameplayFixesTests
     public void Wave525_RegularPvEMonsterPool_ShouldExcludeEventAndExpeditionExclusiveBosses_WhilePreservingExplicitPaths()
     {
         const string aleppaTantiusId = "b988bbe5-35cf-445e-bea5-ec54b8daf54a";
-        const string banannibossAlwaysId = "2048fa32-9254-4858-8ec4-ad2815977e0b";
         const string banannibossExpeditionId = "1a3f7d6a-3f24-42dc-ba27-9d4bf199d0b8";
         const string familyReunionId = "d0697c4c-2b63-4505-a946-d396493ac8a6";
 
         var aleppaTpl = Fx.Pool.Get(aleppaTantiusId);
-        var bananniBaseTpl = Fx.Pool.Get(banannibossAlwaysId);
         var bananniExpTpl = Fx.Pool.Get(banannibossExpeditionId);
         Assert.NotNull(aleppaTpl);
-        Assert.NotNull(bananniBaseTpl);
         Assert.NotNull(bananniExpTpl);
 
-        // 1. 机制层判定：事件独占怪与远征同 MonsterTemplateId 基础卡必须被拦截，但常规 Day 9..12+ 高阶怪不得误杀
+        // 1. 机制层判定：事件独占怪必须被拦截（S21 已删除旧版 bananniboss Always 模板 2048fa32），但常规 Day 9..12+ 高阶怪不得误杀
         Assert.True(MonsterPool.IsEventOrExpeditionExclusiveCombatEncounter(aleppaTpl, Fx.Pool));
-        Assert.True(MonsterPool.IsEventOrExpeditionExclusiveCombatEncounter(bananniBaseTpl, Fx.Pool));
         Assert.False(MonsterPool.IsPlayableCombatEncounter(aleppaTpl, Fx.Pool, Fx.Repo, requireAlwaysSpawning: true));
-        Assert.False(MonsterPool.IsPlayableCombatEncounter(bananniBaseTpl, Fx.Pool, Fx.Repo, requireAlwaysSpawning: true));
 
         // 显式事件 / BossRush / 远征路径（requireAlwaysSpawning: false）仍必须放行
         Assert.True(MonsterPool.IsPlayableCombatEncounter(aleppaTpl, Fx.Pool, Fx.Repo, requireAlwaysSpawning: false));
-        Assert.True(MonsterPool.IsPlayableCombatEncounter(bananniBaseTpl, Fx.Pool, Fx.Repo, requireAlwaysSpawning: false));
         Assert.True(MonsterPool.IsPlayableCombatEncounter(bananniExpTpl, Fx.Pool, Fx.Repo, requireAlwaysSpawning: false));
 
         string[] regularLateBosses =
@@ -748,9 +742,9 @@ public sealed class WaveB020B023GameplayFixesTests
 
         // 2. 全库可实战常规野怪回退池必须排除事件/远征独占怪，且与所有远征 GuidOnly 首领零 MonsterTemplateId 碰撞
         var regularPool = MonsterPool.CollectPlayableCombatEncounters(Fx.Pool, Fx.Repo);
-        Assert.Equal(134, regularPool.Count);
+        Assert.Equal(126, regularPool.Count);
         Assert.DoesNotContain(regularPool, c => c.Id.Equals(aleppaTantiusId, StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(regularPool, c => c.Id.Equals(banannibossAlwaysId, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(regularPool, c => c.Id.Equals(banannibossExpeditionId, StringComparison.OrdinalIgnoreCase));
 
         var expeditionMtids = Fx.Pool.OfType("CombatEncounter")
             .Where(c => !string.Equals(c.SpawningEligibility, "Always", StringComparison.OrdinalIgnoreCase) &&
@@ -769,7 +763,6 @@ public sealed class WaveB020B023GameplayFixesTests
                 var picks = OfficialDaySchedule.SelectDayMonsters(day, 3, Fx.Pool, Fx.Repo, rng);
                 Assert.Equal(3, picks.Count);
                 Assert.DoesNotContain(picks, c => c.Id.Equals(aleppaTantiusId, StringComparison.OrdinalIgnoreCase));
-                Assert.DoesNotContain(picks, c => c.Id.Equals(banannibossAlwaysId, StringComparison.OrdinalIgnoreCase));
                 Assert.DoesNotContain(picks, c => c.Id.Equals(banannibossExpeditionId, StringComparison.OrdinalIgnoreCase));
             }
         }
@@ -801,7 +794,6 @@ public sealed class WaveB020B023GameplayFixesTests
                     .ToList();
                 Assert.Equal(3, dealtIds.Count);
                 Assert.DoesNotContain(aleppaTantiusId, dealtIds, StringComparer.OrdinalIgnoreCase);
-                Assert.DoesNotContain(banannibossAlwaysId, dealtIds, StringComparer.OrdinalIgnoreCase);
                 Assert.DoesNotContain(banannibossExpeditionId, dealtIds, StringComparer.OrdinalIgnoreCase);
             }
         }

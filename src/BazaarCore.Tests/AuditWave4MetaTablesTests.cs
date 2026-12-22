@@ -110,9 +110,9 @@ public sealed class AuditWave4MetaTablesTests
         // 校验 CreateWithOverlay 完整保留 4 张元进度/词条新表
         var overlay = repo.CreateWithOverlay();
         Assert.Equal(80, overlay.ChallengesById.Count);
-        Assert.Equal(1644, overlay.CollectiblesById.Count);
-        Assert.Equal(21, overlay.SeasonsById.Count);
-        Assert.Equal(136, overlay.TooltipSymbolsById.Count);
+        Assert.Equal(1730, overlay.CollectiblesById.Count);
+        Assert.Equal(22, overlay.SeasonsById.Count);
+        Assert.Equal(138, overlay.TooltipSymbolsById.Count);
     }
 
     // ── P1-02: ChallengeService 分配、重随、规则推进、领奖、跨周期与持久化 ────
@@ -374,22 +374,22 @@ public sealed class AuditWave4MetaTablesTests
     {
         var repo = RepoLazy.Value;
 
-        Assert.Equal(1644, repo.CollectiblesById.Count);
-        Assert.Equal(868, repo.CollectiblesById.Values.Count(c => c.IsFoundInChests));
-        Assert.Equal(776, repo.CollectiblesById.Values.Count(c => !c.IsFoundInChests));
-        Assert.Equal(680, repo.CollectiblesById.Values.Count(c => c.IsCardSkin && c.IsFoundInChests));
-        Assert.Equal(561, repo.CollectiblesById.Values.Count(c => c.IsCardSkin && !c.IsFoundInChests));
+        Assert.Equal(1730, repo.CollectiblesById.Count);
+        Assert.Equal(867, repo.CollectiblesById.Values.Count(c => c.IsFoundInChests));
+        Assert.Equal(863, repo.CollectiblesById.Values.Count(c => !c.IsFoundInChests));
+        Assert.Equal(679, repo.CollectiblesById.Values.Count(c => c.IsCardSkin && c.IsFoundInChests));
+        Assert.Equal(624, repo.CollectiblesById.Values.Count(c => c.IsCardSkin && !c.IsFoundInChests));
 
-        // 确认外置白名单缺失的 7 条藏品已完整存在于 GameDataRepository.CollectiblesById
+        // 确认非宝箱限定皮肤已完整存在于 GameDataRepository.CollectiblesById
         Assert.NotNull(repo.GetCollectible("3809c54a-2d55-af74-0943-4dfa8b0c1631"));
         Assert.False(repo.GetCollectible("3809c54a-2d55-af74-0943-4dfa8b0c1631")!.IsFoundInChests);
 
         // 稀有度全量分布核验
-        Assert.Equal(1118, repo.CollectiblesById.Values.Count(c => c.Rarity == "Bronze"));
-        Assert.Equal(224, repo.CollectiblesById.Values.Count(c => c.Rarity == "Silver"));
-        Assert.Equal(118, repo.CollectiblesById.Values.Count(c => c.Rarity == "Gold"));
-        Assert.Equal(100, repo.CollectiblesById.Values.Count(c => c.Rarity == "Diamond"));
-        Assert.Equal(84, repo.CollectiblesById.Values.Count(c => c.Rarity == "Legendary"));
+        Assert.Equal(509, repo.CollectiblesById.Values.Count(c => c.Rarity == "Bronze"));
+        Assert.Equal(620, repo.CollectiblesById.Values.Count(c => c.Rarity == "Silver"));
+        Assert.Equal(354, repo.CollectiblesById.Values.Count(c => c.Rarity == "Gold"));
+        Assert.Equal(162, repo.CollectiblesById.Values.Count(c => c.Rarity == "Diamond"));
+        Assert.Equal(85, repo.CollectiblesById.Values.Count(c => c.Rarity == "Legendary"));
 
         // 故意传入全量 1,644 条（含 776 条 IsFoundInChests=false），验证 20,000 次蒙特卡洛抽取：
         // 1) 绝对 0 次抽到非宝箱藏品；2) 5 档稀有度严格收敛至 55%/25%/13%/5%/2%
@@ -473,10 +473,10 @@ public sealed class AuditWave4MetaTablesTests
     {
         var repo = RepoLazy.Value;
 
-        Assert.Equal(21, repo.SeasonsById.Count);
+        Assert.Equal(22, repo.SeasonsById.Count);
         Assert.Equal("Beta Season", repo.GetSeason(1)!.InternalName);
         Assert.Equal("Season 1", repo.GetSeason(2)!.InternalName);
-        Assert.Equal("Season 20", repo.GetSeason(21)!.InternalName);
+        Assert.Equal("Season 21", repo.GetSeason(22)!.InternalName);
         Assert.Equal(5, repo.SeasonsById.Values.Select(s => s.ChestSeasonalAssetId).Distinct().Count());
         Assert.All(repo.SeasonsById.Values, s =>
         {
@@ -488,12 +488,12 @@ public sealed class AuditWave4MetaTablesTests
         var (app, http, stateDbPath, _) = await StartHostAsync(repo);
         try
         {
-            // 1. /api/Seasons 返回全部 21 个赛季与真实赛季宝箱资产 ID
+            // 1. /api/Seasons 返回全部 22 个赛季与真实赛季宝箱资产 ID
             var allSeasons = JsonNode.Parse(await http.GetStringAsync("/api/Seasons"))!.AsArray();
-            Assert.Equal(21, allSeasons.Count);
+            Assert.Equal(22, allSeasons.Count);
             Assert.Equal(1, allSeasons[0]!["id"]!.GetValue<int>());
-            Assert.Equal(21, allSeasons[20]!["id"]!.GetValue<int>());
-            Assert.Equal("Season 20", allSeasons[20]!["name"]!.GetValue<string>());
+            Assert.Equal(22, allSeasons[21]!["id"]!.GetValue<int>());
+            Assert.Equal("Season 21", allSeasons[21]!["name"]!.GetValue<string>());
             Assert.Equal(repo.GetSeason(2)!.ChestSeasonalAssetId, allSeasons[1]!["chestSeasonalAssetId"]!.GetValue<string>());
 
             // 2. 默认 /api/Seasons/current 兼容返回 Season 2 ("Season 1")
@@ -525,7 +525,7 @@ public sealed class AuditWave4MetaTablesTests
             Assert.Equal("Season 4", curOverridden["name"]!.GetValue<string>());
             Assert.Equal(repo.GetSeason(5)!.ChestSeasonalAssetId, curOverridden["chestSeasonalAssetId"]!.GetValue<string>());
 
-            // Bootstrap/app 同步返回 21 个赛季与当前配置赛季 5
+            // Bootstrap/app 同步返回 22 个赛季与当前配置赛季 5
             var loginResp = await httpS5.PostAsJsonAsync("/api/auth/login/user", new { username = "Season5Tester" });
             loginResp.EnsureSuccessStatusCode();
             var token = JsonNode.Parse(await loginResp.Content.ReadAsStringAsync())!["AccessToken"]!.GetValue<string>();
@@ -533,7 +533,7 @@ public sealed class AuditWave4MetaTablesTests
 
             var bootS5 = JsonNode.Parse(await httpS5.GetStringAsync("/api/Bootstrap/app"))!;
             Assert.Equal(5, bootS5["season"]!["current"]!["id"]!.GetValue<int>());
-            Assert.Equal(21, bootS5["season"]!["all"]!.AsArray().Count);
+            Assert.Equal(22, bootS5["season"]!["all"]!.AsArray().Count);
         }
         finally
         {
@@ -548,12 +548,12 @@ public sealed class AuditWave4MetaTablesTests
     {
         var repo = RepoLazy.Value;
 
-        Assert.Equal(136, repo.TooltipSymbolsById.Count);
-        Assert.Equal(62, repo.TooltipGlossary.Count);
-        Assert.Equal(62, repo.TooltipSymbolsById.Values.Count(s => !string.IsNullOrEmpty(s.Keyword)));
-        Assert.Equal(74, repo.TooltipSymbolsById.Values.Count(s => string.IsNullOrEmpty(s.Keyword)));
+        Assert.Equal(138, repo.TooltipSymbolsById.Count);
+        Assert.Equal(63, repo.TooltipGlossary.Count);
+        Assert.Equal(63, repo.TooltipSymbolsById.Values.Count(s => !string.IsNullOrEmpty(s.Keyword)));
+        Assert.Equal(75, repo.TooltipSymbolsById.Values.Count(s => string.IsNullOrEmpty(s.Keyword)));
         Assert.Equal(32, repo.TooltipSymbolsById.Values.Count(s => !string.Equals(s.Icon, "Invalid", StringComparison.OrdinalIgnoreCase)));
-        Assert.Equal(97, repo.TooltipSymbolsById.Values.Count(s => s.Singleton));
+        Assert.Equal(99, repo.TooltipSymbolsById.Values.Count(s => s.Singleton));
         Assert.Equal(13, repo.TooltipSymbolsById.Values.Count(s => s.PostSymbol));
         Assert.Equal(20, repo.TooltipSymbolsById.Values.Count(s => s.PostWord));
 

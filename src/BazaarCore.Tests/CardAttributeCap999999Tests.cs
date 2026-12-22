@@ -463,7 +463,8 @@ public sealed class CardAttributeCap999999Tests
         Assert.True(p1.Hand.TryPlaceOrShift(rightCannon, 4));
 
         // 提高火爪灼烧基线使成环步进快速撞顶 999,999，验证裁剪与自动停机短路完好
-        fireClaw.PermanentAdd["BurnApplyAmount"] = 250_000;
+        // （S21 护盾火爪附魔提升至 5.0x，250,000 首拍即撞 999,999 顶而直接收敛；用 20,000 确保先入成环再于数步内撞顶）
+        fireClaw.PermanentAdd["BurnApplyAmount"] = 20_000;
         AuraEngine.RecalculateAuras(p1, null, RuleScope.OutOfCombat, 10, 1, repo);
         for (int i = 0; i < 30 && p1.CyclicAuraRuntime!.IsActivelyGrowing; i++)
             AuraEngine.RecalculateAuras(p1, null, RuleScope.OutOfCombat, 10, 1, repo);

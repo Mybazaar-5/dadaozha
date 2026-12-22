@@ -42,11 +42,10 @@ public sealed class EnchantmentConvergenceGlobalTests
     private const string SiroccoSteppePedestalId = "8e1fe6b3-d96d-4587-a09d-1bf656d9b364"; // Turbo
     private const string TheArtistPedestalId = "49717d0f-71de-4291-8af6-d9c41ad3f438"; // Random
 
-    /// <summary>#355 枚举的全库 15 张「20 金附魔」强化事件步骤卡完整清单。</summary>
+    /// <summary>#355 枚举的全库 14 张「20 金附魔」强化事件步骤卡完整清单（S21 已删除 Engrave (Form)）。</summary>
     private static readonly (string TemplateId, string Name)[] All15TwentyGoldEnchantSteps =
     [
         ("6dd18408-93e7-46d3-9835-6b93d3294c0a", "Enchant (Form)"),
-        ("5c32f19b-114c-44fe-a4a5-cb96b99f0917", "Engrave (Form)"),
         ("0e7ff8fa-5464-4f45-a281-18b7f3e02f41", "Enchant (Botul)"),
         ("2284359e-ee5e-4098-a127-e9a159d7f1e6", "Enchant (Flambe)"),
         ("f9181faa-7948-4c17-a635-dca6cf5f2e41", "Enchant (Aldric)"),
@@ -315,7 +314,7 @@ public sealed class EnchantmentConvergenceGlobalTests
             verifiedCount++;
         }
 
-        Assert.Equal(15, verifiedCount);
+        Assert.Equal(14, verifiedCount);
     }
 
     // =========================================================================

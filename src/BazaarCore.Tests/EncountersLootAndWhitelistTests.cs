@@ -185,9 +185,9 @@ public sealed class EncountersLootAndWhitelistTests
         var run = NewTestRun(EHero.Vanessa);
         var shop = new ShopEngine(run, pool, repo);
 
-        // 002d8f6d-0e36-4921-89ed-3f0f28682d7b: The Travel Agent (非商人 EventEncounter)
-        const string travelAgentId = "002d8f6d-0e36-4921-89ed-3f0f28682d7b";
-        shop.DealEncounterShelf(travelAgentId, isReroll: false);
+        // 3212ade4-8e23-49cd-b9b5-f729280ba0b5: Wishing Fountain (非商人 EventEncounter，发 EncounterStep)
+        const string wishingFountainId = "3212ade4-8e23-49cd-b9b5-f729280ba0b5";
+        shop.DealEncounterShelf(wishingFountainId, isReroll: false);
 
         Assert.NotEmpty(run.SelectionSet);
         foreach (string id in run.SelectionSet)

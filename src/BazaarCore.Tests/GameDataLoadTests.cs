@@ -18,7 +18,7 @@ public sealed class GameDataLoadTests
     {
         var repo = Repo.Value;
 
-        Assert.True(repo.CardsById.Count >= 3386, $"卡牌总数应 >= 3386，实际: {repo.CardsById.Count}");
+        Assert.True(repo.CardsById.Count >= 3200, $"卡牌总数应 >= 3200，实际: {repo.CardsById.Count}");
         Assert.True(repo.MonstersById.Count >= 177, $"野怪总数应 >= 177，实际: {repo.MonstersById.Count}");
         Assert.Equal(30, repo.LevelUps.Count);
         Assert.True(repo.TooltipGlossary.Count > 0);

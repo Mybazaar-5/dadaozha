@@ -6649,7 +6649,34 @@ public sealed class RunEngine
             "Custom_9", _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0));
         _run.RefreshCoreBuildBaseSnapshot(p1Core);
 
-        // 7b. 派发 TTriggerOnFightEnded（必须传入 opponent: p2Core，使 Langxian 等含 TargetMode="Opponent" 条件的卡生效）
+        // 7b. 派发 TTriggerOnFightEnded（必须传入 opponent: p2Core，使 Langxian 等含 TargetMode="Opponent" 条件的卡生效；
+        // #6391 根治：PvE 战斗同时传入本场击败的野怪遭遇卡实例 encounterCard，使 Monster Tracker 等按 TriggerSource 品阶判定的技能正常生效）
+        CardInstance? foughtEncounterCard = null;
+        if (!isPvp)
+        {
+            if (!string.IsNullOrWhiteSpace(_run.ActiveEncounterCardInstanceId)
+                && _run.Cards.TryGetValue(_run.ActiveEncounterCardInstanceId, out var activeEncEntry))
+            {
+                if (activeEncEntry.CoreCard != null)
+                {
+                    foughtEncounterCard = activeEncEntry.CoreCard;
+                }
+                else if (combatCoreEncTpl != null)
+                {
+                    CardTier? encTier = Enum.TryParse<CardTier>(activeEncEntry.Tier.ToString(), ignoreCase: true, out var parsedTier)
+                        ? parsedTier
+                        : null;
+                    foughtEncounterCard = new CardInstance(
+                        combatCoreEncTpl,
+                        tierOverride: encTier,
+                        instanceId: activeEncEntry.InstanceId);
+                }
+            }
+            else if (combatCoreEncTpl != null)
+            {
+                foughtEncounterCard = new CardInstance(combatCoreEncTpl);
+            }
+        }
         string fightOutcomeStr = isSyncDraw ? "Draw" : (win ? "Win" : "Lose");
         var fightEndedBatch = OutOfCombatController.OnFightEnded(
             p1Core,
@@ -6657,7 +6684,8 @@ public sealed class RunEngine
             combatOutcome: fightOutcomeStr,
             _repo,
             _rng,
-            opponent: p2Core);
+            opponent: p2Core,
+            encounterCard: foughtEncounterCard);
         ApplyOutOfCombatBatch(p1Core, fightEndedBatch, despawnEvents, syncBoardDiffs: true, xpType: EExperienceType.Combat);
         RecordChallengeFightEnded(isPvp, fightOutcomeStr);
 
@@ -8538,7 +8566,15 @@ public sealed class RunEngine
                 foreach (var big in bigItems)
                 {
                     var hc = EnsureCoreCard(big);
-                    hc.SizeOverride = hc.EffectiveSize == CardSize.Large ? CardSize.Medium : CardSize.Small;
+                    // B289 根治：单阶缩小优先走官方 21.0 标准 Tiny 属性，与镜子/绿幕 Tiny 分支完全对齐
+                    if (!hc.IsTiny && hc.SizeOverride == null)
+                    {
+                        hc.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
+                    }
+                    else
+                    {
+                        hc.SizeOverride = hc.EffectiveSize == CardSize.Large ? CardSize.Medium : CardSize.Small;
+                    }
                     hc.MarkAttributeDirty();
                     SyncEntrySizeFromCore(big, hc);
                     o.DirtyCardIds.Add(big.InstanceId);
@@ -12827,7 +12863,9 @@ public sealed class RunEngine
             hpMultiplier: 1.0,
             cardIdPrefix: "mir_");
 
-        if (frozen.Hand.Cards.Count < 2)
+        // #6394 根治：仅当玩家真正空盘（Hand.Cards.Count == 0）时才用 T1 随机幽灵防逃课，
+        // 合法的单核 1 卡构筑（单摩天楼/单健身房/单巨石/单潜艇等）在第 12/27 天必须真实镜像玩家自己。
+        if (frozen.Hand.Cards.Count == 0)
         {
             var rng = new Random(HashCode.Combine(day, _run.RunId, "mirror_t1_fallback"));
             var t1Ghost = _ghosts.PickTieredOpponentForDay(day, maxTier: 1, rng, _repo, minTier: 1)
@@ -12851,9 +12889,14 @@ public sealed class RunEngine
 
     private PlayerState BuildDayStartMirrorBossPlayer(CardTemplate encTpl, PlayerState currentPlayer, int combatSeed)
     {
+        // #6394 根治：仅消费当天的冻结镜像快照，绝不泄漏过期天数（如 Day 12 泄漏到 Day 27）的旧快照
+        var validFrozenSnapshot = _run.DayStartMirrorSnapshot != null
+            && _run.DayStartMirrorSnapshotDay == (int)_run.Day
+            ? _run.DayStartMirrorSnapshot
+            : null;
         return PlayerStateFactory.BuildDayStartMirrorBossPlayer(
             encTpl: encTpl,
-            frozenDayStartSnapshot: _run.DayStartMirrorSnapshot,
+            frozenDayStartSnapshot: validFrozenSnapshot,
             currentPlayer: currentPlayer,
             repo: _repo,
             t1FallbackBuilder: () =>

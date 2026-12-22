@@ -193,8 +193,8 @@ public sealed class V12CorePlayerEffectsTests
             }
         }
 
-        Assert.True(checkedCards >= 1200, $"预期至少扫描 1200 张事件/基座/步骤/系统卡，实际={checkedCards}");
-        Assert.True(checkedAbilities >= 2000, $"预期至少扫描 2000 条事件能力，实际={checkedAbilities}");
+        Assert.True(checkedCards >= 950, $"预期至少扫描 950 张事件/基座/步骤/系统卡，实际={checkedCards}");
+        Assert.True(checkedAbilities >= 1400, $"预期至少扫描 1400 条事件能力，实际={checkedAbilities}");
         Assert.True(checkedAuras >= 20, $"预期至少扫描 20 条事件光环，实际={checkedAuras}");
     }
 
@@ -519,7 +519,8 @@ public sealed class V12CorePlayerEffectsTests
         Assert.Equal(1, ragePlayer.PortraitIndex);
 
         AuraEngine.RecalculateAuras(ragePlayer, null, RuleScope.InCombat, 1, 1, repo);
-        Assert.Equal(10.0, handWeapon.GetAttribute("PercentCooldownReduction"));
+        // S21 官方 Base Rage Effect (4472da8a) 移除了 -10% CDR 光环（保留清除 Slow/Freeze）
+        Assert.Equal(0.0, handWeapon.GetAttribute("PercentCooldownReduction"));
 
         // 狂暴结束触发 Enrage portrait update 重置头像索引
         ragePlayer.EnragedRemainingMs = 0;

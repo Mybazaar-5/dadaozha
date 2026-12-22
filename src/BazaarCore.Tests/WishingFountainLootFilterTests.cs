@@ -58,7 +58,7 @@ public sealed class WishingFountainLootFilterTests
                      && c.InternalName.Contains("Make a Wish", StringComparison.OrdinalIgnoreCase))
             .OrderBy(c => c.InternalName, StringComparer.Ordinal)
             .ToList();
-        Assert.True(makeAWishSteps.Count >= 22,
+        Assert.True(makeAWishSteps.Count >= 21,
             $"GameData.db 中应包含全部 Make a Wish 步骤，实际={makeAWishSteps.Count}");
         foreach (string refId in referencedStepIds)
         {
@@ -170,9 +170,7 @@ public sealed class WishingFountainLootFilterTests
             ("Silver Loot (Level Up)", "fb57d860-8bf4-4a46-bb77-af7ccd4474dc", c => c.SelectionContext!.SpawnContext!, CardTier.Silver, null),
             ("Gold Loot (Level Up)", "dc665019-00a8-4ae5-b192-9068ecfc3996", c => c.SelectionContext!.SpawnContext!, CardTier.Gold, null),
             ("Diamond Loot (Level Up)", "e7491a78-b378-479e-bb27-f1c07d75e14b", c => c.SelectionContext!.SpawnContext!, CardTier.Diamond, null),
-            ("Gold or Diamond Loot (Level Up)", "270c3ff7-507a-40e0-95bb-5c742ce9aa7a", c => c.SelectionContext!.SpawnContext!, CardTier.Gold, null),
-            // 常规/主题战利品事件
-            ("Trophy Hunt (Day 1-3)", "9ddb3457-d4a5-45ec-913e-ae52fce9cb22", c => c.Abilities["0"].Action!.SpawnContext!, CardTier.Bronze, null),
+            // 常规/主题战利品事件（S21 已移除 Gold or Diamond Loot 与 Trophy Hunt Day 1-3）
             ("Trophy Hunt (Day 4-6)", "58e800bd-a2ae-4135-a8c3-2eca839c17d2", c => c.Abilities["0"].Action!.SpawnContext!, CardTier.Silver, null),
             ("Trophy Hunt (Day 7-9)", "754ff658-3032-46ab-91f3-a2ce3a1cb1da", c => c.Abilities["0"].Action!.SpawnContext!, CardTier.Gold, null),
             ("Monster Ranch", "617a3f2c-e964-4bc0-8929-d0524e269bc1", c => c.SelectionContext!.SpawnContext!, CardTier.Gold, null),

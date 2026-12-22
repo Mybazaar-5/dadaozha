@@ -514,7 +514,7 @@ public sealed class AuditWave2EncountersTests
 
         // 2. Star Chart Treasure (34c27d0d)：经 Patch 20.2 多源核验确认已淘汰（0 样本，现行 Star Chart 联动位于 The Docks），
         //    即便持有 Star Chart 也不再在常规小时中自动触发 Takeover。
-        var scGuid = Guid.Parse(CardPool.StarChartTreasureEncounterId);
+        var scGuid = Guid.Parse("34c27d0d-f852-4bf5-b0c5-c3c7ebba4b31");
         Assert.Null(Pool.Value.GetStarChartTreasureEncounter());
         var (scRun, _) = CreateStartedRun(hero: EHero.Vanessa, day: 3, hour: 2, seed: 15201);
         AddOwnedItem(scRun, CardPool.StarChartItemId, ETier.Silver, EInventorySection.Hand, EContainerSocketId.Socket_3);
@@ -537,7 +537,7 @@ public sealed class AuditWave2EncountersTests
 
         // 1. 校验编目精确规模与分流：涵盖按阶与分天白昼奇遇套装，且精准分流商人/额外野怪挑战/剔除禁忌卡
         Assert.True(catalog.TieredSuites.Count >= 35, $"按阶白昼奇遇套数异常偏低：{catalog.TieredSuites.Count}");
-        Assert.True(catalog.TotalSuiteCardCount >= 145, $"按阶/分天白昼奇遇总卡数异常偏低：{catalog.TotalSuiteCardCount}");
+        Assert.True(catalog.TotalSuiteCardCount >= 135, $"按阶/分天白昼奇遇总卡数异常偏低：{catalog.TotalSuiteCardCount}");
         Assert.Contains(catalog.DayRangeSuites, s => s.BaseName.Equals("Deadly Duel", StringComparison.OrdinalIgnoreCase) && s.Role == GuidOnlyEncounterRole.BonusCombatChallenge);
         Assert.Contains(catalog.DayRangeSuites, s => s.BaseName.Equals("Epic Battle", StringComparison.OrdinalIgnoreCase) && s.Role == GuidOnlyEncounterRole.BonusCombatChallenge);
 
@@ -547,7 +547,7 @@ public sealed class AuditWave2EncountersTests
         Assert.Contains(catalog.StandaloneEntries, e => e.Card.Id.Equals(CardPool.PolEncounterId, StringComparison.OrdinalIgnoreCase) && e.MinDay == 6);
         Assert.Contains(catalog.StandaloneEntries, e => e.Card.Id.Equals(CardPool.PolPygmalienEncounterId, StringComparison.OrdinalIgnoreCase) && e.MinDay == 4);
 
-        // 严格剔除全部 8 张已淘汰/限时活动/非白昼系统/任务残留卡、Futura、Sprout、Grand Opening 与被引用子事件
+        // 严格剔除全部已淘汰/限时活动/非白昼系统/任务残留卡、Futura、Sprout 与被引用子事件
         var allCatalogIds = catalog.TieredSuites.SelectMany(s => s.VariantsByTier.Values.Select(c => c.Id))
             .Concat(catalog.DayRangeSuites.SelectMany(s => s.Variants.Select(v => v.Card.Id)))
             .Concat(catalog.StandaloneEntries.Select(e => e.Card.Id))
@@ -561,11 +561,9 @@ public sealed class AuditWave2EncountersTests
             "972e6031-4036-47ef-8e6e-1b8feb53fe47", // 地下抵抗组织 (Underground Resistance - 早期赛季末限时活动)
             "8c69a3e3-8c82-4049-aa89-1836ccb6ebc4", // 古奇潜水 (Gulch's Dive - 废案残留)
             CardPool.CoreInitializationEncounterId,  // 核心初始化 (Dooley Lv3 升级专属)
-            CardArchetypeIndex.StatiaEncounterId,    // 丝塔奇娅 (Statia - 已更名重做为 Futura)
-            CardPool.StarChartTreasureEncounterId,   // 星图宝藏 (Star Chart Treasure - 旧版残留)
+            "34c27d0d-f852-4bf5-b0c5-c3c7ebba4b31", // 星图宝藏 (Star Chart Treasure - 旧版残留，S21 已删除)
             CardPool.SproutEncounterId,              // Sprout (Tiny World 远征子节点)
             CardArchetypeIndex.FuturaEncounterId,
-            CardPool.GrandOpeningEncounterId,
             "e6e09e6a-ebe0-46f8-bfbb-716b74f78bc6", // Candy Stash (Day 1-3) — 子事件
         })
         {
@@ -595,7 +593,7 @@ public sealed class AuditWave2EncountersTests
         {
             "036ce025-fc8a-4924-b1bd-a4f6f470ebc7", // Borrow (Day 1-2)
             "f6430efe-8452-475b-8c8f-5d789b914a3f", // Invest in Yourself (Day 1-2)
-            "9ddb3457-d4a5-45ec-913e-ae52fce9cb22", // Trophy Hunt (Day 1-3)
+            "58e800bd-a2ae-4135-a8c3-2eca839c17d2", // Trophy Hunt (Day 4-6; S21 已移除 Day 1-3)
             "e6b0bc78-4284-4bc7-b130-f5d04007ccf6", // Snack Time
             "fe756e73-bedb-4700-901f-07ef13b3c512", // Regenerative Tincture
             "ce38f4a2-f156-4082-b8ce-e8956c71fc0d", // Study (Default Option)
@@ -1010,38 +1008,28 @@ public sealed class AuditWave2EncountersTests
             Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(testDay, 1));
         }
 
-        const string browseAllStepId = "cb0fd755-c9d9-4e2b-9096-de13c3773d30";
-        const string surpriseMeStepId = "32dd98de-811c-45bc-98ab-9e416ccefba7";
         const string jungleRuinsGrabLootStepId = "e73e7956-1875-4f40-b5f2-d3c4ed975751";
 
         var crashTicketGuid = Guid.Parse(CardPool.CrashSiteExpeditionTicketId);
         var jungleTicketGuid = Guid.Parse(CardPool.JungleExpeditionTicketId);
         var tinyTicketGuid = Guid.Parse(CardPool.TinyWorldExpeditionTicketId);
 
-        // 2. Browse All Tickets：在 Day 6 / Day 9 / Day 10 均正常展示全部 3 张有效门票，绝不退化为空架
-        foreach (uint testDay in new uint[] { 6, 9, 10 })
+        // 2. S21 The Travel Agent 直接出售全部 3 张探险门票 Item（无 Browse All / Surprise Me 步骤），
+        //    Day 4 / Day 6 / Day 9 / Day 10 均豁免官方 Day<6/<9/<10 过期前置，正常展示全部 3 张有效门票，绝不退化为空架
+        foreach (uint testDay in new uint[] { 4, 6, 9, 10 })
         {
             var (run, engine) = CreateStartedRun(day: testDay, hour: 1, gold: 50, seed: (int)(25000 + testDay));
-            var step = InjectStepIntoEncounter(run, CardPool.TravelAgentEncounterId, browseAllStepId);
-            Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step.InstanceId) }).Error);
+            var enc = InjectChoiceEncounter(run, CardPool.TravelAgentEncounterId);
+            Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(enc.InstanceId) }).Error);
+            Assert.Equal(ERunState.Encounter, run.State);
             var dealt = run.SelectionSet.Select(id => run.Cards[id].TemplateId).ToHashSet();
             Assert.Contains(crashTicketGuid, dealt);
             Assert.Contains(jungleTicketGuid, dealt);
             Assert.Contains(tinyTicketGuid, dealt);
+            Assert.All(run.SelectionSet, id => Assert.Equal(ECardType.Item, run.Cards[id].Type));
         }
 
-        // 3. Surprise Me：在 Day 6 / Day 9 / Day 10 均必产出 1 张有效门票且永不过期
-        foreach (uint testDay in new uint[] { 6, 9, 10 })
-        {
-            var (run, engine) = CreateStartedRun(day: testDay, hour: 1, gold: 50, seed: (int)(25100 + testDay * 10));
-            var step = InjectStepIntoEncounter(run, CardPool.TravelAgentEncounterId, surpriseMeStepId);
-            Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(step.InstanceId) }).Error);
-            Assert.True(run.Cards.Values.Any(c =>
-                (c.Owner == ECombatantId.Player || run.SelectionSet.Contains(c.InstanceId))
-                && CardPool.IsExpeditionTicketTemplate(c.TemplateId.ToString())));
-        }
-
-        // 4. [Jungle Ruins] Grab the Loot（门票组权重 1 / Common Loot 组权重 99）：在 Day 6 / Day 9 / Day 10 均正常产出 3 张候选卡且不过滤门票
+        // 3. [Jungle Ruins] Grab the Loot（门票组权重 1 / Common Loot 组权重 99）：在 Day 6 / Day 9 / Day 10 均正常产出 3 张候选卡且不过滤门票
         foreach (uint testDay in new uint[] { 6, 9, 10 })
         {
             var (run, engine) = CreateStartedRun(day: testDay, hour: 1, gold: 50, seed: (int)(25200 + testDay * 10));
@@ -1064,8 +1052,7 @@ public sealed class AuditWave2EncountersTests
             Guid.Parse("972e6031-4036-47ef-8e6e-1b8feb53fe47"), // Underground Resistance
             Guid.Parse("8c69a3e3-8c82-4049-aa89-1836ccb6ebc4"), // Gulch's Dive
             Guid.Parse(CardPool.CoreInitializationEncounterId), // Core Initialization
-            Guid.Parse(CardArchetypeIndex.StatiaEncounterId),   // Statia
-            Guid.Parse(CardPool.StarChartTreasureEncounterId),  // Star Chart Treasure
+            Guid.Parse("34c27d0d-f852-4bf5-b0c5-c3c7ebba4b31"), // Star Chart Treasure (S21 已删除)
             Guid.Parse("7676de25-e0eb-4aa2-a33c-0570ddf4777a"), // Blacksmith Investment
             Guid.Parse("be759478-d828-4bc2-8268-0596f2c731aa"), // Furry Return
             Guid.Parse("9ddb3457-d4a5-45ec-913e-ae52fce9cb22"), // Trophy Hunt (Day 1-3)

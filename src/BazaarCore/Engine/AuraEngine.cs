@@ -2438,7 +2438,9 @@ public static class AuraEngine
                 if (cyclicAuras.Count == 0 && activeCyclicState != null && activeCyclicState.HasActiveCycle)
                     activeCyclicState.Reset();
 
-                const int MaxAuraPasses = 5;
+                // #6416 根治：将无环收敛上限从 5 提升至 8，避免厨子合法 5 跳无环链（如 Chrono Bloom -> Giant Sub -> Fire Claw -> Mossy Fire Claw）
+                // 缺少第 6 轮确认 pass 被误判为真环截断；已提前收敛盘面会立刻 break，零额外开销。
+                const int MaxAuraPasses = 8;
                 bool trackSnapshots = wantSnapshots;
                 fixedStaging.Clear();
                 fixedStaging.TrackSnapshots = trackSnapshots;
@@ -3650,7 +3652,8 @@ public static class AuraEngine
             }
             else
             {
-                const int MaxAuraPasses = 5;
+                // #6416 根治：与冷启动路径同步将无环收敛上限提升至 8，避免合法长链被误判成环回退。
+                const int MaxAuraPasses = 8;
                 var prevDep = scratch.StagingA;
                 var nextDep = scratch.StagingB;
                 var depFly = trackFlying ? scratch.FlyingGranters : null;
@@ -3677,7 +3680,23 @@ public static class AuraEngine
                             converged = true;
                             break;
                         }
+                        // #6416 根治：LastAffectedCards 仍是上一帧的旧目标集，重提 Tier 0+1 前必须连同本帧已提交的 Tier 0+1 目标一并清空，
+                        // 彻底杜绝本帧新命中的 Heated/Oven/灼烧目标被双倍叠乘。
                         pc.ClearLastAffectedAuraModifiers();
+                        if (!pc.CachedIndependentTags.IsEmpty)
+                            pc.CachedIndependentTags.ClearTargets();
+                        if (!pc.StaticFixedStaging.IsEmpty)
+                            pc.StaticFixedStaging.ClearTargets();
+                        for (int ci = 0; ci < pc.DynamicTier0Slots.Length; ci++)
+                        {
+                            if (!pc.DynamicTier0Slots[ci].Output.IsEmpty)
+                                pc.DynamicTier0Slots[ci].Output.ClearTargets();
+                        }
+                        for (int ci = 0; ci < pc.OneHopSlots.Length; ci++)
+                        {
+                            if (!pc.OneHopSlots[ci].Output.IsEmpty)
+                                pc.OneHopSlots[ci].Output.ClearTargets();
+                        }
                         prevDep.ClearTargets();
                         CommitTier0AndTier1FromCache(includeTier1: true);
                         nextDep.Commit();

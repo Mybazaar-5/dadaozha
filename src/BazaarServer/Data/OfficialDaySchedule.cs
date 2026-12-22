@@ -139,7 +139,6 @@ public static class OfficialDaySchedule
                 Day: 3,
                 LeftIds:
                 [
-                    "8d8c7a87-404b-4bbd-82e1-3c6e3440bdd6", // Covetous Thief (Bronze)（贪婪窃贼, Lv3 Bronze, 300HP）
                     "8e389a21-9e14-49c4-bdf3-24183f9f9295", // Dabbling Apprentice（初学学徒, Lv3 Bronze, 300HP）
                     "6547a38e-d27f-4443-84bb-db8e04bae467", // Overwhelmed Student（不堪重负的学生, Lv3 Bronze, 300HP）
                     "04b60df4-91d9-4065-94e0-f9f462a3b104", // Tempest Bravo（焰风勇士, Lv3 Bronze, 300HP）
@@ -164,14 +163,12 @@ public static class OfficialDaySchedule
                 Day: 4,
                 LeftIds:
                 [
-                    "6129261a-c4e5-4ff9-b057-58ae1ef29bf7", // Bloodreef Raider（血礁奇兵, Lv4 Bronze, 450HP）
                     "4a4542cd-91d8-4463-84fc-c111fc7535ee", // Boilerroom Brawler（锅炉斗士, Lv4 Bronze, 450HP）
                     "91e59b0c-968c-4c45-9391-5104571fee28", // Outlands Dervish（荒原旋舞者, Lv4 Bronze, 450HP）
                     "6c45b720-a58c-43ba-a66e-e0ecfb1b69e2", // Overbearing Teacher（专横教师, Lv4 Bronze, 450HP）
                 ],
                 MidIds:
                 [
-                    "66e0b55f-022d-4c54-9558-ce7d077a01dd", // Eccentric Etherwright (Silver)（怪奇以太匠, Lv5 Silver, 600HP）
                     "9e637cb7-18cf-460d-9c50-5401ee4be521", // Retiree（退休人员, Lv5 Silver, 650HP）
                     "850d92a9-d1c5-4334-b046-4f2a1025b28d", // Wild Boar (monster)（野猪, Lv5 Silver, 650HP）
                     "51d0f501-2276-4b88-882b-6535ca6df1a8", // Worry Wart (monster)（忧虑疣蛙, Lv5 Silver, 650HP）
@@ -212,7 +209,6 @@ public static class OfficialDaySchedule
                 LeftIds:
                 [
                     "78139f32-94b1-4dc6-9ef0-374c3c8863a7", // Dire Inglet（英格恐狼, Lv6 Bronze, 900HP）
-                    "0f15f62d-67c4-4564-91a3-c78a05ddce1d", // Infernal Envoy (Bronze)（地狱使者, Lv6 Bronze, 900HP）
                     "a9b27854-6f5c-4414-b458-90c54c444171", // Trash Golem（垃圾魔像, Lv6 Bronze, 900HP）
                     "7294ff99-ca2b-409e-838f-0efdb10dded0", // Zookeeper（动物饲养员, Lv6 Bronze, 900HP）
                 ],
@@ -250,7 +246,6 @@ public static class OfficialDaySchedule
                     "d9e56b4c-8ad2-465d-b44c-45a7f2562bde", // Annex Trooper（附属部队士兵, Lv9 Gold, 1925HP）
                     "23a21c0f-e163-4817-ba15-0e899d19d387", // Chilly Charles（寒霜查尔斯, Lv9 Gold, 1925HP）
                     "0ad744f1-6b36-4f7b-a5b7-a5f5e6b855a0", // Cortek Music Generator（科泰克音乐发生器, Lv9 Gold, 1925HP）
-                    "7f95be65-d032-42d2-9e4b-ca2a579a380d", // Infernal (Gold)（地狱大魔神, Lv9 Gold, 1925HP）
                     "e3a8efa1-1dfc-4dd5-a1fe-7daaa8315e18", // Infernal (Diamond)（地狱大魔神, Lv9 Diamond, 1925HP）
                 ]),
 
@@ -274,7 +269,6 @@ public static class OfficialDaySchedule
                 [
                     "3836d71e-c6ea-4ef7-a9c7-ce698001e991", // Burninator Bot（焚毁机器人, Lv10 Gold, 2325HP）
                     "93d7bb74-2d23-4ccc-a99f-9380afaf738a", // Dr. Vortex（漩涡博士, Lv10 Gold, 2325HP）
-                    "87ab01e1-55a7-4934-8201-b005b540616f", // Oasis Guardian (Gold)（绿洲守护神, Lv10 Gold, 2325HP）
                     "2b0437f4-6977-4f84-aeb6-6545cbf5632d", // Thug（暴徒, Lv10 Diamond, 2550HP）
                     "a04b33a7-eb29-456a-9a7c-63dd8553b872", // Wandering Shoal (Diamond)（流浪暗礁, Lv10 Diamond, 2550HP）
                     "69af3106-78fd-4a74-b150-ec41442cdbba", // Lich（巫妖, Lv10 Legendary, 1800HP）
@@ -295,7 +289,6 @@ public static class OfficialDaySchedule
                     "0b3c79ba-ff7f-40e6-b10d-98ab71716304", // Oasis Guardian (Silver)（绿洲守护神, Lv10 Silver, 2325HP）
                     "254b6aca-26a9-4014-86c3-0da827519c73", // Roaming Isle（流浪岛屿, Lv10 Silver, 2325HP）
                     "3e80e4e9-13e6-441c-b770-a82a0297ad47", // Terrorform（恐怖弗尔姆, Lv10 Silver, 2325HP）
-                    "639c5575-5078-4ff8-8100-e73dce6f5400", // Wandering Shoal (Silver)（流浪暗礁, Lv10 Silver, 2550HP）
                 ],
                 RightIds:
                 [
@@ -312,7 +305,6 @@ public static class OfficialDaySchedule
                     "e54908bc-bf2d-4aac-93c3-393be464558a", // Fairy Circle（仙女环, Lv10 Bronze, 2325HP）
                     "492c7f84-3cb2-40bb-8a55-29355143bee2", // Hulking Experiment（庞大实验体, Lv10 Bronze, 2325HP）
                     "a871d83c-fbe0-4b38-b004-6cc598b31239", // Master Alchemist（炼金大师, Lv10 Bronze, 2325HP）
-                    "c7405d35-b9fd-49bb-8dcd-a412d7cb9022", // Ferros Khan (Bronze)（菲罗斯汗, Lv10 Bronze, 2750HP）
                 ],
                 MidIds:
                 [

@@ -51,14 +51,16 @@ public sealed class GroupBugsServerTests
     private const string ThievesGuildGatherIntelStepId = "ba7b1001-9cd4-4f3d-9117-c757c6195e5e";
     private const string ThievesGuildHostileTakeoverStepId = "dc160547-b18d-4ad5-8e04-f92fddc68a45";
     private const string MrMooCombatId = "72411b58-e99a-44a9-a43f-9767896c7508";
-    private const string B1B2ZeroHourEventId = "1b164a15-cf5d-459d-a010-3bf86b25cde8";
 
     private const string DaboraEventId = "5ea96339-6c5e-42b4-bc5f-028b780348e0";
     private const string DaboraHeroicEncountersStepId = "a7c9181b-6fa5-48b8-a870-90a9c054dc1d";
 
     private const string ChefBrolinLevelUpId = "7a4f9be7-9132-45a2-9885-6f2ce40a59be";
+    private const string ChefBrolinLevelUp2Id = "9c832828-fbc9-4b89-841b-2c2247bdc3a6";
     private const string AddStoveStepId = "b8252f75-a642-4db9-9c8a-2870bf77ae47";
     private const string AddCoolerStepId = "90f42a83-a3db-47dc-a8b0-6f62bffa62d5";
+    private const string Add2StovesStepId = "03a51934-8da0-4c3c-adad-13d5e9827026";
+    private const string Add2CoolersStepId = "7d1e8b19-c7f6-4fcd-aebd-b8ffe9c15e12";
 
     private const string AilaMerchantId = "dc12f4bd-6c33-41f0-b7ad-d62a0be09a47";
     private const string SproutEventId = "5e1ac00b-1abc-44cb-8f9c-6755327580c5";
@@ -408,9 +410,10 @@ public sealed class GroupBugsServerTests
     public void G02_ZeroHourRootEncounter_B1B2_ExitsWithoutConsumingHour()
     {
         var (run, engine) = CreateStartedRun(EHero.Vanessa, seed: 20260203);
-        var b1b2Cand = InjectChoiceEncounter(run, B1B2ZeroHourEventId, day: 3, hour: 3);
+        // S21 已删除 B1B2ZeroHourEventId (1b164a15)，改用现存 ShouldProgressHour=false 根遭遇 Thieves Guild (e792b6a6)
+        var zeroHourCand = InjectChoiceEncounter(run, ThievesGuildEventId, day: 3, hour: 3);
 
-        var enterOut = engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(b1b2Cand.InstanceId) });
+        var enterOut = engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(zeroHourCand.InstanceId) });
         Assert.Null(enterOut.Error);
 
         if (run.State is ERunState.Encounter or ERunState.Pedestal or ERunState.Loot)
@@ -495,9 +498,9 @@ public sealed class GroupBugsServerTests
     // ════════════════════════════════════════════════════════════════════════
 
     [Theory]
-    [InlineData(AddStoveStepId, 20260601)]
-    [InlineData(AddCoolerStepId, 20260602)]
-    public void G06b_JulesLv8ChefBrolin_GrantsTwoIsolatedSockets(string targetStepTemplateId, int seed)
+    [InlineData(AddStoveStepId, Add2StovesStepId, 20260601)]
+    [InlineData(AddCoolerStepId, Add2CoolersStepId, 20260602)]
+    public void G06b_JulesLv8ChefBrolin_GrantsTwoIsolatedSockets(string lv3StepTemplateId, string lv8StepTemplateId, int seed)
     {
         var (run, engine) = CreateStartedRun(EHero.Jules, seed: seed);
         int initialSockets = run.Cards.Values.Count(c => c.Owner == ECombatantId.Player && c.Type == ECardType.SocketEffect);
@@ -530,17 +533,22 @@ public sealed class GroupBugsServerTests
             {
                 var brolin = run.SelectionSet
                     .Select(id => run.Cards[id])
-                    .FirstOrDefault(c => string.Equals(c.TemplateId.ToString(), ChefBrolinLevelUpId, StringComparison.OrdinalIgnoreCase));
+                    .FirstOrDefault(c =>
+                        string.Equals(c.TemplateId.ToString(), ChefBrolinLevelUpId, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(c.TemplateId.ToString(), ChefBrolinLevelUp2Id, StringComparison.OrdinalIgnoreCase));
 
                 if (brolin != null)
                 {
                     int beforeCount = run.Cards.Values.Count(c => c.Owner == ECombatantId.Player && c.Type == ECardType.SocketEffect);
                     bool isLv8 = beforeCount >= 2;
+                    string expectedBrolinEncId = isLv8 ? ChefBrolinLevelUp2Id : ChefBrolinLevelUpId;
+                    string expectedStepId = isLv8 ? lv8StepTemplateId : lv3StepTemplateId;
+                    Assert.Equal(expectedBrolinEncId, brolin.TemplateId.ToString(), ignoreCase: true);
 
                     Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(brolin.InstanceId) }).Error);
                     var stepCard = run.SelectionSet
                         .Select(id => run.Cards[id])
-                        .FirstOrDefault(c => string.Equals(c.TemplateId.ToString(), targetStepTemplateId, StringComparison.OrdinalIgnoreCase));
+                        .FirstOrDefault(c => string.Equals(c.TemplateId.ToString(), expectedStepId, StringComparison.OrdinalIgnoreCase));
                     Assert.NotNull(stepCard);
 
                     var pickOut = engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(stepCard!.InstanceId) });

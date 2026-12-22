@@ -22,7 +22,7 @@ public sealed class Wave1B_StateAndRulesP0P1Tests
     private const string SatchelId = "3ce7312c-aa95-4711-9a2b-827609a380b4";
     private const string MysteryFlavorId = "78eb19fd-4da4-45d5-b4cb-d669b50b6ed6";
     private const string AtlasId = "03842226-6605-466f-9ea3-a8a2dbea67e1";
-    private const string MakeAWishId = "3aaaaccc-98a6-4d3b-8585-469d8abef2df";
+    private const string MakeAWishId = "0a677c2c-a3f4-5916-a39b-96b956ee287e"; // Make a Wish 3 Day 6 (Wishing Fountain)
     private const string GetAGumballId = "07a62f0e-1e52-4b1a-8b6d-cc8013aa5e57";
 
     private static RuleNode ParseNode(string json)

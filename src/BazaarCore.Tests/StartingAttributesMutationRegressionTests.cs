@@ -38,7 +38,6 @@ public sealed class StartingAttributesMutationRegressionTests
     private const string InvestInYourselfEncounterId = "f6430efe-8452-475b-8c8f-5d789b914a3f";
     private const string AtmItemId = "c926fac8-f9ba-4430-a01a-a71a32c501c7";
     private const string SignetRingItemId = "c9beb35d-e6c6-4e3a-ad2c-1d64db11be07";
-    private const string OldBarrelItemId = "0585aba6-aee3-47f6-bd83-a29c56dc1fb1";
 
     private readonly ITestOutputHelper _out;
 
@@ -200,14 +199,14 @@ public sealed class StartingAttributesMutationRegressionTests
             Assert.Equal(10.0, run.BasePlayerAttributes["Income"]);
         }
 
-        // 3. PvE 战斗中 Old Barrel 触发永久 +2 Income，战后同步与后续 +1 保持一致
+        // 3. 携带 Income 物品（ATM，S21 已移除旧版 Old Barrel）完成 PvE 战斗，战后同步与后续 +1 保持一致
         {
-            var barrelTpl = SharedGameDataFixture.Shared.Repo.GetCard(OldBarrelItemId)!;
+            var atmTpl = SharedGameDataFixture.Shared.Repo.GetCard(AtmItemId)!;
             var rules = new CustomRunRuleSet
             {
                 StartingIncome = 10,
                 StartingHealth = 1000,
-                StartingItems = new List<PresetCardSpec> { new() { TemplateId = barrelTpl.Id, Tier = "Gold" } }
+                StartingItems = new List<PresetCardSpec> { new() { TemplateId = atmTpl.Id, Tier = "Gold" } }
             };
             var (run, engine) = CreateAndStartRun(rules, seed: 77103);
             var cEntry = InjectSimpleMonsterCombat(run);

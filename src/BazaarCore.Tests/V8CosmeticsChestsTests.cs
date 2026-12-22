@@ -64,7 +64,8 @@ public sealed class V8CosmeticsChestsTests
         Assert.True(byType["album"] >= 12);
         Assert.True(byType["card_skin"] >= 800);
         Assert.All(items, x => Assert.True(Guid.TryParse(x.Id, out _)));
-        Assert.DoesNotContain(items, x => string.Equals(x.Id, "3809c54a-2d55-af74-0943-4dfa8b0c1631", StringComparison.OrdinalIgnoreCase));
+        // S21 中 Skin_PYG_10b (3809c54a) 已正式入库白名单；验证仍处于白名单外的卡诺克兽形态 (a416f947) 被严格排除
+        Assert.DoesNotContain(items, x => string.Equals(x.Id, "a416f947-7a14-7134-cb12-74f1c402bcd6", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

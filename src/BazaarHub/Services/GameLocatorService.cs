@@ -122,6 +122,9 @@ public sealed partial class GameLocatorService
             }
         }
 
+        bool isIsolatedStandalone = StandaloneClientService.TryReadManifest(normalized, out var standaloneManifest);
+        bool isSteamManaged = !isIsolatedStandalone && StandaloneClientService.IsSteamManagedPath(normalized);
+
         return new GameInstallInfo
         {
             GameDirectory = normalized,
@@ -136,7 +139,10 @@ public sealed partial class GameLocatorService
             HasBootConfig = File.Exists(bootConfigPath),
             HasAddressablesSettings = File.Exists(aaSettingsPath),
             LauncherPluginVersion = pluginVer,
-            SourceHint = sourceHint
+            SourceHint = isIsolatedStandalone ? "独立分轨客户端" : sourceHint,
+            IsIsolatedStandalone = isIsolatedStandalone,
+            IsSteamManagedDirectory = isSteamManaged,
+            StandaloneManifest = standaloneManifest
         };
     }
 
@@ -146,12 +152,39 @@ public sealed partial class GameLocatorService
 
         static string Clean(string path) => NormalizeDirPath(path);
 
+        // 0. 始终最优先探测与 BazaarHub 同级或上级目录的独立分轨客户端（彻底脱离 Steam 自动更新影响）
+        string baseDir = Clean(AppContext.BaseDirectory);
+        string parentDir = string.IsNullOrEmpty(baseDir) ? string.Empty : Clean(Path.GetDirectoryName(baseDir) ?? string.Empty);
+        string[] localStandaloneCandidates =
+        {
+            string.IsNullOrEmpty(baseDir) ? string.Empty : Clean(Path.Combine(baseDir, StandaloneClientService.DefaultFolderName)),
+            string.IsNullOrEmpty(baseDir) ? string.Empty : Clean(Path.Combine(baseDir, GameFolderName)),
+            string.IsNullOrEmpty(parentDir) ? string.Empty : Clean(Path.Combine(parentDir, StandaloneClientService.DefaultFolderName)),
+            string.IsNullOrEmpty(parentDir) ? string.Empty : Clean(Path.Combine(parentDir, GameFolderName)),
+            baseDir,
+        };
+        foreach (string localCand in localStandaloneCandidates)
+        {
+            if (localCand.Length > 0 && StandaloneClientService.TryReadManifest(localCand, out _) && seen.Add(localCand))
+            {
+                yield return (localCand, "独立分轨客户端");
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(preferredDirectory))
         {
             string p = Clean(preferredDirectory);
             if (p.Length > 0 && seen.Add(p))
             {
                 yield return (p, "上次记住的路径");
+            }
+        }
+
+        foreach (string localCand in localStandaloneCandidates)
+        {
+            if (localCand.Length > 0 && seen.Add(localCand))
+            {
+                yield return (localCand, "本地独立绿色版目录");
             }
         }
 

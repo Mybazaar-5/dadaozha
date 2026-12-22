@@ -1888,7 +1888,8 @@ public sealed class AdvisorService
                 candidates,
                 activeMonsters);
 
-            PlayerState? mirrorSnapClone = run.DayStartMirrorSnapshot != null
+            // #6394 根治：仅消费当天的冻结镜像快照，防止跨天残留旧快照污染军师预览
+            PlayerState? mirrorSnapClone = run.DayStartMirrorSnapshot != null && run.DayStartMirrorSnapshotDay == day
                 ? PlayerStateFactory.ClonePlayerStateForMirrorSnapshot(
                     run.DayStartMirrorSnapshot,
                     playerId: "mirror_boss",

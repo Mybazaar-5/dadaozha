@@ -726,6 +726,35 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
                 BazaarLauncherPlugin.Log?.LogWarning("[VisualQuickReset] ReconcilePresentationAfterStateSyncAsync 异常: " + ex.Message);
             }
 
+            // B274：L1 起步清过顶栏立绘；若处于遭遇态且 Reconcile 未自动重建顶栏对手/商人头像，则按权威 Data.CurrentEncounterId 补挂并显形
+            try
+            {
+                if (Data.CurrentEncounterId.HasValue
+                    && Data.CurrentEncounterController == null
+                    && Data.Entities != null)
+                {
+                    Guid curEncTpl = Data.CurrentEncounterId.Value;
+                    Card encCard = null;
+                    foreach (var kv in Data.Entities)
+                    {
+                        if (kv.Value != null && kv.Value.TemplateId == curEncTpl)
+                        {
+                            encCard = kv.Value;
+                            break;
+                        }
+                    }
+                    if (encCard != null)
+                    {
+                        bm.AssignNewEncounterToPortrait(encCard, clearPortrait: false);
+                        bm.ToggleOpponentPortrait(true);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                BazaarLauncherPlugin.Log?.LogWarning("[VisualQuickReset][B274] 恢复顶栏立绘异常: " + ex.Message);
+            }
+
             // 核验 Hand / Stash / Opponent 可见性与开背包状态一致
             ApplySectionVisibility(wasStorageOpen);
 

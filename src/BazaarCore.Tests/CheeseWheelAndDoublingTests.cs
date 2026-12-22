@@ -316,7 +316,7 @@ public sealed class CheeseWheelAndDoublingTests
         AbilityExecutor.ExecuteAction(mommaAb3.Action, momma, mommaCtx);
         Assert.Equal(1600, momma.GetAttribute("DamageAmount"));
 
-        // 2. Bottled Explosion（Base 10，补足弹药）：20 -> 40 -> 80 -> 160
+        // 2. Bottled Explosion（S21 Diamond Base 15，补足弹药）：30 -> 60 -> 120 -> 240
         var bp1 = CreatePlayer("bp1", HeroNames.Vanessa, 50000);
         var bp2 = CreatePlayer("bp2", HeroNames.Pygmalien, 50000);
         var bottle = MakeCard(repo, BottledExplosionId, CardTier.Diamond, instanceId: "bottle_1");
@@ -331,7 +331,7 @@ public sealed class CheeseWheelAndDoublingTests
             .Select(e => (int)Math.Round(e.Value))
             .Take(4)
             .ToList();
-        Assert.Equal(new[] { 20, 40, 80, 160 }, bottleHits);
+        Assert.Equal(new[] { 30, 60, 120, 240 }, bottleHits);
 
         // 3. Runic Blade（Base 20，100% 暴击）：暴击伤害严格指数翻倍 40 -> 80 -> 160 -> 320（修复旧版 40 -> 80 -> 120 线性退化）
         var rp1 = CreatePlayer("rp1", HeroNames.Vanessa, 50000);

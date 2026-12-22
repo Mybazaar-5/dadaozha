@@ -844,11 +844,12 @@ public static class PlayerStateFactory
         ArgumentNullException.ThrowIfNull(repo);
 
         PlayerState source;
-        if (frozenDayStartSnapshot != null && frozenDayStartSnapshot.Hand.Cards.Count >= 2)
+        // #6394 根治：允许合法 1 卡单核构筑正常镜像自身，仅在真正空盘（0 卡）时回退 T1 幽灵兜底
+        if (frozenDayStartSnapshot != null && frozenDayStartSnapshot.Hand.Cards.Count >= 1)
         {
             source = frozenDayStartSnapshot;
         }
-        else if (currentPlayer.Hand.Cards.Count >= 2)
+        else if (currentPlayer.Hand.Cards.Count >= 1)
         {
             source = currentPlayer;
         }

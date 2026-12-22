@@ -135,7 +135,10 @@ public sealed class SkillScalingPerfTests
 
         // 选取真实 GameData.db 中的技能：优先包含战斗触发器与光环的真实技能，逼近无尽 Day 29 120~150 技能密度
         var distinctSkills = pool.AllSkills
-            .Where(s => Guid.TryParse(s.Id, out _) && repo.GetCard(s.Id) is { } ct && !MonsterPool.IsBlockedDebugOrBlankArtSkill(ct))
+            .Where(s => Guid.TryParse(s.Id, out _)
+                     && repo.GetCard(s.Id) is { } ct
+                     && !string.Equals(ct.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase)
+                     && !MonsterPool.IsBlockedDebugOrBlankArtSkill(ct))
             .GroupBy(s => s.Id, StringComparer.OrdinalIgnoreCase)
             .Select(g => g.First())
             .OrderByDescending(s =>
@@ -279,8 +282,8 @@ public sealed class SkillScalingPerfTests
             Assert.Equal(headlessRes.Player2RemainingHp, fullRes.Player2RemainingHp);
             Assert.Equal(headlessRes.DurationMs, fullRes.DurationMs);
 
-            // 回归护栏：确保精准依赖追踪彻底杜绝 100~150 技能下的 1000+ 次无效全量光环重算退化
-            Assert.True(auraCounter.RecalcCalls <= 350, $"[{label}] AuraRecalcs={auraCounter.RecalcCalls} 超出回归上限 (<=350)，疑似依赖追踪退化");
+            // 回归护栏：确保精准依赖追踪彻底杜绝 100~150 技能下的 1000+ 次无效全量光环重算退化（S21 剔除 Never 技能后 60v20 组合为 ~470 次）
+            Assert.True(auraCounter.RecalcCalls <= 550, $"[{label}] AuraRecalcs={auraCounter.RecalcCalls} 超出回归上限 (<=550)，疑似依赖追踪退化");
             Assert.True(swFull.Elapsed.TotalMilliseconds < 5000, $"[{label}] Simulate(Full)={swFull.Elapsed.TotalMilliseconds:F1}ms 超出回归上限 (<5000ms)");
             Assert.True(swConv.Elapsed.TotalMilliseconds < 1500, $"[{label}] ToCombatSim={swConv.Elapsed.TotalMilliseconds:F1}ms 超出回归上限 (<1500ms)");
 

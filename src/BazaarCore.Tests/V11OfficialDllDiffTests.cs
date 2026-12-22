@@ -43,7 +43,7 @@ public sealed class V11OfficialDllDiffTests
         var (dbPath, repo) = SharedData.Value;
 
         Assert.Empty(repo.UnknownRuleTypes);
-        Assert.True(repo.CardsById.Count >= 3442, $"预期加载 >= 3442 张卡牌，实际: {repo.CardsById.Count}");
+        Assert.True(repo.CardsById.Count >= 3200, $"预期加载 >= 3200 张卡牌，实际: {repo.CardsById.Count}");
 
         var connStr = new SqliteConnectionStringBuilder
         {
@@ -100,7 +100,7 @@ public sealed class V11OfficialDllDiffTests
             }
         }
 
-        Assert.True(deserializedCards >= 3442, $"官方 DLL 反序列化卡牌数应 >= 3442，实际: {deserializedCards}");
+        Assert.True(deserializedCards >= 3200, $"官方 DLL 反序列化卡牌数应 >= 3200，实际: {deserializedCards}");
 
         var missingInRegistry = allNonSeasonTypes
             .Where(t => !RuleTypeRegistry.KnownTypes.Contains(t))

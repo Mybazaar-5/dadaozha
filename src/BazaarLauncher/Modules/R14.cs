@@ -59,7 +59,12 @@ internal static class R14 {
  static void Style(TMP_Text t,float size,string color){
   var orig=size>=29?D.self.head8:sample; if(!orig)size=size>=29?34:size>=21?24:23;
   if(orig&&orig.font){
-   t.font=orig.font;t.fontSharedMaterial=orig.fontSharedMaterial;t.fontStyle=orig.fontStyle;t.fontWeight=orig.fontWeight;t.characterSpacing=orig.characterSpacing;
+   var safeFont=D.ResolveCjkSafeFont8(orig.font);
+   if(safeFont!=null){
+    t.font=safeFont;
+    if(safeFont==orig.font&&orig.fontSharedMaterial)t.fontSharedMaterial=orig.fontSharedMaterial;
+   }
+   t.fontStyle=orig.fontStyle;t.fontWeight=orig.fontWeight;t.characterSpacing=orig.characterSpacing;
    if(orig.fontSize>0)size=orig.fontSize*(size>=29?.59f:size>=21?.635f:.59f);
   }
   t.fontSize=size;t.color=C(color);t.enableAutoSizing=false;t.lineSpacing=orig?orig.lineSpacing:6;t.alignment=TextAlignmentOptions.TopLeft;

@@ -942,9 +942,9 @@ public sealed class StandaloneServerHost : IDisposable
         if (missingDlls.Count > 0 && (string.IsNullOrWhiteSpace(managedDir) || !Directory.Exists(managedDir)))
         {
             string err =
-                $"本地单机服务端缺少原版游戏共享库（{string.Join(" / ", missingDlls)}），" +
-                "且未能自动定位《The Bazaar》Steam 游戏目录（需包含 TheBazaar_Data\\Managed）。\n" +
-                "请先在启动器下方选择正确的 Steam 官方测试服（PTR）安装目录后重试。";
+                $"本地单机服务端缺少客户端基础库（{string.Join(" / ", missingDlls)}），" +
+                "且未能定位到有效的《The Bazaar》客户端目录（需包含 TheBazaar_Data\\Managed）。\n" +
+                "请先点击「一键创建独立客户端」或「导入独立客户端包」，或手动指定有效游戏目录后重试。";
             log?.Invoke($"[错误] {err}");
             return new VanillaAssetProvisionResult(false, 0, false, false, 0, err);
         }
@@ -962,8 +962,8 @@ public sealed class StandaloneServerHost : IDisposable
                     if (!dstExists)
                     {
                         string err =
-                            $"游戏目录中缺少原版共享库 {dll}（已检查：{managedDir}）。\n" +
-                            "请先在 Steam 库中确认《The Bazaar》已切换至官方测试服（PTR）并完成游戏文件完整性验证。";
+                            $"游戏目录中缺少客户端基础库 {dll}（已检查：{managedDir}）。\n" +
+                            "请确认游戏文件完整，或重新同步官方 21.x 正式版独立客户端后重试。";
                         log?.Invoke($"[错误] {err}");
                         return new VanillaAssetProvisionResult(false, copiedDlls, false, false, 0, err);
                     }
@@ -1020,26 +1020,21 @@ public sealed class StandaloneServerHost : IDisposable
         string ptrCacheZipPath = Path.Combine(localLowRoot, "ptr", "cache", "GameData.db.zip");
         string prodCacheZipPath = Path.Combine(localLowRoot, "prod", "cache", "GameData.db.zip");
 
-        var dbCandidates = new List<string>
-        {
-            ptrCacheDbPath,
-            prodCacheDbPath
-        };
-        var zipCandidates = new List<string>
-        {
-            ptrCacheZipPath,
-            prodCacheZipPath
-        };
+        var dbCandidates = new List<string>();
+        var zipCandidates = new List<string>();
+        // 21.x 正式版独立分轨：优先当前选定客户端自带 StreamingAssets，再读官方正式版 prod\cache，不再强求旧 PTR 缓存
         if (!string.IsNullOrWhiteSpace(streamingDir))
         {
             dbCandidates.Add(Path.Combine(streamingDir, "GameData.db"));
             zipCandidates.Add(Path.Combine(streamingDir, "GameData.db.zip"));
         }
+        dbCandidates.Add(prodCacheDbPath);
+        dbCandidates.Add(ptrCacheDbPath);
+        zipCandidates.Add(prodCacheZipPath);
+        zipCandidates.Add(ptrCacheZipPath);
 
         string? foundDb = dbCandidates.FirstOrDefault(IsNonEmptyFile);
         string? foundZip = zipCandidates.FirstOrDefault(IsNonEmptyFile);
-        bool usingNonPtrGameDataFallback = false;
-        string? selectedGameDataSource = null;
 
         const long HealthyBundledGameDataMinBytes = 30L * 1024L * 1024L;
         bool hasHealthyBundledDb = TryGetFileLength(targetDbPath, out long existingBundledDbLen)
@@ -1048,36 +1043,28 @@ public sealed class StandaloneServerHost : IDisposable
 
         if (!string.IsNullOrWhiteSpace(foundDb))
         {
-            selectedGameDataSource = foundDb;
-            usingNonPtrGameDataFallback = !string.Equals(foundDb, ptrCacheDbPath, StringComparison.OrdinalIgnoreCase);
             if (hasHealthyBundledDb
                 && TryGetFileLength(foundDb, out long candidateDbLen)
                 && candidateDbLen < existingBundledDbLen)
             {
-                // B047：发布包已内置更新版 GameData.db（如 1.0.13269 ~45.17MB），严禁被玩家本机 LocalLow 旧版 Steam 缓存（如 1.0.13122-ptr）反向降级覆写
+                // B047：发布包已内置权威版 GameData.db，严禁被玩家本机旧版缓存反向降级覆写
                 preservedBundledDbOverOlderCache = true;
-                selectedGameDataSource = targetDbPath;
-                usingNonPtrGameDataFallback = false;
-                log?.Invoke($"[内置数据] 检测到内置 GameData.db（{existingBundledDbLen:N0} 字节）新于本机缓存 {foundDb}（{candidateDbLen:N0} 字节），已优先保全内置版本并准备同步至客户端缓存包。");
+                log?.Invoke($"[内置数据] 检测到内置 GameData.db（{existingBundledDbLen:N0} 字节）新于本机缓存 {foundDb}（{candidateDbLen:N0} 字节），已优先保全内置版本。");
             }
             else if (NeedsFileSync(foundDb, targetDbPath))
             {
                 CopyFileAtomically(foundDb, targetDbPath);
                 extractedDb = true;
-                log?.Invoke($"[自动提取] 已从本机缓存同步 GameData.db（来源：{foundDb}）。");
+                log?.Invoke($"[自动提取] 已同步 GameData.db（来源：{foundDb}）。");
             }
         }
         else if (!string.IsNullOrWhiteSpace(foundZip))
         {
-            selectedGameDataSource = foundZip;
-            usingNonPtrGameDataFallback = !string.Equals(foundZip, ptrCacheZipPath, StringComparison.OrdinalIgnoreCase);
             long zipEntryDbLen = TryGetZipEntryLength(foundZip, "GameData.db");
             if (hasHealthyBundledDb && zipEntryDbLen > 0 && zipEntryDbLen < existingBundledDbLen)
             {
                 preservedBundledDbOverOlderCache = true;
-                selectedGameDataSource = targetDbPath;
-                usingNonPtrGameDataFallback = false;
-                log?.Invoke($"[内置数据] 检测到内置 GameData.db（{existingBundledDbLen:N0} 字节）新于本机压缩缓存 {foundZip}（{zipEntryDbLen:N0} 字节），已优先保全内置版本。");
+                log?.Invoke($"[内置数据] 检测到内置 GameData.db（{existingBundledDbLen:N0} 字节）新于压缩包 {foundZip}（{zipEntryDbLen:N0} 字节），已优先保全内置版本。");
             }
             else if (NeedsZipEntryExtract(foundZip, "GameData.db", targetDbPath))
             {
@@ -1094,8 +1081,8 @@ public sealed class StandaloneServerHost : IDisposable
         else if (!IsNonEmptyFile(targetDbPath))
         {
             string err =
-                "本地单机服务端缺少原版数据库 GameData.db，且未在本机游戏目录（StreamingAssets\\GameData.db.zip）或 LocalLow 缓存中找到。\n" +
-                "请先在启动器下方选择正确的《The Bazaar》Steam PTR 游戏目录，或先通过 Steam 启动一次官方客户端后重试。";
+                "本地单机服务端缺少数据库 GameData.db，且未在客户端目录或本机缓存中找到。\n" +
+                "请先创建或导入官方 21.x 独立客户端，或选择完整的游戏目录后重试。";
             log?.Invoke($"[错误] {err}");
             return new VanillaAssetProvisionResult(false, copiedDlls, false, false, 0, err);
         }
@@ -1215,21 +1202,10 @@ public sealed class StandaloneServerHost : IDisposable
         if (!hasZhCnTranslation)
         {
             string zhWarn =
-                "未在本机找到官方中文词库 zh-CN.bytes（Steam 游戏内置 StreamingAssets 不含该文件，仅在启动过官方客户端中文界面后缓存于 LocalLow）。" +
-                "服务端已自动禁用官库中文白名单过滤（仍会加载外挂补缺词典 custom_zh_overlay.json），不会再出现事件或商店全空；" +
-                "如需完整官方中文界面，请先通过 Steam 启动一次官方测试服（PTR）并切换简体中文。";
+                "未在本机找到官方中文词库 zh-CN.bytes，已自动启用内置中文词典补全；" +
+                "如需完整官方中文文本，可在客户端内或通过独立客户端包补齐 zh-CN.bytes。";
             warnings.Add(zhWarn);
             log?.Invoke($"[警告] {zhWarn}");
-        }
-
-        if (usingNonPtrGameDataFallback && !string.IsNullOrWhiteSpace(selectedGameDataSource))
-        {
-            string dbWarn =
-                $"当前 GameData.db 来自非 PTR 缓存或内置包（{selectedGameDataSource}），未检测到 ptr\\cache\\GameData.db。" +
-                "若本机 Steam 仍停留在正式服（非 PTR 测试分支）或从未启动过 PTR 更新，部分卡牌数值可能与 PTR 有差异；" +
-                "建议在 Steam 右键《The Bazaar》→ 属性 → 测试版 中切换至官方测试服（PTR）分支并更新一次。";
-            warnings.Add(dbWarn);
-            log?.Invoke($"[警告] {dbWarn}");
         }
 
         string? combinedWarning = warnings.Count > 0 ? string.Join(" ", warnings) : null;
@@ -1244,7 +1220,7 @@ public sealed class StandaloneServerHost : IDisposable
             copiedTranslations,
             summary,
             HasZhCnTranslation: hasZhCnTranslation,
-            UsingNonPtrGameDataFallback: usingNonPtrGameDataFallback,
+            UsingNonPtrGameDataFallback: false,
             DiagnosticWarning: combinedWarning);
     }
 

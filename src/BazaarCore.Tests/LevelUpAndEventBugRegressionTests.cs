@@ -26,8 +26,9 @@ namespace BazaarCore.Tests;
 [Collection("GlobalStaticState")]
 public sealed class LevelUpAndEventBugRegressionTests
 {
-    private const string ShinyLevelUpId = "e286d583-65b1-4fc3-b76e-c182c5c34604";
-    private const string PipLevelUpId = "e2fc8bd4-b97d-485b-8bb6-5c966d336c4a";
+    private const string PipEnchantedItemRewardId = "8f0ee98c-3d74-4879-ae38-ae6498cd6f0d"; // S21 Lv2 "Shiny!" (Pip - Enchanted Item Reward)
+    private const string DamagePackageStepId = "dc826594-7ae1-4f27-83c1-af9987707afa";      // S21 Lv2 全英雄通用 Package 步骤
+    private const string BurnPackageStepId = "cfe30d76-a934-4d48-861d-84f5bbdecc27";        // S21 Lv2 全英雄通用 Package 步骤
     private const string GumballMachineEventId = "af395a8a-f327-4ebf-96a3-58f6016976b7";
     private const string GetOneGumball10Id = "2bdbc51e-2632-428e-800c-159c5a75ae79";
     private const string GetFiveGumballs10Id = "f4668be5-11ae-4941-89e0-20deff2a6975";
@@ -41,7 +42,6 @@ public sealed class LevelUpAndEventBugRegressionTests
     private const string GetOneGumball1Id = "623f2dc8-9ce0-4f05-9da2-368035c357ac";
     private const string BasicChocolateBarsStepId = "cb2959f6-d683-4142-b7d8-8dbfd08dd386";
     private const string DeluxeChocolateBarsStepId = "d05a49b1-1973-47c5-a95c-9e2d85d82558";
-    private const string RegularSetStepId = "13eac6e3-a43a-4b09-8bab-a722ae1ac0c3";
 
     private static readonly EHero[] AllHeroes =
     [
@@ -138,7 +138,7 @@ public sealed class LevelUpAndEventBugRegressionTests
     [Fact(DisplayName = "Bug1_LevelUpTable_StaleAssetWhitelist_RecoversExplicitMilestones_AndPreservesHardRules")]
     public void Bug1_LevelUpTable_StaleAssetWhitelist_RecoversExplicitMilestones_AndPreservesHardRules()
     {
-        // 1. 模拟线上资产白名单滞后导致 isAssetValid 全返回 false：Lv2 显式 IdList 组必须自愈恢复 [Shiny!, Pip]，绝不返回空池
+        // 1. 模拟线上资产白名单滞后导致 isAssetValid 全返回 false：S21 Lv2 显式 IdList 组必须自愈恢复 3 个 EncounterStep（Package + Pip Enchanted Item Reward + Pip Surprise Me），绝不返回空池
         foreach (var hero in AllHeroes)
         {
             var ps = new PlayerState("p", hero.ToString(), hero.ToString(), 500, 20, 15, 6) { Level = 2, Day = 1 };
@@ -147,14 +147,16 @@ public sealed class LevelUpAndEventBugRegressionTests
             var recovered = Fx.LevelUps.RollRewardsWithTier(2, ctx, isAssetValid: _ => false);
             var ids = recovered.Select(x => x.TemplateId).ToList();
 
-            Assert.Equal(2, ids.Count);
-            Assert.Contains(ShinyLevelUpId, ids);
-            Assert.Contains(PipLevelUpId, ids);
+            Assert.Equal(3, ids.Count);
+            Assert.Contains(PipEnchantedItemRewardId, ids, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(ids, id => Fx.Repo.GetCard(id)?.InternalName?.EndsWith("Package", StringComparison.OrdinalIgnoreCase) == true);
+            Assert.Contains(ids, id => Fx.Repo.GetCard(id)?.InternalName?.StartsWith("Pip - Surprise Me", StringComparison.OrdinalIgnoreCase) == true);
             Assert.All(ids, id => Assert.NotEqual("Skill", Fx.Repo.GetCard(id)?.Type));
         }
 
         // 2. 全英雄 Lv2..Lv30 在白名单漂移时同样不坠入空池（显式 IdList 均自愈），且严禁把 Jules 专属里程碑泄漏给非 Jules 英雄
         const string chefBrolinId = "7a4f9be7-9132-45a2-9885-6f2ce40a59be";
+        const string chefBrolin2Id = "9c832828-fbc9-4b89-841b-2c2247bdc3a6";
         foreach (var hero in AllHeroes)
         {
             for (int lv = 2; lv <= 30; lv++)
@@ -173,7 +175,10 @@ public sealed class LevelUpAndEventBugRegressionTests
                 var drifted = Fx.LevelUps.RollRewardsWithTier(lv, ctx, isAssetValid: _ => false);
                 Assert.NotEmpty(drifted);
                 if (hero != EHero.Jules)
+                {
                     Assert.DoesNotContain(drifted, x => string.Equals(x.TemplateId, chefBrolinId, StringComparison.OrdinalIgnoreCase));
+                    Assert.DoesNotContain(drifted, x => string.Equals(x.TemplateId, chefBrolin2Id, StringComparison.OrdinalIgnoreCase));
+                }
             }
         }
 
@@ -181,34 +186,43 @@ public sealed class LevelUpAndEventBugRegressionTests
         {
             var ps = new PlayerState("p", "Mak", HeroNames.Mak, 500, 20, 15, 6) { Level = 2, Day = 1 };
             ps.InitializeExclusionSet(null);
-            ps.ExclusionSet.Add(ShinyLevelUpId);
+            ps.ExclusionSet.Add(PipEnchantedItemRewardId);
             var ctx = new RuleExecutionContext(Fx.Repo, RuleScope.OutOfCombat, ps, null, new Random(303));
 
             var recovered = Fx.LevelUps.RollRewardsWithTier(2, ctx, isTutorial: false, isAssetValid: _ => false, pickCountOverride: null, out bool usedFallback);
             Assert.True(usedFallback);
             var ids = recovered.Select(x => x.TemplateId).ToList();
-            Assert.DoesNotContain(ShinyLevelUpId, ids);
-            Assert.Contains(PipLevelUpId, ids);
+            Assert.Equal(2, ids.Count);
+            Assert.DoesNotContain(PipEnchantedItemRewardId, ids, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(ids, id => Fx.Repo.GetCard(id)?.InternalName?.EndsWith("Package", StringComparison.OrdinalIgnoreCase) == true);
         }
     }
 
     [Fact(DisplayName = "Bug1_EndToEnd_ShopEngineAndRunEngine_DriftedWhitelist_DealsOfficialShinyAndPip_NeverSkillFallback")]
     public void Bug1_EndToEnd_ShopEngineAndRunEngine_DriftedWhitelist_DealsOfficialShinyAndPip_NeverSkillFallback()
     {
-        // 构造刻意移除 Shiny! 与 Pip 的漂移资产白名单（模拟线上 valid_card_ids.json 落后于 GameData.db）
+        // 构造刻意移除 S21 Lv2 核心步骤（8f0ee98c + 全部 Package 步骤）的漂移资产白名单（模拟线上 valid_card_ids.json 落后于 GameData.db）
         var driftedValidIds = Fx.CreateValidCardIdsCopy();
-        Assert.True(driftedValidIds.Remove(ShinyLevelUpId));
-        Assert.True(driftedValidIds.Remove(PipLevelUpId));
+        Assert.True(driftedValidIds.Remove(PipEnchantedItemRewardId));
+        Assert.True(driftedValidIds.Remove(DamagePackageStepId));
+        Assert.True(driftedValidIds.Remove(BurnPackageStepId));
+        foreach (var pkg in Fx.Repo.CardsById.Values.Where(c =>
+            string.Equals(c.Type, "EncounterStep", StringComparison.OrdinalIgnoreCase) &&
+            c.InternalName != null &&
+            c.InternalName.EndsWith(" Package", StringComparison.OrdinalIgnoreCase)))
+        {
+            driftedValidIds.Remove(pkg.Id);
+        }
 
         var driftedPool = CardPool.FromRepository(
             Fx.Repo,
             Fx.DataDir,
             validWhitelistOverride: driftedValidIds);
 
-        Assert.False(driftedPool.IsPlayerSpawnableId(ShinyLevelUpId, allowGuidOnly: true));
-        Assert.False(driftedPool.IsPlayerSpawnableId(PipLevelUpId, allowGuidOnly: true));
+        Assert.False(driftedPool.IsPlayerSpawnableId(PipEnchantedItemRewardId, allowGuidOnly: true));
+        Assert.False(driftedPool.IsPlayerSpawnableId(DamagePackageStepId, allowGuidOnly: true));
 
-        // 1. 端到端 ShopEngine.DealLevelUpChoices：全 8 英雄 Lv2 必须完整拿到 [Shiny!, Pip]，绝不被 ShopEngine.cs:4493 二次滤空并坠入 3 技能兜底
+        // 1. 端到端 ShopEngine.DealLevelUpChoices：全 8 英雄 Lv2 必须完整拿到 S21 3 个官方里程碑步骤，绝不二次滤空并坠入 3 技能兜底
         foreach (var hero in AllHeroes)
         {
             var run = new RunState
@@ -228,7 +242,7 @@ public sealed class LevelUpAndEventBugRegressionTests
             AssertLv2OfficialMilestones(run, $"DriftedShop-{hero}");
         }
 
-        // 2. 端到端完整 RunEngine（Mak Lv1->Lv2 + 点选恢复的 Shiny! 里程碑）：全程不退化 3 技能且选项可正常交互执行
+        // 2. 端到端完整 RunEngine（Mak Lv1->Lv2 + 点选恢复的 Shiny! 8f0ee98c 步骤）：全程不退化 3 技能且选项可正常交互执行
         {
             var run = new RunState
             {
@@ -250,14 +264,14 @@ public sealed class LevelUpAndEventBugRegressionTests
             Assert.Equal(ERunState.LevelUp, run.State);
             AssertLv2OfficialMilestones(run, "DriftedRunEngine-Mak");
 
-            // 选中 Shiny! 并验证可执行无报错
+            // 选中 Pip - Enchanted Item Reward (Shiny!, 8f0ee98c) 并验证可执行无报错
             string shinyInstId = run.SelectionSet.First(id =>
-                string.Equals(RunState.ResolveCoreTemplateId(run.Cards[id]), ShinyLevelUpId, StringComparison.OrdinalIgnoreCase));
+                string.Equals(RunState.ResolveCoreTemplateId(run.Cards[id]), PipEnchantedItemRewardId, StringComparison.OrdinalIgnoreCase));
             var pickShiny = eng.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(shinyInstId) });
             Assert.Null(pickShiny.Error);
         }
 
-        // 3. 安全硬边界：即使在白名单漂移触发自愈时，Never 模板与开发/剧情黑名单模板仍被绝对拦截
+        // 3. 安全硬边界：即使在白名单漂移触发自愈时，Never 模板与 ExclusionSet 显式禁用模板仍被绝对拦截
         {
             var neverTpl = Fx.Repo.CardsById.Values.First(c =>
                 string.Equals(c.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase) &&
@@ -265,7 +279,7 @@ public sealed class LevelUpAndEventBugRegressionTests
             Assert.False(driftedPool.IsPlayerSpawnableId(neverTpl.Id, allowGuidOnly: true));
             var ps = new PlayerState("p", "Mak", HeroNames.Mak, 500, 20, 15, 6) { Level = 2, Day = 1 };
             ps.InitializeExclusionSet(null);
-            ps.ExclusionSet.Add(ShinyLevelUpId);
+            ps.ExclusionSet.Add(PipEnchantedItemRewardId);
             var run = new RunState
             {
                 RunId = "bug1_e2e_drift_exclusion",
@@ -277,8 +291,9 @@ public sealed class LevelUpAndEventBugRegressionTests
             };
             var shop = new ShopEngine(run, driftedPool, Fx.Repo);
             shop.DealLevelUpChoices(2, Fx.LevelUps, ps);
-            Assert.Single(run.SelectionSet);
-            Assert.Equal(PipLevelUpId, RunState.ResolveCoreTemplateId(run.Cards[run.SelectionSet[0]]));
+            Assert.Equal(2, run.SelectionSet.Count);
+            Assert.DoesNotContain(run.SelectionSet, id =>
+                string.Equals(RunState.ResolveCoreTemplateId(run.Cards[id]), PipEnchantedItemRewardId, StringComparison.OrdinalIgnoreCase));
         }
     }
 
@@ -305,22 +320,21 @@ public sealed class LevelUpAndEventBugRegressionTests
         Assert.Equal(ERunState.LevelUp, run.State);
         AssertLv2OfficialMilestones(run, "Mak-PrePip");
 
-        int goldBeforePip = GetGold(run);
+        // S21 Lv2 改版为 3 个 EncounterStep：点选 Pip - Enchanted Item Reward (8f0ee98c, "Shiny!") 展开 3 件免费小型青铜物品
         string pipInstId = run.SelectionSet.First(id =>
-            string.Equals(RunState.ResolveCoreTemplateId(run.Cards[id]), PipLevelUpId, StringComparison.OrdinalIgnoreCase));
+            string.Equals(RunState.ResolveCoreTemplateId(run.Cards[id]), PipEnchantedItemRewardId, StringComparison.OrdinalIgnoreCase));
         var pickPip = eng.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(pipInstId) });
         Assert.Null(pickPip.Error);
 
-        // 对齐官方 GameData.db Pip (e2fc8bd4)：+2 金币 + 进入 Encounter 态下发 4 张纯青铜（Bronze）技能
-        Assert.Equal(ERunState.Encounter, run.State);
-        Assert.Equal(PipLevelUpId, run.CurrentEncounterId);
-        Assert.Equal(goldBeforePip + 2, GetGold(run));
-        Assert.Equal(4, run.SelectionSet.Count);
-        foreach (string skId in run.SelectionSet)
+        Assert.Equal(ERunState.LevelUp, run.State);
+        Assert.True(run.SelectionRules.SelectionIsFree);
+        Assert.Equal(3, run.SelectionSet.Count);
+        foreach (string itemId in run.SelectionSet)
         {
-            var card = run.Cards[skId];
-            Assert.Equal(ECardType.Skill, card.Type);
+            var card = run.Cards[itemId];
+            Assert.Equal(ECardType.Item, card.Type);
             Assert.Equal(ETier.Bronze, card.Tier);
+            Assert.Equal(ECardSize.Small, card.Size);
             Assert.Equal(0, card.Attributes.GetValueOrDefault(ECardAttributeType.BuyPrice, -1));
         }
     }
@@ -553,7 +567,7 @@ public sealed class LevelUpAndEventBugRegressionTests
             Assert.Equal(10, GetGold(run)); // 免费 0 卖价不可刷钱
         }
 
-        // 3. 正卖价付费多卡步骤 Regular Set（4g 生多张战利品，具正 SellPrice）：仅剩 1 空位时 1 张落位 + 溢出卡走 OverflowAutoSell 权威折卖
+        // 3. 付费多卡步骤 Get 5 Gumballs (5)（S21 Regular Set 已删除，改为现存 5g 产出 5 卡步骤）：仅剩 1 空位时 1 张落位 + 4 张溢出走 OverflowAutoSell / 等比退费
         {
             var run = CreateDay3Run("bug5b_regular_set", gold: 20, seed: 5353);
             var eng = CreateEngine(run);
@@ -561,12 +575,12 @@ public sealed class LevelUpAndEventBugRegressionTests
             UnlockAllHandSlotsAndSetGold(run, 20);
             FillBoardLeavingExactFreeSlots(run, freeSlotsTotal: 1);
 
-            var stepEntry = InjectDirectStep(run, RegularSetStepId, buyPrice: 4);
+            var stepEntry = InjectDirectStep(run, GetFiveGumballs5Id, buyPrice: 5);
             var res = ExecuteStepDirectly(run, stepEntry);
             Assert.True(res.Success, res.ErrorMessage);
             Assert.Equal(0, CountTotalFreeSlots(run));
             Assert.Contains(res.ChangeLogs, log => log.StartsWith("OverflowAutoSell:", StringComparison.Ordinal));
-            Assert.True(GetGold(run) > 16, $"Regular Set 溢出战利品应按权威卖价折卖入账，预期金币 > 16，实际 {GetGold(run)}");
+            Assert.True(GetGold(run) > 15, $"Get 5 Gumballs (5) 溢出卡应走折卖/等比退费入账，预期金币 > 15，实际 {GetGold(run)}");
         }
     }
 
@@ -1026,23 +1040,18 @@ public sealed class LevelUpAndEventBugRegressionTests
         var cards = run.SelectionSet.Select(id => run.Cards[id]).ToList();
         var desc = string.Join(", ", cards.Select(c => $"{c.Type}:{c.Tier}:{Fx.Repo.GetCard(RunState.ResolveCoreTemplateId(c))?.InternalName ?? c.TemplateId.ToString()}"));
         int curLv = run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Level, 1);
-        int maxAllowed = allowCrossHeroInspired ? 3 : 2;
+        int maxAllowed = allowCrossHeroInspired ? 4 : 3;
         Assert.True(
-            run.SelectionSet.Count >= 2 && run.SelectionSet.Count <= maxAllowed,
-            $"[{context}] Level={curLv}, PendingLevelUps={run.PendingLevelUps}, 预期 2..{maxAllowed} 张升级奖励，实际 {run.SelectionSet.Count} 张: [{desc}]");
-        Assert.All(cards, c => Assert.NotEqual(ECardType.Skill, c.Type));
+            run.SelectionSet.Count >= 3 && run.SelectionSet.Count <= maxAllowed,
+            $"[{context}] Level={curLv}, PendingLevelUps={run.PendingLevelUps}, 预期 3..{maxAllowed} 张 S21 Lv2 升级奖励，实际 {run.SelectionSet.Count} 张: [{desc}]");
+        Assert.All(cards, c => Assert.Equal(ECardType.EncounterStep, c.Type));
         var tplIds = cards.Select(RunState.ResolveCoreTemplateId).ToList();
+        bool hasEnchantedItemReward = tplIds.Contains(PipEnchantedItemRewardId, StringComparer.OrdinalIgnoreCase);
+        bool hasPackage = tplIds.Any(id => Fx.Repo.GetCard(id)?.InternalName?.EndsWith("Package", StringComparison.OrdinalIgnoreCase) == true);
+        bool hasSurpriseMe = tplIds.Any(id => Fx.Repo.GetCard(id)?.InternalName?.StartsWith("Pip - Surprise Me", StringComparison.OrdinalIgnoreCase) == true);
         Assert.True(
-            tplIds.Contains(ShinyLevelUpId, StringComparer.OrdinalIgnoreCase) &&
-            tplIds.Contains(PipLevelUpId, StringComparer.OrdinalIgnoreCase),
-            $"[{context}] Lv2 升级奖励必须包含 [Shiny!, Pip]，实际为 [{desc}]");
-        if (allowCrossHeroInspired && cards.Count == 3)
-        {
-            var third = cards.First(c =>
-                !string.Equals(RunState.ResolveCoreTemplateId(c), ShinyLevelUpId, StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(RunState.ResolveCoreTemplateId(c), PipLevelUpId, StringComparison.OrdinalIgnoreCase));
-            Assert.Equal(ECardType.EncounterStep, third.Type);
-        }
+            hasEnchantedItemReward && hasPackage && hasSurpriseMe,
+            $"[{context}] S21 Lv2 升级奖励必须包含 [Package, Pip - Enchanted Item Reward, Pip - Surprise Me]，实际为 [{desc}]");
     }
 
     private static void AssertShelfOrderAndPrices(RunState run, params (string TemplateId, int BuyPrice)[] expected)

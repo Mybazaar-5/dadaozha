@@ -1512,10 +1512,6 @@ public sealed class EventSeedFinderService : IDisposable
             foreach (string econId in OfficialEncounterSchedule.GetRightSlotEconomyIdsForDay(day))
                 TryRegisterGuidOnlyById(econId, tierExemptFromSource: true);
 
-            // 2d. Grand Opening (Days 3..9)
-            if (day is >= 3 and <= 9)
-                TryRegisterGuidOnlyById(CardPool.GrandOpeningEncounterId, tierExemptFromSource: true);
-
             // 2e. Mysterious Portal & The Cult (Day 6+)
             if (day >= 6 && cultMysteryMult > 0.0)
             {

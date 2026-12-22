@@ -672,10 +672,73 @@ public sealed class GroupFeedbackV167ServerTests
     [Fact]
     public void Task4_ExtractLootStep_TransformsNonLootStashItemIntoLoot_AndSkipsExistingLoot_UnderRandomTags()
     {
-        // #24：同时验证新版 Steam PTR 拆卸场步骤 Extract Loot (ee9e54e4) 在 RandomTags 模式下对 SelfStash 的转化行为：
-        // 非战利品 Small 灼烧武器（Pop Snappers）被转化为带 Loot 标签的战利品，已有战利品（Cinders）不被重复转化。
-        var extractTpl = Repo.Value.GetCard(ExtractLootStepId);
-        Assert.NotNull(extractTpl);
+        // #24：S21 已删除原 Extract Loot (ee9e54e4)，构建等效合成 TActionCardTransform（SelfStash 非 Loot -> Loot）步骤模板，
+        // 验证 RandomTags 模式下非战利品 Small 灼烧武器（Pop Snappers）被转化为带 Loot 标签的战利品，已有战利品（Cinders）不被重复转化。
+        var extractTpl = new CardTemplate
+        {
+            Id = ExtractLootStepId,
+            InternalName = "Extract Loot (Synthetic S21)",
+            Type = "EncounterStep",
+            Size = "Medium",
+            StartingTier = "Bronze",
+            Tiers = new Dictionary<string, TierData>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Bronze"] = new TierData { AbilityIds = ["0"] }
+            },
+            Abilities = new Dictionary<string, AbilityDefinition>
+            {
+                ["0"] = new AbilityDefinition
+                {
+                    Id = "0",
+                    ActiveIn = "HandAndStash",
+                    Trigger = JsonSerializer.Deserialize<RuleNode>("""{"$type":"TTriggerOnCardSelected"}""", GameDatabaseLoader.JsonOptions),
+                    Action = JsonSerializer.Deserialize<RuleNode>("""
+                        {
+                          "$type":"TActionCardTransform",
+                          "Target":{
+                            "$type":"TTargetCardSection",
+                            "TargetSection":"SelfStash",
+                            "ExcludeSelf":true,
+                            "Conditions":{
+                              "$type":"TCardConditionalTag",
+                              "Tags":["Loot"],
+                              "Operator":"None"
+                            }
+                          },
+                          "SpawnContext":{
+                            "$type":"TSpawnContextQuery",
+                            "Groups":[
+                              {
+                                "$type":"TSpawnGroup",
+                                "Filters":[
+                                  {
+                                    "$type":"TSpawnFilterQuery",
+                                    "Constraints":{
+                                      "$type":"ConstraintAnd",
+                                      "Constraints":[
+                                        {"$type":"ConstraintCardType","Types":["Item"],"IsNot":false},
+                                        {"$type":"ConstraintTag","Tags":["Loot"],"IsNot":false},
+                                        {"$type":"ConstraintTier","Tiers":["Legendary"],"IsNot":true}
+                                      ]
+                                    }
+                                  }
+                                ],
+                                "SelectionMethod":"Random",
+                                "Limit":{"$type":"TFixedValue","Value":1.0},
+                                "RandomWeight":100
+                              }
+                            ],
+                            "SelectionMethod":"Random",
+                            "Limit":{"$type":"TFixedValue","Value":1.0},
+                            "Behaviors":[
+                              {"$type":"TSpawnBehaviorIgnoreHero","IgnoreHero":true}
+                            ]
+                          }
+                        }
+                        """, GameDatabaseLoader.JsonOptions)
+                }
+            }
+        };
         var popTpl = Repo.Value.GetCard(PopSnappersId)!;
         var cindersTpl = Repo.Value.GetCard(CindersLootId)!;
 

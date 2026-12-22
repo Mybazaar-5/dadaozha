@@ -60,7 +60,8 @@ public sealed class Wave173_RunEngineAndTicketsTests
     private const string EnchantFormStepId = "6dd18408-93e7-46d3-9835-6b93d3294c0a"; // 20g Weapon enchant
     private const string EnchantBotulStepId = "0e7ff8fa-5464-4f45-a281-18b7f3e02f41"; // 20g Poison enchant
     private const string EnchantFlambeStepId = "2284359e-ee5e-4098-a127-e9a159d7f1e6"; // 20g Burn enchant
-    private const string FormEnchantShinyStepId = "e6b460b3-d058-4bf8-8990-02b0fdd55e59"; // 25g Shiny enchant
+    private const string EnchantLaunchTowerStepId = "472d42cc-6d6b-4302-a3f7-a516d8ea447f"; // 20g Flying item enchant (Launch Tower)
+    private const string AirplaneGlueId = "004cb876-1ed2-4a4b-88d4-475cea76a03d"; // Flying item (Bronze+, all 12 enchantments)
 
     private static SharedGameDataFixture.SharedGameDataSnapshot Fx => SharedGameDataFixture.Shared;
 
@@ -443,10 +444,10 @@ public sealed class Wave173_RunEngineAndTicketsTests
     // =========================================================================
 
     [Theory]
-    [InlineData(EnchantFormStepId, CutlassId, "Fiery")]          // 20g 提升武器附魔（Form）
-    [InlineData(EnchantBotulStepId, RainbowPotionId, "Heavy")]   // 20g 提升剧毒物品附魔（Botul）
-    [InlineData(EnchantFlambeStepId, RainbowPotionId, "Heavy")]  // 20g 提升火焰物品附魔（Flambe）
-    [InlineData(FormEnchantShinyStepId, CutlassId, "Fiery")]     // 25g 闪亮附魔（Form - Enchant Shiny）
+    [InlineData(EnchantFormStepId, CutlassId, "Fiery")]             // 20g 提升武器附魔（Form）
+    [InlineData(EnchantBotulStepId, RainbowPotionId, "Heavy")]      // 20g 提升剧毒物品附魔（Botul）
+    [InlineData(EnchantFlambeStepId, RainbowPotionId, "Heavy")]     // 20g 提升火焰物品附魔（Flambe）
+    [InlineData(EnchantLaunchTowerStepId, AirplaneGlueId, "Fiery")] // 20g 提升飞行物品附魔（Launch Tower）
     public void Bug08_EnhanceEnchantSteps_InMultiEnchantMode_PreserveExistingEnchantments_AndZeroW8bFallback(
         string stepTemplateId,
         string itemTemplateId,
@@ -728,7 +729,7 @@ public sealed class Wave173_RunEngineAndTicketsTests
         var stepEngine = new EncounterStepEngine(run, Fx.Pool, Fx.Repo, shop);
 
         // 用一个不改变盘面的只读查询/步骤验证重建后已自动缩格
-        string stepId = "837a39d6-e366-437e-b69a-56f44d359e67"; // Expand (Form) 任意合法步或直接触发 BuildSyncedPlayerState
+        string stepId = "749fcc70-6a37-4fb9-a7de-312764ade5ea"; // Expand (Aurora Dome) 合法步触发 BuildSyncedPlayerState
         var stepTpl = Fx.Repo.GetCard(stepId);
         Assert.NotNull(stepTpl);
         var stepEntry = new RunState.CardEntry

@@ -1159,6 +1159,9 @@ public sealed class RunState
         VisitedDayEncounterIds.Clear();
         ClearOfferedDayEncounters();
         ClearActiveReplacementSet(clearHandLock: true);
+        // #6394 根治：跨天时立刻清空前一日冻结的镜中世界快照，杜绝过期天数快照串入后续日（如 Day 12 串入 Day 27）
+        DayStartMirrorSnapshot = null;
+        DayStartMirrorSnapshotDay = 0;
     }
 
     /// <summary>本局运行期动态遭遇排除集（初始化自 GameMode.ExclusionSet，并支持 Burn it Down 等事件动态增删）。</summary>
@@ -1351,6 +1354,17 @@ public sealed class RunState
         if (donorTpl != null)
         {
             var donorProbe = new CardInstance(donorTpl, SpawnQueryEngine.ClampToSupportedTier(donorTpl, core.Tier));
+            // #6288 兼容老存档：读档重建缝合卡时，将供体基础模板自带的 0 值输出属性键补齐到 GraftedAttrBonuses，
+            // 确保 RebuildEffectiveAbilities 后 HasNonAuraAttribute 对 BurnApplyAmount 等输出键返回 true。
+            if (core.GraftedData != null)
+            {
+                core.GraftedData.GraftedAttrBonuses ??= new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (attrKey, _) in donorProbe.BaseAttributes)
+                {
+                    if (CardInstance.IsOutputMagnitudeAttribute(attrKey))
+                        core.GraftedData.GraftedAttrBonuses.TryAdd(attrKey, 0.0);
+                }
+            }
             var wantedAbilities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (graftedData.GraftedActiveAbilityIds != null)
             {

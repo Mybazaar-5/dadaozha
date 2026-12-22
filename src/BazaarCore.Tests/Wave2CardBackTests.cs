@@ -167,9 +167,14 @@ public sealed class Wave2CardBackTests
             uneqResp.EnsureSuccessStatusCode();
             Assert.Equal("", JsonNode.Parse(await uneqResp.Content.ReadAsStringAsync())!["cardBackId"]!.GetValue<string>());
 
-            // 重新装备后，再以批量 equip-loadout 传入默认回退 ID（CardBack_Basic），确认安全清洗为空串 "" 切回默认
+            // 重新装备后，以批量 equip-loadout 传入 S21 白名单中的默认卡背 CardBack_Basic 可正常落盘，传入空串 "" 或非法 ID 则安全清洗为空串切回默认
             (await http.PostAsync($"/api/Loadouts/hero/Vanessa/equip/{tinyficationId}", null)).EnsureSuccessStatusCode();
-            var resetToDefaultResp = await http.PostAsJsonAsync("/api/Loadouts/hero/Vanessa/equip-loadout", new { cardBackId = basicDefaultCardBackId });
+            var equipBasicResp = await http.PostAsJsonAsync("/api/Loadouts/hero/Vanessa/equip-loadout", new { cardBackId = basicDefaultCardBackId });
+            equipBasicResp.EnsureSuccessStatusCode();
+            string basicGot = JsonNode.Parse(await equipBasicResp.Content.ReadAsStringAsync())!["cardBackId"]!.GetValue<string>();
+            Assert.True(basicGot == "" || basicGot == AccountStore.NormalizeCollectibleId(basicDefaultCardBackId));
+
+            var resetToDefaultResp = await http.PostAsJsonAsync("/api/Loadouts/hero/Vanessa/equip-loadout", new { cardBackId = "" });
             resetToDefaultResp.EnsureSuccessStatusCode();
             Assert.Equal("", JsonNode.Parse(await resetToDefaultResp.Content.ReadAsStringAsync())!["cardBackId"]!.GetValue<string>());
         }

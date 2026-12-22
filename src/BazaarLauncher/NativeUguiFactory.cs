@@ -219,11 +219,29 @@ internal sealed class NativeUguiFactory
                 t.SetAllDirty();
             }
 
-            // 原生 Noto 就绪并完成替换后，立即回收临时私有 OS 字体图集显存
+            // 原生 Noto 就绪并完成替换后，先将全场景所有仍引用临时私有 OS 字体的外部 TMP_Text（如主菜单模式栏/竞技场按钮/军师面板）
+            // 一并迁移至新字体，再回收旧图集显存，根治进入主大厅 2 秒后外部按钮文字因旧字库被销毁而凭空消失（#6305）。
             if (_hasNativeChineseFont && _osFallbackFont != null && _font != _osFallbackFont)
             {
                 var oldFallback = _osFallbackFont;
                 _osFallbackFont = null;
+                try
+                {
+                    var allTexts = Resources.FindObjectsOfTypeAll<TMP_Text>();
+                    if (allTexts != null)
+                    {
+                        for (int i = 0; i < allTexts.Length; i++)
+                        {
+                            var ext = allTexts[i];
+                            if (ext != null && ext.font == oldFallback)
+                            {
+                                ext.font = _font;
+                                ext.SetAllDirty();
+                            }
+                        }
+                    }
+                }
+                catch { }
                 DestroyDynamicFontSafe(oldFallback);
             }
         }

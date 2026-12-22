@@ -112,8 +112,6 @@ public sealed class CardPool
     }
 
     public const string TravelAgentEncounterId = "002d8f6d-0e36-4921-89ed-3f0f28682d7b";
-    public const string TravelAgentSurpriseMeStepId = "32dd98de-811c-45bc-98ab-9e416ccefba7";
-    public const string TravelAgentBrowseAllStepId = "cb0fd755-c9d9-4e2b-9096-de13c3773d30";
     public const string JungleExpeditionTicketId = "77c8ef2d-62c8-4214-993d-648915c93e83";
     public const string CrashSiteExpeditionTicketId = "5bd0a69d-420c-4cd0-93ec-07582c688a5b";
     public const string TinyWorldExpeditionTicketId = "24dc340b-bb3d-4c9b-8715-a807c0c06a8c";
@@ -130,8 +128,6 @@ public sealed class CardPool
 
     // P0-15 / P0-16：全局联动 Takeover、特殊 GuidOnly 事件与大件商人 Pol 常量
     public const string StarChartItemId = "5abf3441-11cb-4dbd-8d69-d4829f8df687";
-    public const string StarChartTreasureEncounterId = "34c27d0d-2aa2-40a1-8276-791ee7086da1";
-    public const string GrandOpeningEncounterId = "39e4aeb6-06f8-45af-a5d1-7e0ca01bd194";
     public const string SproutEncounterId = "5e1ac00b-1abc-44cb-8f9c-6755327580c5";
     public const string CoreInitializationEncounterId = "1596d1df-e943-48b4-bfc6-df2edb9dfe55";
     public const string PolEncounterId = "065f6793-8607-4f02-abfe-db6afb221ab2";
@@ -1592,7 +1588,6 @@ public sealed class CardPool
             OfType("EventEncounter")
                 .Where(t => t.IsTakeover
                          && string.Equals(t.SpawningEligibility, "GuidOnly", StringComparison.OrdinalIgnoreCase)
-                         && !t.Id.Equals(StarChartTreasureEncounterId, StringComparison.OrdinalIgnoreCase)
                          && IsPlayerSpawnable(t, allowGuidOnly: true)
                          && !IsNonHourlySystemEncounter(t)
                          && t.Heroes.Contains(h, StringComparer.OrdinalIgnoreCase)
@@ -2826,8 +2821,7 @@ public sealed class GuidOnlyHourlyEncounterCatalog
             return true;
         if (card.Id.Equals(CardPool.TravelAgentEncounterId, StringComparison.OrdinalIgnoreCase) ||
             card.Id.Equals(CardArchetypeIndex.TheCultEncounterId, StringComparison.OrdinalIgnoreCase) ||
-            card.Id.Equals(CardArchetypeIndex.MysteriousPortalEncounterId, StringComparison.OrdinalIgnoreCase) ||
-            card.Id.Equals(CardPool.GrandOpeningEncounterId, StringComparison.OrdinalIgnoreCase))
+            card.Id.Equals(CardArchetypeIndex.MysteriousPortalEncounterId, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }

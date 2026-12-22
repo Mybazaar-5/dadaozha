@@ -28,6 +28,7 @@ namespace BazaarCore.Tests;
 public sealed class HeroLevelUpParityTests
 {
     private const string ChefBrolinLevelUpId = "7a4f9be7-9132-45a2-9885-6f2ce40a59be";
+    private const string ChefBrolinLevelUp2Id = "9c832828-fbc9-4b89-841b-2c2247bdc3a6";
     private const string BronzeItemLevelUpId = "1453be13-1d81-45ea-82a5-7d1ef35ec78b";
     private const string BronzeLootLevelUpId = "146907bc-135e-4d54-bf13-f530605ee673";
     private const string VermirLevelUpId = "922b9031-c859-479c-95c4-18234a366c63";
@@ -63,7 +64,7 @@ public sealed class HeroLevelUpParityTests
             var lv3 = table.RollRewards(3, ctxLv3, id => Fx.Pool.IsPlayerSpawnableId(id, allowGuidOnly: true));
             Assert.Contains(ChefBrolinLevelUpId, lv3, StringComparer.OrdinalIgnoreCase);
 
-            // Lv8 (DB Id=7) 必出 Chef Brolin 且总计 4 项（Orlin + 2 技能训练师 + Chef Brolin）
+            // Lv8 (DB Id=7) 必出 S21 Chef Brolin (Level Up 2) (9c832828) 且总计 4 项（Orlin + 2 技能训练师 + Chef Brolin 2）
             for (int seed = 1; seed <= 12; seed++)
             {
                 var julesLv8 = new PlayerState("p", "Jules", HeroNames.Jules, 1800, 20, 10, 10) { Level = 8, Day = 6 };
@@ -71,16 +72,17 @@ public sealed class HeroLevelUpParityTests
                 Assert.True(table.IsStandardMultiChoiceLevel(8, ctxLv8), $"{label}: Jules Lv8 应为标准多选层");
                 var lv8 = table.RollRewards(8, ctxLv8, id => Fx.Pool.IsPlayerSpawnableId(id, allowGuidOnly: true));
                 Assert.Equal(4, lv8.Count);
-                Assert.Contains(ChefBrolinLevelUpId, lv8, StringComparer.OrdinalIgnoreCase);
+                Assert.Contains(ChefBrolinLevelUp2Id, lv8, StringComparer.OrdinalIgnoreCase);
             }
 
-            // Lv9 (DB Id=8) 不再重复出现 Chef Brolin
+            // Lv9 (DB Id=8) 不再重复出现 Chef Brolin (Level Up / Level Up 2)
             for (int seed = 1; seed <= 12; seed++)
             {
                 var julesLv9 = new PlayerState("p", "Jules", HeroNames.Jules, 2300, 20, 10, 10) { Level = 9, Day = 7 };
                 var ctxLv9 = new RuleExecutionContext(Fx.Repo, RuleScope.OutOfCombat, julesLv9, julesLv9, new Random(300 + seed));
                 var lv9 = table.RollRewards(9, ctxLv9, id => Fx.Pool.IsPlayerSpawnableId(id, allowGuidOnly: true));
                 Assert.DoesNotContain(ChefBrolinLevelUpId, lv9, StringComparer.OrdinalIgnoreCase);
+                Assert.DoesNotContain(ChefBrolinLevelUp2Id, lv9, StringComparer.OrdinalIgnoreCase);
                 Assert.Equal(3, lv9.Count);
             }
 
@@ -91,6 +93,7 @@ public sealed class HeroLevelUpParityTests
                 var ctx = new RuleExecutionContext(Fx.Repo, RuleScope.OutOfCombat, p, p, new Random(404));
                 var lv8 = table.RollRewards(8, ctx, id => Fx.Pool.IsPlayerSpawnableId(id, allowGuidOnly: true));
                 Assert.DoesNotContain(ChefBrolinLevelUpId, lv8, StringComparer.OrdinalIgnoreCase);
+                Assert.DoesNotContain(ChefBrolinLevelUp2Id, lv8, StringComparer.OrdinalIgnoreCase);
             }
         }
     }
@@ -143,12 +146,15 @@ public sealed class HeroLevelUpParityTests
             {
                 var brolin = run.SelectionSet
                     .Select(id => run.Cards[id])
-                    .FirstOrDefault(c => c.TemplateId == Guid.Parse(ChefBrolinLevelUpId));
+                    .FirstOrDefault(c =>
+                        c.TemplateId == Guid.Parse(ChefBrolinLevelUpId) ||
+                        c.TemplateId == Guid.Parse(ChefBrolinLevelUp2Id));
 
                 if (brolin != null)
                 {
                     int socketsBeforePick = run.Cards.Values.Count(c => c.Owner == ECombatantId.Player && c.Type == ECardType.SocketEffect);
                     bool isSecondBrolin = socketsBeforePick >= 2;
+                    Assert.Equal(Guid.Parse(isSecondBrolin ? ChefBrolinLevelUp2Id : ChefBrolinLevelUpId), brolin.TemplateId);
 
                     Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(brolin.InstanceId) }).Error);
                     Assert.Equal(ERunState.Encounter, run.State);

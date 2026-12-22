@@ -1865,8 +1865,8 @@ public static class AbilityExecutor
                             cardOwner.Stash.Remove(card);
                             cardOwner.Skills.Remove(card);
                             cardOwner.SocketEffects.Remove(card);
-                            ctx.OnCardDestroyed?.Invoke(cardOwner, card);
                         }
+                        ctx.OnCardDestroyed?.Invoke(cardOwner, card);
                         ctx.EmitCombatEvent?.Invoke(new CombatEvent
                         {
                             TimeMs = ctx.TimeMs,
@@ -1910,6 +1910,7 @@ public static class AbilityExecutor
                         // 战内禁用即官服摧毁语义：先触发 BeforeDestroyed，再置 IsDisabled 并派发 Disabled / PerformedDestruction
                         DispatchDetailed(ctx, "TTriggerOnBeforeCardDestroyed", cardOwner, sourceCard, card, cardOwner);
                         card.IsDisabled = true;
+                        ctx.OnCardDestroyed?.Invoke(cardOwner, card);
                         ctx.EmitCombatEvent?.Invoke(new CombatEvent
                         {
                             TimeMs = ctx.TimeMs,
@@ -2591,11 +2592,22 @@ public static class AbilityExecutor
                             {
                                 // S21 镜像变形：保留被镜像源卡的完整实时状态（属性层/标签/任务/附魔/弹药），
                                 // 仅兜底保留宿主缩格态（避免 Tiny Mirror 变形爆格）及源卡无附魔/多槽时的宿主兼容附魔。
-                                if (string.Equals(rep.Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
-                                    && card.IsTiny
-                                    && !rep.IsTiny)
+                                if (string.Equals(rep.Template.Type, "Item", StringComparison.OrdinalIgnoreCase))
                                 {
-                                    rep.ModifyAttribute("Tiny", "Set", 1, effectiveTransformDuration);
+                                    bool repAlreadyShrunkByOverride = rep.SizeOverride.HasValue
+                                        && rep.SizeOverride.Value < rep.Template.CardSize;
+                                    if (card.IsTiny && !rep.IsTiny && !repAlreadyShrunkByOverride)
+                                    {
+                                        rep.ModifyAttribute("Tiny", "Set", 1, effectiveTransformDuration);
+                                    }
+                                    else if (!card.IsTiny
+                                        && card.EffectiveSize == CardSize.Small
+                                        && rep.EffectiveSize > CardSize.Small)
+                                    {
+                                        // B289 兜底：若镜子自身经 RandomSize/CompactCarrier 以 SizeOverride 缩为 1 格，
+                                        // 镜像复制 2 格中型卡时继承 1 格尺寸，避免满场 CanReplaceCard 爆格失败。
+                                        rep.SizeOverride = CardSize.Small;
+                                    }
                                 }
                                 if (!disableTargetEnchantRetention && card.NonTinyEnchantmentCount > 0)
                                 {

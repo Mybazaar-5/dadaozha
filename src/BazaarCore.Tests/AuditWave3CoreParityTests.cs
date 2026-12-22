@@ -483,18 +483,14 @@ public sealed class AuditWave3CoreParityTests
     {
         var repo = Repo.Value;
 
-        // 1. 全量 15 张可达附魔污染卡逐一验证基础能力 vs 附魔 e1 能力隔离值（0 污染）
+        // 1. 全量 10 张 S21 现存 e1 同名碰撞附魔卡逐一验证基础能力 vs 附魔 e1 能力隔离值（0 污染）
+        //    （注：S21 已重做 Tantius Carrier+Obsidian / Monstrous Marble+Heavy / Magnifying Glass+Fiery / Attachment Set+Shielded / Ulu Knife+Turbo 使其不再碰撞）
         var all15Cases = new (string CardId, CardTier Tier, string Enchant, string Attr, double ExpectedBase, double ExpectedEnch)[]
         {
             ("4bb254dc-4b02-4c4b-8198-a310bdb122e4", CardTier.Silver, "Icy", "FreezeAmount", 100000, 500),       // Icebreaker + Icy
             ("4bb254dc-4b02-4c4b-8198-a310bdb122e4", CardTier.Silver, "Icy", "FreezeTargets", 1, 1),            // Icebreaker + Icy (targets)
-            ("2e77aab4-4c38-4f0a-8953-696c55140d8e", CardTier.Legendary, "Obsidian", "DamageAmount", 100, 20),  // Tantius Carrier + Obsidian
             ("20d85338-b625-4b9a-95a7-8a60805e061f", CardTier.Gold, "Turbo", "HasteAmount", 2000, 3000),        // Anchor + Turbo
             ("20d85338-b625-4b9a-95a7-8a60805e061f", CardTier.Gold, "Turbo", "HasteTargets", 1, 2),             // Anchor + Turbo (targets)
-            ("aa2ffa22-58de-48ea-aef4-b79bacedfb03", CardTier.Diamond, "Heavy", "SlowAmount", 5000, 2000),      // Monstrous Marble + Heavy
-            ("aa2ffa22-58de-48ea-aef4-b79bacedfb03", CardTier.Diamond, "Heavy", "SlowTargets", 1, 2),           // Monstrous Marble + Heavy (targets)
-            ("aaf1216d-69b6-406e-98af-6a9bec12c8b4", CardTier.Bronze, "Fiery", "BurnApplyAmount", 4, 0),        // Magnifying Glass + Fiery (未算 e2 光环前 e1 基值为 0)
-            ("2601a813-7cab-4fa5-aa13-d16ddd647198", CardTier.Silver, "Shielded", "ShieldApplyAmount", 25, 0),  // Attachment Set + Shielded (未算 e2 光环前 e1 基值为 0)
             ("0e3d2e2c-0f2d-4150-b6d6-d1c688d7427c", CardTier.Silver, "Turbo", "HasteAmount", 1000, 1000),      // Propeller Hat + Turbo
             ("1179ed38-2357-4718-a0c7-c30d56493d08", CardTier.Silver, "Icy", "FreezeAmount", 1000, 1000),       // Cryosleeve + Icy
             ("4caeadbe-7637-4e40-805d-39d4bfc08816", CardTier.Bronze, "Turbo", "HasteAmount", 1000, 2000),       // Flying Fish + Turbo
@@ -503,7 +499,6 @@ public sealed class AuditWave3CoreParityTests
             ("2834ede9-01e9-4b68-8f1f-70f83187c78f", CardTier.Gold, "Turbo", "HasteTargets", 2, 2),             // Sharkray + Turbo (Gold)
             ("490cc4cf-fd8b-4517-b3a9-f7acf604b97c", CardTier.Diamond, "Turbo", "HasteTargets", 3, 1),          // Tugboat + Turbo (Diamond)
             ("cae6a187-7e4e-40fb-989b-4b84d59bda24", CardTier.Silver, "Heavy", "SlowAmount", 1000, 2000),       // Kusarigama + Heavy
-            ("e01e1043-3417-40f6-953e-d6a7357f2168", CardTier.Bronze, "Turbo", "HasteAmount", 1000, 2000),      // Ulu Knife + Turbo
         };
 
         foreach (var (cardId, tier, ench, attr, expBase, expEnch) in all15Cases)
@@ -514,7 +509,7 @@ public sealed class AuditWave3CoreParityTests
             Assert.Equal(expEnch, card.GetAttributeForAbility(attr, "e1"));
         }
 
-        // 2. 实战模拟核验 Magnifying Glass + Fiery（Bronze：Damage=20, 基础 Burn=4, e2 附魔光环仅给 e1 赋 0.1*20=2 -> 单次开火共 4+2=6 Burn，绝非 12）
+        // 2. 实战模拟核验 Magnifying Glass + Fiery（S21 Bronze：基础 Burn=4, e1 光环 Multiply ×2 -> 单次开火 8 Burn）
         var mp1 = CreatePlayer("mg1", HeroNames.Mak, 3000);
         var mp2 = CreatePlayer("mg2", HeroNames.Vanessa, 3000);
         var magGlass = new CardInstance(repo.GetCard("aaf1216d-69b6-406e-98af-6a9bec12c8b4")!, CardTier.Bronze, "Fiery");
@@ -526,21 +521,23 @@ public sealed class AuditWave3CoreParityTests
             .Select(e => (int)e.Value)
             .OrderBy(v => v)
             .ToList();
-        Assert.Equal(new[] { 2, 4 }, firstFireBurns);
+        Assert.Equal(new[] { 8 }, firstFireBurns);
 
-        // 3. 实战模拟核验 Attachment Set + Shielded（Silver：Damage=25, 基础 Shield=25, e2 附魔光环仅给 e1 赋 1.0*25=25 -> 单次护盾事件 25 与 25，绝非 50+50）
+        // 3. 实战模拟核验 Attachment Set + Shielded（S21 Silver：Damage=25, 基础 Aura[2] +DamageAmount=25, 附魔 e2 光环 +DamageAmount=25 -> Shield=50）
         var ap1 = CreatePlayer("as1", HeroNames.Stelle, 3000);
         var ap2 = CreatePlayer("as2", HeroNames.Vanessa, 3000);
         var attachSet = new CardInstance(repo.GetCard("2601a813-7cab-4fa5-aa13-d16ddd647198")!, CardTier.Silver, "Shielded");
         Assert.True(ap1.Hand.TryAddAuto(attachSet));
         AuraEngine.RecalculateAuras(ap1, ap2, RuleScope.InCombat, 1, 1, repo);
-        Assert.Equal(25, attachSet.GetAttributeForAbility("ShieldApplyAmount", "0"));
-        Assert.Equal(25, attachSet.GetAttributeForAbility("ShieldApplyAmount", "e1"));
+        Assert.Equal(50, attachSet.GetAttribute("ShieldApplyAmount"));
+        Assert.Equal(50, attachSet.GetAttributeForAbility("ShieldApplyAmount", "0"));
 
-        // 4. 实战模拟核验 Tantius Carrier + Obsidian（Legendary：基础 100 伤，e1 20 伤，绝非 120 + 120）
+        // 4. 实战模拟核验 Tantius Carrier + Obsidian（S21 Legendary：基础 DamageAmount=100, 附魔使用独立属性 Custom_1=20，互不污染）
         var tp1 = CreatePlayer("tc1", HeroNames.Dooley, 5000);
         var tp2 = CreatePlayer("tc2", HeroNames.Vanessa, 5000);
         var tantius = new CardInstance(repo.GetCard("2e77aab4-4c38-4f0a-8953-696c55140d8e")!, CardTier.Legendary, "Obsidian");
+        Assert.Equal(100, tantius.GetAttribute("DamageAmount"));
+        Assert.Equal(20, tantius.GetAttribute("Custom_1"));
         Assert.True(tp1.Hand.TryAddAuto(tantius));
         var tcRes = CombatSimulator.Simulate(repo, tp1, tp2, seed: 5102, recordEvents: true);
         var tcFirstFire = tcRes.Events.First(e => e.Type == CombatEventType.CardFired && e.SourceCardInstanceId == tantius.InstanceId).TimeMs;

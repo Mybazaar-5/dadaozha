@@ -63,7 +63,7 @@ public sealed class HistoricalFeedbackFixesTests
         Assert.True(baseWaystones.Quests!.Count >= 1, "旅途石 current 基准应保留原生 Quests");
         var baseInst = new CardInstance(baseWaystones, CardTier.Bronze, enchantment: null, instanceId: "ws_current");
         Assert.Equal(1000.0, baseInst.GetAttribute("HasteAmount"));
-        double[] expectedCurrentCd = [5000.0, 4000.0, 3000.0, 2000.0];
+        double[] expectedCurrentCd = [6000.0, 5000.0, 4000.0, 3000.0];
         for (int i = 0; i < tiers.Length; i++)
         {
             if (i > 0) baseInst.SetTier(tiers[i]);
@@ -76,7 +76,7 @@ public sealed class HistoricalFeedbackFixesTests
         foreach (var (stateKey, expectedCdByTier) in new (string, double[])[]
         {
             ("v59_12.0", [6000.0, 5000.0, 4000.0, 3000.0]),
-            ("v111_20.2", [6000.0, 5000.0, 4000.0, 3000.0])
+            ("v72_14.0", [5000.0, 4000.0, 3000.0, 2000.0])
         })
         {
             var tpl = LoadHistoricalTemplate(repo, cat, waystonesId, stateKey);
@@ -413,12 +413,14 @@ public sealed class HistoricalFeedbackFixesTests
             Assert.Equal(hawkCrit[i], hawk.GetAttribute("Custom_0"));
         }
 
-        // 3.2 仿生手臂 v114_20.3（官服 20.3 新版）：白银/黄金/钻石 Custom_0 40/80/160，且左侧摆 2 件物品时实算伤害 80/160/320
+        // 3.2 仿生手臂（原 20.3 重做版已合入 S21 current）：白银/黄金/钻石 Custom_0 40/80/160，且左侧摆 2 件物品时实算伤害 80/160/320
         var pBionic = new PlayerState("triage_bionic", "P1", HeroNames.Dooley, 1000, unlockedHandSlots: 10);
         var fillerTpl = repo.GetCard("54f957f2-9522-486b-a7c6-bb234f74846c") ?? repo.AlwaysSpawnableItems[0];
         Assert.True(pBionic.Hand.TryPlaceOrShift(new CardInstance(fillerTpl, CardTier.Bronze, null, "left_1"), 0));
         Assert.True(pBionic.Hand.TryPlaceOrShift(new CardInstance(fillerTpl, CardTier.Bronze, null, "left_2"), 2));
-        var arm = new CardInstance(LoadHistoricalTemplate(repo, cat, "e2d2ba81-18d9-42a4-bbcb-39d1a183e807", "v114_20.3"), CardTier.Silver, null, "arm_1");
+        var armTpl = repo.GetCard("e2d2ba81-18d9-42a4-bbcb-39d1a183e807");
+        Assert.NotNull(armTpl);
+        var arm = new CardInstance(armTpl!, CardTier.Silver, null, "arm_1");
         Assert.True(pBionic.Hand.TryPlaceOrShift(arm, 4));
 
         AuraEngine.RecalculateAuras(pBionic, null, RuleScope.OutOfCombat, 2, 1, repo);
@@ -503,10 +505,11 @@ public sealed class HistoricalFeedbackFixesTests
         partPicker.SetTier(CardTier.Diamond);
         Assert.Equal(1000.0, partPicker.GetAttribute("Custom_0"));
 
-        var choker = new CardInstance(LoadHistoricalTemplate(repo, cat, "e070f897-18e6-4846-b744-01f96e906b1e", "v114_20.3"), CardTier.Silver, null, "chk_1");
-        Assert.Equal(3.0, choker.GetAttribute("Custom_0"));
+        // Choker (e070f897) 原 20.3 版本已合入 S21 current（银/金/钻 Custom_1 为 3/4/5）
+        var choker = new CardInstance(repo.GetCard("e070f897-18e6-4846-b744-01f96e906b1e")!, CardTier.Silver, null, "chk_1");
+        Assert.Equal(3.0, choker.GetAttribute("Custom_1"));
         choker.SetTier(CardTier.Diamond);
-        Assert.Equal(5.0, choker.GetAttribute("Custom_0"));
+        Assert.Equal(5.0, choker.GetAttribute("Custom_1"));
 
         var frostTotem = new CardInstance(LoadHistoricalTemplate(repo, cat, "1d2e3f4a-5b6c-7d8e-9f0a-1b2c3d4e5f6a", "v30_5.0.0"), CardTier.Bronze, null, "ft_1");
         Assert.Equal(1.0, frostTotem.GetAttribute("FreezeTargets"));
@@ -1166,47 +1169,51 @@ public sealed class HistoricalFeedbackFixesTests
 
         Assert.True(driftIssues.Count == 0,
             $"历史图鉴当前版与 GameData.db 发现 {driftIssues.Count} 处错位，前 10 项: {string.Join(" | ", driftIssues.Take(10))}");
-        Assert.True(futurePlayableCount >= 150,
-            $"预期晚于本地基线的官服新版可勾选数 >= 150，实际 {futurePlayableCount}");
+        // S21 正式库本身已是最新真源（seq=116），故不再存在晚于本地基线的未来版本，v20.0 成为经典旧版预设
+        Assert.Equal(0, futurePlayableCount);
 
-        // 6.2 20 个经典大版本预设 + v20.3 官服新版一键预设全部非空有效
-        var preset203 = cat.ResolvePresetOverrides("20.3");
-        Assert.NotNull(preset203);
-        Assert.True(preset203!.Count >= 150, $"预期 v20.3 预设含 >= 150 张卡，实际 {preset203.Count}");
+        // 6.2 经典大版本预设（如 v20.0）全部非空有效
+        var preset200 = cat.ResolvePresetOverrides("20.0");
+        Assert.NotNull(preset200);
+        Assert.True(preset200!.Count >= 150, $"预期 v20.0 预设含 >= 150 张卡，实际 {preset200.Count}");
         const string microwaveId = "fcf57212-34e9-4049-b40c-751d18b1af40";
-        Assert.True(preset203.TryGetValue(microwaveId, out var microStateKey));
-        Assert.Equal("v114_20.3", microStateKey);
+        Assert.True(preset200.TryGetValue(microwaveId, out var microOldStateKey));
+        Assert.False(string.IsNullOrWhiteSpace(microOldStateKey));
 
-        // 6.3 群友实报「微波炉」：current 忠实匹配 GameData.db（青铜 8s），v114_20.3 为可勾选白银 3s 重做版且真战斗可执行 TActionCardHeat
+        // 6.3 群友实报「微波炉」：S21 current 已合入白银 3s 重做版且真战斗可执行 TActionCardHeat，旧版 v89_17.0 仍保留为可勾选青铜历史态
         Assert.True(cat.TryGetCardDetail(microwaveId, out var microDetail) && microDetail != null);
         var microCur = microDetail!.Revisions.Single(r => r.IsCurrent);
-        Assert.Equal("Bronze", microCur.StartingTier);
-        var micro203Rev = microDetail.Revisions.Single(r => r.StateKey == "v114_20.3");
-        Assert.False(micro203Rev.IsCurrent);
-        Assert.True(micro203Rev.IsRework);
-        Assert.Equal("Silver", micro203Rev.StartingTier);
+        Assert.Equal("Silver", microCur.StartingTier);
+        var microOldRev = microDetail.Revisions.Single(r => r.StateKey == "v89_17.0");
+        Assert.False(microOldRev.IsCurrent);
+        Assert.Equal("Bronze", microOldRev.StartingTier);
 
-        var micro203Tpl = LoadHistoricalTemplate(repo, cat, microwaveId, "v114_20.3");
+        var micro203Tpl = repo.GetCard(microwaveId)!;
         Assert.Equal("Silver", micro203Tpl.StartingTier);
         Assert.NotNull(micro203Tpl.Tiers);
         Assert.False(micro203Tpl.Tiers!.ContainsKey("Bronze"));
         Assert.Contains(micro203Tpl.Abilities.Values, a => a.Action?.Type == "TActionCardCharge");
-        Assert.Contains(micro203Tpl.Abilities.Values, a => a.Action?.Type == "TActionCardHeat");
+        Assert.Contains(micro203Tpl.Abilities.Values, a =>
+            a.Action?.Type == "TActionCardHeat"
+            || (a.Action?.Type == "TActionCardModifyAttribute"
+                && string.Equals(a.Action?.AttributeType, "Heated", StringComparison.OrdinalIgnoreCase)));
         Assert.Contains(micro203Tpl.Abilities.Values, a => a.Action?.Type == "TActionPlayerShieldApply");
 
         var microInst = new CardInstance(micro203Tpl, CardTier.Silver, enchantment: null, instanceId: "micro_203");
-        Assert.Equal(3000.0, microInst.GetAttribute("CooldownMax"));
+        // S21 微波炉实数据：白银 5s / 10 护盾，钻石 3s / 40 护盾
+        Assert.Equal(5000.0, microInst.GetAttribute("CooldownMax"));
         Assert.Equal(1000.0, microInst.GetAttribute("ChargeAmount"));
-        Assert.Equal(20.0, microInst.GetAttribute("ShieldApplyAmount"));
+        Assert.Equal(10.0, microInst.GetAttribute("ShieldApplyAmount"));
         var tipsSilver = TooltipFormatter.FormatTooltips(microInst);
         Assert.All(tipsSilver, line => Assert.DoesNotContain('?', line));
-        Assert.Contains("20", string.Join(" | ", tipsSilver), StringComparison.Ordinal);
+        Assert.Contains("10", string.Join(" | ", tipsSilver), StringComparison.Ordinal);
 
         microInst.SetTier(CardTier.Diamond);
-        Assert.Equal(80.0, microInst.GetAttribute("ShieldApplyAmount"));
+        Assert.Equal(3000.0, microInst.GetAttribute("CooldownMax"));
+        Assert.Equal(40.0, microInst.GetAttribute("ShieldApplyAmount"));
         var tipsDiamond = TooltipFormatter.FormatTooltips(microInst);
         Assert.All(tipsDiamond, line => Assert.DoesNotContain('?', line));
-        Assert.Contains("80", string.Join(" | ", tipsDiamond), StringComparison.Ordinal);
+        Assert.Contains("40", string.Join(" | ", tipsDiamond), StringComparison.Ordinal);
 
         // 真战斗执行微波炉 20.3 的 TActionCardHeat：使相邻物品真实进入 Heated 状态
         var pMicro = new PlayerState("triage_micro", "P1", HeroNames.Jules, 1000, unlockedHandSlots: 10);
@@ -1215,10 +1222,14 @@ public sealed class HistoricalFeedbackFixesTests
         Assert.True(pMicro.Hand.TryPlaceOrShift(neighbor, 0));
         Assert.True(pMicro.Hand.TryPlaceOrShift(microInst, 2));
         Assert.False(neighbor.Heated);
-        var heatAb = micro203Tpl.Abilities.Values.First(a => a.Action?.Type == "TActionCardHeat");
+        var heatAb = micro203Tpl.Abilities.Values.First(a =>
+            a.Action?.Type == "TActionCardHeat"
+            || (a.Action?.Type == "TActionCardModifyAttribute"
+                && string.Equals(a.Action?.AttributeType, "Heated", StringComparison.OrdinalIgnoreCase)));
         var microCtx = new RuleExecutionContext(repo, RuleScope.InCombat, pMicro, null, new Random(20261217)) { SelfCard = microInst };
         AbilityExecutor.ExecuteAction(heatAb.Action!, microInst, microCtx);
-        Assert.True(neighbor.Heated, "微波炉 20.3 执行 TActionCardHeat 后相邻物品应真实获得高温（Heated）状态");
+        Assert.True(neighbor.Heated || neighbor.GetAttribute("Heated") > 0,
+            "S21 微波炉执行加热动作后相邻物品应真实获得高温（Heated）状态");
     }
 
     // ── 7. 投矛器 [v10.0] 及全库 4,622 历史态动态缩放光环 0 退化门禁 ──────────
@@ -1334,8 +1345,8 @@ public sealed class HistoricalFeedbackFixesTests
         AuraEngine.RecalculateAuras(pRice, null, RuleScope.OutOfCombat, 7, 1, repo);
         Assert.Equal(4.0, rice.GetAttribute("Multicast")); // 基础 1 + 30/10 = 4
 
-        // 7.6 食蕉臂 右 v111_20.2：敌方每损失 20% 生命值阶梯 +1 多重
-        var banTpl = LoadHistoricalTemplate(repo, cat, "9fadfce7-c118-48a2-81ea-0d64e3e16756", "v111_20.2");
+        // 7.6 食蕉臂 右（原 20.2 版本已合入 S21 current）：敌方每损失 20% 生命值阶梯 +1 多重
+        var banTpl = repo.GetCard("9fadfce7-c118-48a2-81ea-0d64e3e16756")!;
         Assert.Equal(4, banTpl.Auras.Count);
         var pBan = new PlayerState("triage_ban_p1", "P1", HeroNames.Vanessa, 1000, unlockedHandSlots: 10);
         var oppBan = new PlayerState("triage_ban_p2", "P2", HeroNames.Pygmalien, 1000, unlockedHandSlots: 10);
@@ -1785,13 +1796,12 @@ public sealed class HistoricalFeedbackFixesTests
         Assert.NotNull(firstFire);
         Assert.InRange(firstFire!.TimeMs, 3900, 4100);
 
-        // 9.3 烧钱炉 current (20.1) 与原生 GameData.db 一致（经济研讨会 + 瓦尔帕克，无 20.3 5 商人串味）
+        // 9.3 烧钱炉 current (S21) 与原生 GameData.db 一致（经济研讨会/大巴扎嘉年华 + 5 商人任务）
         var mfCurRev = mfDetail.Revisions.FirstOrDefault(r => r.IsCurrent);
         Assert.NotNull(mfCurRev);
         var mfCurEn = mfCurRev!.Tiers["Bronze"].PassiveTooltipsEn;
         Assert.Contains(mfCurEn, t => t.Contains("Economic Seminar", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(mfCurEn, t => t.Contains("Valpak", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(mfCurEn, t => t.Contains("5 Merchants", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(mfCurEn, t => t.Contains("5 Merchants", StringComparison.OrdinalIgnoreCase));
 
         // 9.4 公文包（Briefcase）13.0 五任务重做态校验（对照官方 Patch Notes 实锤）
         Assert.True(cat.TryBuildPatch(briefcaseId, "v66_13.0", out var bc13Patch) && bc13Patch != null);
@@ -1810,7 +1820,7 @@ public sealed class HistoricalFeedbackFixesTests
             ("15a2cf7d-4e08-4358-8bd1-730919719023", ["v5_1.0.0"], true),                              // Safe
             ("03842226-6605-466f-9ea3-a8a2dbea67e1", ["v30_5.0.0", "v72_14.0"], true),                 // Atlas
             ("3c7807ef-0993-4b33-8a34-441f7cde0666", ["v72_14.0", "v77_15.0", "v81_15.2"], true),      // Recycling Truck
-            ("dab80323-ad8e-4874-a333-0c4e50a55b2a", ["v5_1.0.0", "v12_2.0.0", "v35_7.0", "v66_13.0", "v77_15.0", "current"], false) // Sword Cane (20.1 无任务)
+            ("dab80323-ad8e-4874-a333-0c4e50a55b2a", ["v5_1.0.0", "v12_2.0.0", "v35_7.0", "v66_13.0", "v77_15.0"], true) // Sword Cane (S21 current 已新增 3 条原生任务，早期历史态仍无任务)
         };
         var hygieneViolations = new List<string>();
         foreach (var (gid, states, expectClear) in knownNonQuestStates)

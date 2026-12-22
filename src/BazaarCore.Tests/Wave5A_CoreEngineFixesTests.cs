@@ -23,7 +23,7 @@ public sealed class Wave5A_CoreEngineFixesTests
     private const string PotentPotablesSkillId = "edb9b01b-b4ce-4a77-848e-0a49b8a23c16";
     private const string SweeperDroneItemId = "2bf24a3d-6b2c-424f-9221-442fcc71bf81";
     private const string AirplaneGlueItemId = "004cb876-1ed2-4a4b-88d4-475cea76a03d";
-    private const string SharpenStepId = "5b2b307f-6581-470b-b659-21f21127ae06";
+    private const string SharpenStepId = "97ae313b-3def-4409-b480-f56820ad837c"; // Sharpen Weapon (Form)
     private const string CutlassItemId = "1b955b8d-0ea6-4437-935c-d588be5898c1";
     private const string CindersItemId = "d45bb1dd-5342-4c69-b7fe-f56d3fac7d1f";
     private const string HammockItemId = "a4b48bb6-180a-49fd-bb1c-c6beb372b6de";
@@ -414,9 +414,9 @@ public sealed class Wave5A_CoreEngineFixesTests
         };
         AbilityExecutor.ExecuteAction(sharpenTpl.Abilities["0"].Action!, sharpen, ctx);
 
-        // 有 DamageAmount 的手牌与背包武器均永久 +30 伤
-        Assert.Equal(handCutlassBase + 30.0, handCutlass.GetAttribute("DamageAmount"), precision: 3);
-        Assert.Equal(stashCutlassBase + 30.0, stashCutlass.GetAttribute("DamageAmount"), precision: 3);
+        // 有 DamageAmount 的手牌与背包武器均永久 +10 伤（S21 Sharpen Weapon (Form) 增益为 +10）
+        Assert.Equal(handCutlassBase + 10.0, handCutlass.GetAttribute("DamageAmount"), precision: 3);
+        Assert.Equal(stashCutlassBase + 10.0, stashCutlass.GetAttribute("DamageAmount"), precision: 3);
 
         // 无 DamageAmount 的非武器卡不得被 Sharpen 永久写脏
         Assert.False(catalyst.PermanentAdd.ContainsKey("DamageAmount"));

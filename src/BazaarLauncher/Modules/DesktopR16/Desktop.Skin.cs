@@ -81,14 +81,53 @@ internal sealed partial class Desktop
         }
     }
 
+    internal static TMP_FontAsset ResolveCjkSafeFont8(TMP_FontAsset candidate)
+    {
+        try
+        {
+            if (candidate != null
+                && candidate.HasCharacter('军', searchFallbacks: true, tryAddCharacter: true)
+                && candidate.HasCharacter('伤', searchFallbacks: true, tryAddCharacter: true))
+            {
+                return candidate;
+            }
+        }
+        catch { }
+
+        TMP_FontAsset cjk = CustomGameplayUI.Instance?.GetActiveUiFont();
+        if (cjk != null)
+        {
+            if (candidate != null)
+            {
+                try
+                {
+                    if (candidate.fallbackFontAssetTable == null)
+                        candidate.fallbackFontAssetTable = new System.Collections.Generic.List<TMP_FontAsset>();
+                    if (!candidate.fallbackFontAssetTable.Contains(cjk))
+                        candidate.fallbackFontAssetTable.Add(cjk);
+                    if (candidate.HasCharacter('军', searchFallbacks: true, tryAddCharacter: true))
+                        return candidate;
+                }
+                catch { }
+            }
+            return cjk;
+        }
+        return candidate;
+    }
+
     void Type8(TMP_Text t, float px, bool title = false)
     {
         if (!t) return;
         var sample = title ? head8 : copy8;
         if (sample && sample.font)
         {
-            t.font = sample.font;
-            if (sample.fontSharedMaterial) t.fontSharedMaterial = sample.fontSharedMaterial;
+            var safeFont = ResolveCjkSafeFont8(sample.font);
+            if (safeFont != null)
+            {
+                t.font = safeFont;
+                if (safeFont == sample.font && sample.fontSharedMaterial)
+                    t.fontSharedMaterial = sample.fontSharedMaterial;
+            }
         }
         t.enableAutoSizing = false;
         t.fontSize = px;

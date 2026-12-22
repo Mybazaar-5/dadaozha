@@ -1113,7 +1113,7 @@ public sealed class V12EncounterIronWallTests
                     Behaviors = rec.SpawnContext.Behaviors,
                 };
                 var spawned = SpawnQueryEngine.SpawnCards(singleGroupQuery, ctx);
-                if (spawned.Count == 0 && GroupHasEligibleDbCandidates(rec.Group, rec.SpawnContext, player.Hero, repo))
+                if (spawned.Count == 0 && GroupHasEligibleDbCandidates(rec.Group, rec.SpawnContext, player.Hero, desiredDay, repo))
                 {
                     failures.Add($"[SelfSkillsEmptySpawn] {rec.CardId} ({rec.InternalName}) @ {rec.Path}");
                 }
@@ -1253,8 +1253,8 @@ public sealed class V12EncounterIronWallTests
             activeCards.Add((id, type, name, tpl!));
         }
 
-        // 全库 EventEncounter(561) + PedestalEncounter(41) + EncounterStep(599) + PlayerEffect(14) = 1,215
-        Assert.Equal(1215, rawFourTypeCount);
+        // 全库 EventEncounter(456) + PedestalEncounter(41) + EncounterStep(454) + PlayerEffect(14) = 965（S21 权威口径）
+        Assert.Equal(965, rawFourTypeCount);
         Assert.True(activeCards.Count >= 860, $"预期活跃四类卡牌 >= 860 张，实际 {activeCards.Count}");
 
         var unknownTypes = new List<string>();
@@ -1518,11 +1518,18 @@ public sealed class V12EncounterIronWallTests
         }
     }
 
-    private static bool GroupHasEligibleDbCandidates(RuleNode group, RuleNode spawnCtx, string playerHero, GameDataRepository repo)
+    private static bool GroupHasEligibleDbCandidates(RuleNode group, RuleNode spawnCtx, string playerHero, int day, GameDataRepository repo)
     {
         if (group.Filters == null || group.Filters.Count == 0) return false;
-        bool ignoreHero = (group.Behaviors?.Any(b => b.Type == "TSpawnBehaviorIgnoreHero" && b.IgnoreHero == true) ?? false)
-                       || (spawnCtx.Behaviors?.Any(b => b.Type == "TSpawnBehaviorIgnoreHero" && b.IgnoreHero == true) ?? false);
+        bool ignoreHero = (group.Behaviors?.Any(b => b.Type == "TSpawnBehaviorIgnoreHero" && (b.IgnoreHero ?? true)) ?? false)
+                       || (spawnCtx.Behaviors?.Any(b => b.Type == "TSpawnBehaviorIgnoreHero" && (b.IgnoreHero ?? true)) ?? false);
+        bool ignoreTierTable = (group.Behaviors?.Any(b => b.Type is "TSpawnBehaviorIgnoreTierTable" or "TSpawnBehaviorTier" or "TSpawnBehaviorForceNative") ?? false)
+                            || (spawnCtx.Behaviors?.Any(b => b.Type is "TSpawnBehaviorIgnoreTierTable" or "TSpawnBehaviorTier" or "TSpawnBehaviorForceNative") ?? false);
+        var (_, silverW, goldW, diamondW) = SpawnQueryEngine.GetDayTierWeights(repo.GameMode, day);
+        var maxReachableTier = diamondW > 0 ? CardTier.Diamond
+            : goldW > 0 ? CardTier.Gold
+            : silverW > 0 ? CardTier.Silver
+            : CardTier.Bronze;
         foreach (var f in group.Filters)
         {
             if (f.Type == "TSpawnFilterIdList" && f.Ids != null)
@@ -1539,6 +1546,8 @@ public sealed class V12EncounterIronWallTests
                     if (!ignoreHero && tpl.Heroes.Count > 0 &&
                         !tpl.Heroes.Contains(playerHero, StringComparer.OrdinalIgnoreCase) &&
                         !tpl.Heroes.Contains("Common", StringComparer.OrdinalIgnoreCase))
+                        continue;
+                    if (!ignoreTierTable && tpl.Type is "Item" or "Skill" && tpl.DefaultTier > maxReachableTier)
                         continue;
                     if (ValueAndConditionEvaluator.EvaluateTemplateConstraint(c, tpl, playerHero))
                         return true;

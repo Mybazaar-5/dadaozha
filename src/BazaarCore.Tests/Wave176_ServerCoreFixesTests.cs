@@ -46,7 +46,7 @@ public sealed class Wave176_ServerCoreFixesTests
     private const string EmbraceTheBeastStepId = "b4a51feb-dbea-4300-a409-3e41001b2061";
     private const string FightTheBeastStepId = "8a452702-604e-4e26-941e-619ba6396c36";
 
-    private const string ChefBrolinEncounterId = "4b9c8dd5-fa9c-47a1-bd26-3f043faa5e2a";
+    private const string ChefBrolinEncounterId = "7a4f9be7-9132-45a2-9885-6f2ce40a59be";
     private const string AddCoolerStepId = "90f42a83-a3db-47dc-a8b0-6f62bffa62d5";
     private const string AddStoveStepId = "b8252f75-a642-4db9-9c8a-2870bf77ae47";
 
@@ -173,13 +173,13 @@ public sealed class Wave176_ServerCoreFixesTests
             SpecialModeId = ESpecialModeId.Standard,
             StartingOfficialEventIds =
             [
-                OfficialStartingEventCatalog.BjornGiftExchangeId,
+                OfficialStartingEventCatalog.PartnerPortalId,
                 OfficialStartingEventCatalog.WishingFountainId,
             ],
         };
         var (run, engine) = CreateStartedRun(EHero.Vanessa, rules, seed: 20261761);
         Assert.Equal(ERunState.Encounter, run.State);
-        Assert.Equal(OfficialStartingEventCatalog.BjornGiftExchangeId, run.ActiveOpeningEventId);
+        Assert.Equal(OfficialStartingEventCatalog.PartnerPortalId, run.ActiveOpeningEventId);
         Assert.NotEmpty(run.SelectionSet);
 
         string firstSelId = run.SelectionSet[0];
@@ -579,14 +579,13 @@ public sealed class Wave176_ServerCoreFixesTests
     // 5. #31 官方奇遇审计：按天 0 耗时保底调度 + 地下反抗军 8 英雄包裹 + 11 项 1 小时遭遇防白嫖 + 规则表 2 处修正
     // ════════════════════════════════════════════════════════════════════════
 
-    [Fact(DisplayName = "#31a: 7 项中后期官方奇遇改锁定原版起始天 0 耗时保底（Day 1 不抢跑、Day N 开日必刷且不消耗小时）")]
+    [Fact(DisplayName = "#31a: 6 项中后期官方奇遇改锁定原版起始天 0 耗时保底（Day 1 不抢跑、Day N 开日必刷且不消耗小时）")]
     public void OfficialEventsAudit_ScheduledTriggerDays_Day1CleanAndDay6CultZeroHourCost()
     {
-        // 验证 7 项延期触发的官方奇遇均不在 Day 1 强塞，而是于 Day 1 正常进 Choice
+        // 验证 6 项延期触发的官方奇遇均不在 Day 1 强塞，而是于 Day 1 正常进 Choice（S21 已移除 Grand Opening）
         string[] delayedIds =
         [
             OfficialStartingEventCatalog.TravelAgentId,
-            OfficialStartingEventCatalog.GrandOpeningId,
             OfficialStartingEventCatalog.StreetFestivalId,
             OfficialStartingEventCatalog.TheCultId,
             OfficialStartingEventCatalog.MysteriousPortalId,

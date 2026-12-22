@@ -997,12 +997,36 @@ public sealed class AuditWave4CoreP2Tests
         Assert.True(AbilityExecutor.ExecuteAction(hiAb.Action, hiSkill, hiCtx));
         Assert.Equal(125.0, weapon.GetAttribute("DamageAmount"), 6);
 
-        // 2. Escalation Protocol (f87817fd)：PercentCooldownReduction Multiply 5.0 -> Add 5.0（5000ms -> 4750ms）
-        var escTpl = repo.GetCard("f87817fd-7a77-4bd6-8248-37e90a72c81d");
-        Assert.NotNull(escTpl);
+        // 2. Escalation Protocol (f87817fd，S21 已删除，构建等效合成模板验证 PercentCooldownReduction Multiply 5.0 -> Add 5.0：5000ms -> 4750ms)
+        var escTpl = new CardTemplate
+        {
+            Id = "f87817fd-7a77-4bd6-8248-37e90a72c81d",
+            InternalName = "Escalation Protocol",
+            Type = "EncounterStep",
+            Size = "Small",
+            StartingTier = "Bronze",
+            Abilities = new Dictionary<string, AbilityDefinition>
+            {
+                ["0"] = new AbilityDefinition
+                {
+                    Id = "0",
+                    ActiveIn = "HandAndStash",
+                    Trigger = ParseNode("""{"$type":"TTriggerOnCardSelected"}"""),
+                    Action = ParseNode("""
+                        {
+                          "$type":"TActionCardModifyAttribute",
+                          "AttributeType":"PercentCooldownReduction",
+                          "Operation":"Multiply",
+                          "Value":{"$type":"TFixedValue","Value":5.0},
+                          "Target":{"$type":"TTargetCardSection","TargetSection":"SelfHand","Conditions":{"$type":"TCardConditionalTag","Tags":["Core"],"Operator":"Any"}}
+                        }
+                        """)
+                }
+            }
+        };
         var p2 = CreatePlayer("p2", HeroNames.Dooley, 500);
         var coreItem = CreateCustomItem("esc_core", "TestCore", attrs: new() { ["CooldownMax"] = 5000 }, tags: ["Core"]);
-        var escCard = new CardInstance(escTpl!, CardTier.Bronze, null, "esc_card");
+        var escCard = new CardInstance(escTpl, CardTier.Bronze, null, "esc_card");
         p2.Hand.TryPlaceOrShift(coreItem, 0);
 
         var escCtx = new RuleExecutionContext(repo, RuleScope.OutOfCombat, p2, null, new Random(243)).WithCards(escCard, escCard);

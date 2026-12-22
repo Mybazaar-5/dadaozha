@@ -590,7 +590,7 @@ public sealed class Wave5D_RealPlaySystemicFixesTests
     }
 
     // =========================================================================
-    // Bug 2：全 21 张可玩直效 EventEncounter 瞬发免空房间 + OnHourStarted 嵌套拆包
+    // Bug 2：全 20 张 S21 可玩直效 EventEncounter 瞬发免空房间 + OnHourStarted 嵌套拆包（S21 已移除 Trophy Hunt Day 1-3）
     // =========================================================================
 
     [Fact]
@@ -616,7 +616,6 @@ public sealed class Wave5D_RealPlaySystemicFixesTests
             ("fe756e73-bedb-4700-901f-07ef13b3c512", "Regenerative Tincture", "regen"),
             ("e6b0bc78-4284-4bc7-b130-f5d04007ccf6", "Snack Time", "hpmax"),
             ("ce38f4a2-f156-4082-b8ce-e8956c71fc0d", "Study (Default Option)", "xp"),
-            ("9ddb3457-d4a5-45ec-913e-ae52fce9cb22", "Trophy Hunt (Day 1-3)", "spawn"),
             ("58e800bd-a2ae-4135-a8c3-2eca839c17d2", "Trophy Hunt (Day 4-6)", "spawn"),
             ("754ff658-3032-46ab-91f3-a2ce3a1cb1da", "Trophy Hunt (Day 7-9)", "spawn"),
         };

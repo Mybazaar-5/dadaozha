@@ -516,24 +516,36 @@ public sealed class V12BiliCombatStatusParityTests
     {
         var repo = Repo.Value;
 
-        // 1. Q11: 冰天鹅 Radiant 拥有自身 100% 免疫与 DestroyImmunity=1；而另外 6 张在 DB 无自身 100% 免疫
-        var swanRad = new CardInstance(repo.GetCard(IceSwanId)!, CardTier.Gold, enchantment: "Radiant");
-        Assert.Equal(100, (int)swanRad.GetAttribute("PercentFreezeReduction"));
-        Assert.Equal(100, (int)swanRad.GetAttribute("PercentSlowReduction"));
-        Assert.Equal(1, (int)swanRad.GetAttribute("DestroyImmunity"));
+        // 1. Q11: S21 中 Signal Booster Radiant 拥有自身 100% 免疫与 DestroyImmunity=1；
+        //    Ice Swan Radiant 改为给 Chilled 物品提供 +50% Freeze/Slow 减免光环（无自身 100% 免疫 / DestroyImmunity=0），
+        //    连同其余 5 张在 DB 中同样无自身 DestroyImmunity
+        var signalRad = new CardInstance(repo.GetCard(SignalBoosterId)!, CardTier.Bronze, enchantment: "Radiant");
+        Assert.Equal(100, (int)signalRad.GetAttribute("PercentFreezeReduction"));
+        Assert.Equal(100, (int)signalRad.GetAttribute("PercentSlowReduction"));
+        Assert.Equal(1, (int)signalRad.GetAttribute("DestroyImmunity"));
 
-        string[] nonSelfImmuneRadiantIds = [SignalBoosterId, WaterskinId, CoffeeId, MaracasId, NeuralToxinId, SkyspiritAshesId];
+        var swanRad = new CardInstance(repo.GetCard(IceSwanId)!, CardTier.Gold, enchantment: "Radiant");
+        Assert.Equal(0, (int)swanRad.GetAttribute("DestroyImmunity"));
+        var pSwan = CreatePlayer("pswan", HeroNames.Jules, 3000);
+        var chilledAlly = MakeSyntheticItem("chilled_ally", 4000, extraAttrs: new() { ["Chilled"] = 1 });
+        pSwan.Hand.TryPlaceOrShift(swanRad, 0);
+        pSwan.Hand.TryPlaceOrShift(chilledAlly, 2);
+        AuraEngine.RecalculateAuras(pSwan, null, RuleScope.InCombat, 1, 1, repo);
+        Assert.Equal(50, (int)chilledAlly.GetAttribute("PercentFreezeReduction"));
+        Assert.Equal(50, (int)chilledAlly.GetAttribute("PercentSlowReduction"));
+
+        string[] nonSelfImmuneRadiantIds = [IceSwanId, WaterskinId, CoffeeId, MaracasId, NeuralToxinId, SkyspiritAshesId];
         foreach (var id in nonSelfImmuneRadiantIds)
         {
             var card = new CardInstance(repo.GetCard(id)!, enchantment: "Radiant");
             Assert.Equal(0, (int)card.GetAttribute("DestroyImmunity"));
         }
 
-        // 实战测试：Radiant Signal Booster（CD=3000ms, 无自身免疫）在战斗中应真实被 Freeze 与 Slow 作用
+        // 实战测试：Radiant Waterskin（CD=4000ms, 无自身免疫，仅向左邻给 50% 光环）在战斗中应真实被 Freeze 与 Slow 作用
         var p1 = CreatePlayer("p1", HeroNames.Dooley, 4000);
         var p2 = CreatePlayer("p2", HeroNames.Vanessa, 4000);
-        var booster = new CardInstance(repo.GetCard(SignalBoosterId)!, CardTier.Bronze, enchantment: "Radiant");
-        p1.Hand.TryPlaceOrShift(booster, 0);
+        var waterskin = new CardInstance(repo.GetCard(WaterskinId)!, CardTier.Bronze, enchantment: "Radiant");
+        p1.Hand.TryPlaceOrShift(waterskin, 0);
         p2.Hand.TryAddAuto(MakeSyntheticItem(
             "t0_ctrl",
             0,
@@ -548,8 +560,8 @@ public sealed class V12BiliCombatStatusParityTests
             },
             triggerType: "TTriggerOnFightStarted"));
         var resSig = CombatSimulator.Simulate(repo, p1, p2, seed: 1101);
-        Assert.Contains(resSig.Events, e => e.Type == CombatEventType.FreezeApplied && e.TargetCardInstanceId == booster.InstanceId && e.Value == 1000);
-        Assert.Contains(resSig.Events, e => e.Type == CombatEventType.SlowApplied && e.TargetCardInstanceId == booster.InstanceId && e.Value == 1000);
+        Assert.Contains(resSig.Events, e => e.Type == CombatEventType.FreezeApplied && e.TargetCardInstanceId == waterskin.InstanceId && e.Value == 1000);
+        Assert.Contains(resSig.Events, e => e.Type == CombatEventType.SlowApplied && e.TargetCardInstanceId == waterskin.InstanceId && e.Value == 1000);
 
         // Radiant Abducted Cow（DB 仅给 100% Slow/Freeze，无 DestroyImmunity）仍可被摧毁并变身 Jerky
         var pCow1 = CreatePlayer("pcow1", HeroNames.Dooley, 3000);
@@ -797,12 +809,12 @@ public sealed class V12BiliCombatStatusParityTests
         int enragedCountBeforeEnd = res.Events.Count(e => e.Type == CombatEventType.PlayerEnraged && e.TargetPlayerId == "p1" && e.TimeMs < enrageEnd.TimeMs);
         Assert.Equal(1, enragedCountBeforeEnd);
 
-        // 验证进入狂暴后下一帧武器冷却上限降至 3600ms (-10%) 且 Freeze/Slow 均清零
+        // 验证进入狂暴后下一帧 Freeze/Slow 均清零，且 S21 Base Rage Effect 移除 -10% CDR 后武器冷却上限保持 4000ms
         var frameAfterEnrage = res.Timeline.First(f => f.TimeMs >= enrageStart.TimeMs + 40);
         var wpnSnap = frameAfterEnrage.Cards.First(c => c.InstanceId == wpn.InstanceId);
         Assert.Equal(0, wpnSnap.FreezeMs);
         Assert.Equal(0, wpnSnap.SlowMs);
-        Assert.Equal(3600, wpnSnap.CooldownMaxMs);
+        Assert.Equal(4000, wpnSnap.CooldownMaxMs);
     }
 
     // =========================================================================

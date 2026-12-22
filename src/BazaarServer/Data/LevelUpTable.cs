@@ -67,8 +67,10 @@ public sealed class LevelUpTable
         CardTier.Bronze, CardTier.Silver, CardTier.Gold, CardTier.Diamond, CardTier.Legendary
     ];
 
-    // LU-01：厨师 Jules 第 2 次 Chef Brolin (Level Up) 在 Patch 20.2 Hotfix (2026-11-20) 从 Lv9(DB Id=8) 移至 Lv8(DB Id=7)
+    // LU-01：厨师 Jules 第 2 次 Chef Brolin 在 S20 Hotfix 从 Lv9(DB Id=8) 移至 Lv8(DB Id=7)；
+    // S21 官方已在 DB Id=7 原生配置新卡 Chef Brolin (Level Up 2) (9c832828)，两版 GUID 均须幂等识别避免重复注入。
     private const string ChefBrolinLevelUpId = "7a4f9be7-9132-45a2-9885-6f2ce40a59be";
+    private const string ChefBrolinLevelUp2Id = "9c832828-fbc9-4b89-841b-2c2247bdc3a6";
 
     // LU-04：Hero8 的 4 张同名同图 Add a Random Note (Level Up) 变体归属同一互斥候选族：
     // 同屏绝不重复出 2 张（根治 Lv15 lim=2 重复），且随机抽样按族归一权重 1（消除 4 倍权重膨胀）。
@@ -263,7 +265,8 @@ public sealed class LevelUpTable
         if (byLevel.TryGetValue(7, out var dbId7Entry))
         {
             bool alreadyHasBrolin = dbId7Entry.Groups.Any(g =>
-                g.CardIds.Contains(ChefBrolinLevelUpId, StringComparer.OrdinalIgnoreCase));
+                g.CardIds.Contains(ChefBrolinLevelUpId, StringComparer.OrdinalIgnoreCase)
+                || g.CardIds.Contains(ChefBrolinLevelUp2Id, StringComparer.OrdinalIgnoreCase));
             if (!alreadyHasBrolin)
             {
                 var brolinGroup = extractedBrolinGroup ?? CreateChefBrolinGroupFallback();
@@ -278,7 +281,8 @@ public sealed class LevelUpTable
 
     private static bool IsPureChefBrolinGroup(RewardGroup grp)
         => grp.CardIds.Count == 1
-        && string.Equals(grp.CardIds[0], ChefBrolinLevelUpId, StringComparison.OrdinalIgnoreCase);
+        && (string.Equals(grp.CardIds[0], ChefBrolinLevelUpId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(grp.CardIds[0], ChefBrolinLevelUp2Id, StringComparison.OrdinalIgnoreCase));
 
     private static RewardGroup CreateChefBrolinGroupFallback()
     {
@@ -611,6 +615,7 @@ public sealed class LevelUpTable
             totalLimit = 3;
 
         var groupStates = new List<GroupDrawState>();
+        bool explicitFallbackUsed = false;
         void PopulateGroupStates(bool onlyExplicitIdList, bool relaxAssetAndL10nFilters)
         {
             foreach (var grp in activeGroups)
@@ -626,6 +631,21 @@ public sealed class LevelUpTable
 
                 var (candidates, allowDuplicates) = ResolveGroupCandidates(
                     grp, topBehaviors, ctx, isAssetValid, relaxAssetAndL10nFilters);
+                // S21 Bug 1 逐组自愈保底：当外部白名单/译名表漂移仅滤空部分显式 TSpawnFilterIdList 里程碑组
+                // （例如 Lv2 滤空了 Package 与 8f0ee98c 但 Pip - Surprise Me 仍存活）时，逐组放宽资产白名单与简中过滤，
+                // 保持原组顺序并仍严格保留 Prerequisites / ExclusionSet / Never / Heroes / SelectionRequirements / 高阶上限。
+                if (candidates.Count == 0 && !relaxAssetAndL10nFilters && HasExplicitIdList(grp))
+                {
+                    (candidates, allowDuplicates) = ResolveGroupCandidates(
+                        grp, topBehaviors, ctx, isAssetValid, relaxAssetAndL10nFilters: true);
+                    if (candidates.Count > 0)
+                    {
+                        explicitFallbackUsed = true;
+                        Console.WriteLine(
+                            $"[LevelUpTable][WARN] TargetLevel={level} (DbId={entry.Level}, Hero={ctx.SelfPlayer.Hero}) " +
+                            $"strict asset/l10n filtering emptied explicit IdList group; recovered {candidates.Count} candidate(s) in-place.");
+                    }
+                }
                 if (candidates.Count == 0) continue;
 
                 int grpLimit;
@@ -648,6 +668,8 @@ public sealed class LevelUpTable
         }
 
         PopulateGroupStates(onlyExplicitIdList: false, relaxAssetAndL10nFilters: false);
+        if (explicitFallbackUsed)
+            usedExplicitFallback = true;
 
         // Bug 1 自愈保底：若外部资产白名单或本地化表与 GameData.db 版本漂移导致当前等级全部组被滤空，
         // 严禁直接返回空池并坠入 ShopEngine 随机 3 技能兜底（例如 Lv1->Lv2 退化为 3 技能三选一）；

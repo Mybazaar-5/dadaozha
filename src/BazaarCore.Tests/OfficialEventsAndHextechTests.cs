@@ -134,7 +134,7 @@ public sealed class OfficialEventsAndHextechTests
     [Fact]
     public void Demand2_All14OfficialStartingEventsCatalogIntegrity_AndDailyChallengeClearsThem()
     {
-        Assert.Equal(14, OfficialStartingEventCatalog.All.Count);
+        Assert.Equal(12, OfficialStartingEventCatalog.All.Count);
         foreach (var ev in OfficialStartingEventCatalog.All)
         {
             Assert.False(string.IsNullOrWhiteSpace(ev.Id));
@@ -149,7 +149,7 @@ public sealed class OfficialEventsAndHextechTests
         var dailyRules = new CustomRunRuleSet
         {
             SpecialModeId = ESpecialModeId.DailyChallenge,
-            StartingOfficialEventIds = new List<string> { OfficialStartingEventCatalog.PartnerPortalId, OfficialStartingEventCatalog.BjornGiftExchangeId },
+            StartingOfficialEventIds = new List<string> { OfficialStartingEventCatalog.PartnerPortalId, OfficialStartingEventCatalog.WishingFountainId },
             AllowMultiplePartnerPortals = true
         }.CloneNormalized();
         Assert.Empty(dailyRules.StartingOfficialEventIds);
@@ -659,7 +659,7 @@ public sealed class OfficialEventsAndHextechTests
     [Fact]
     public void P1_All14OfficialStartingEvents_EachProducesRealEffect_IncludingTrophyHuntAndPartnerPortalCustom13Isolation()
     {
-        Assert.Equal(14, OfficialStartingEventCatalog.All.Count);
+        Assert.Equal(12, OfficialStartingEventCatalog.All.Count);
 
         foreach (var ev in OfficialStartingEventCatalog.All)
         {

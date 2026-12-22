@@ -579,7 +579,7 @@ public sealed class CounterAndBootstrapsRegressionTests
             Assert.Equal(SelfCounterAbilityKind.None, SelfCounterAbilityClassifier.Classify(gum, gum.ActiveAbilities.First(a => a.Id == "2"), "TTriggerOnCardFired", isCombat: true));
 
             var dand = new CardInstance(repo.GetCard(DandelionCarriageId)!, CardTier.Diamond);
-            Assert.Equal(SelfCounterAbilityKind.None, SelfCounterAbilityClassifier.Classify(dand, dand.ActiveAbilities.First(a => a.Id == "2"), "TTriggerOnCardFired", isCombat: true));
+            Assert.Equal(SelfCounterAbilityKind.None, SelfCounterAbilityClassifier.Classify(dand, dand.ActiveAbilities.First(a => a.Id == "3"), "TTriggerOnCardFired", isCombat: true));
 
             var biz = new CardInstance(repo.GetCard(BusinessCardId)!, CardTier.Silver);
             Assert.Equal(SelfCounterAbilityKind.None, SelfCounterAbilityClassifier.Classify(biz, biz.ActiveAbilities.First(a => a.Id == "1"), "TTriggerOnEncounterSelected", isCombat: false));

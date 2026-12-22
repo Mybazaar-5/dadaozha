@@ -52,9 +52,6 @@ public sealed class V12WikiServerMechanicsTests
     private const string MacheteId = "05a83727-cfd8-4f9b-a109-e720714de70b";
 
     private const string TravelAgentEventId = "002d8f6d-0e36-4921-89ed-3f0f28682d7b";
-    private const string TravelAgentSurpriseMeId = "32dd98de-811c-45bc-98ab-9e416ccefba7";
-    private const string TravelAgentBrowseAllId = "cb0fd755-c9d9-4e2b-9096-de13c3773d30";
-    private const string GrandOpeningEventId = "39e4aeb6-06f8-45af-a5d1-7e0ca01bd194";
     private const string CrashSiteTicketId = "5bd0a69d-420c-4cd0-93ec-07582c688a5b";
     private const string TempleTicketId = "77c8ef2d-62c8-4214-993d-648915c93e83";
     private const string TinyWorldTicketId = "24dc340b-bb3d-4c9b-8715-a807c0c06a8c";
@@ -649,33 +646,22 @@ public sealed class V12WikiServerMechanicsTests
         }
     }
 
-    [Fact(DisplayName = "Wiki50_TravelAgent_GrandOpening_And_TicketEnchantSellBuff")]
+    [Fact(DisplayName = "Wiki50_TravelAgent_And_TicketEnchantSellBuff")]
     public void Wiki50_TravelAgent_GrandOpening_And_TicketEnchantSellBuff()
     {
         var fx = RealFixture.Value;
-        // 1. Travel Agent (002d8f6d) 下 Surprise Me 与 Browse All Tickets 在当前 v5 DB 均含全部 3 张探险票
+        // 1. S21 Travel Agent (002d8f6d) 移除了旧版 Surprise Me / Browse All 步骤与 Grand Opening，SelectionContext 直接包含全部 3 张探险票
         var agentTpl = fx.Repo.GetCard(TravelAgentEventId)!;
-        var surpriseTpl = fx.Repo.GetCard(TravelAgentSurpriseMeId)!;
-        var browseTpl = fx.Repo.GetCard(TravelAgentBrowseAllId)!;
         Assert.NotNull(agentTpl);
-        string surpriseJson = JsonSerializer.Serialize(surpriseTpl.Abilities);
-        string browseJson = JsonSerializer.Serialize(browseTpl.Abilities);
+        Assert.NotNull(agentTpl.SelectionContext);
+        string agentSelJson = JsonSerializer.Serialize(agentTpl.SelectionContext);
         foreach (string ticketId in new[] { CrashSiteTicketId, TempleTicketId, TinyWorldTicketId })
         {
-            Assert.Contains(ticketId, surpriseJson, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains(ticketId, browseJson, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(ticketId, agentSelJson, StringComparison.OrdinalIgnoreCase);
         }
 
-        // 2. 买入/获得 Grand Opening 的 Tiny World Ticket 后把 Grand Opening 纳入 ExclusionSet
+        // 2. 附魔门票（例如 Fiery Crash Site Ticket）卖出触发永久属性增益到场上手牌左侧带 Burn 标签的物品
         var (run, engine) = CreateStartedEngine(seed: 5001);
-        var go = InjectChoiceEncounter(run, GrandOpeningEventId);
-        Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(go.InstanceId) }).Error);
-        var goTicket = run.SelectionSet.Select(id => run.Cards[id]).First(c => c.TemplateId == Guid.Parse(TinyWorldTicketId));
-        Assert.Null(engine.Handle(new SelectItemCommand { InstanceId = new InstanceId(goTicket.InstanceId) }).Error);
-        Assert.Contains(TinyWorldTicketId, run.Cards.Values.Where(c => c.Owner == ECombatantId.Player).Select(c => c.TemplateId.ToString()));
-        Assert.Contains(GrandOpeningEventId, run.ExclusionSet, StringComparer.OrdinalIgnoreCase);
-
-        // 3. 附魔门票（例如 Fiery Crash Site Ticket）卖出触发永久属性增益到场上手牌左侧带 Burn 标签的物品
         var lighter = AddOwnedItem(run, LighterId, EInventorySection.Hand, slot: 2, tier: ETier.Bronze);
         int burnBefore = lighter.Attributes.GetValueOrDefault(ECardAttributeType.BurnApplyAmount, 0);
         var fieryTicket = AddOwnedItem(run, CrashSiteTicketId, EInventorySection.Stash, slot: 0, tier: ETier.Legendary, enchantment: "Fiery");

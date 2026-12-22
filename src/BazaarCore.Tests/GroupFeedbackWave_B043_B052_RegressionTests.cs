@@ -132,24 +132,14 @@ public sealed class GroupFeedbackWave_B043_B052_RegressionTests
         Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(10, 1));
         Assert.True(CardPool.HasAnyUnexpiredExpeditionTicket(12, 2));
 
+        // S21 旅行社改为直接出售 3 张探险门票 Item（无 SurpriseMe / BrowseAll 子步骤），Day 4 / 10 / 12 均直出全部 3 张门票
         foreach (uint testDay in new uint[] { 4, 10, 12 })
         {
-            var (run, eng) = CreateRun(hero: EHero.Vanessa, day: testDay, hour: 2, gold: 80, seed: 88400 + (int)testDay);
+            var (run, _) = CreateRun(hero: EHero.Vanessa, day: testDay, hour: 2, gold: 80, seed: 88400 + (int)testDay);
             var shop = new ShopEngine(run, Shared.Pool, Shared.Repo);
             shop.DealEncounterShelf(CardPool.TravelAgentEncounterId, isReroll: false);
             run.State = ERunState.Encounter;
             run.CurrentEncounterId = CardPool.TravelAgentEncounterId;
-
-            var stepTemplateIds = run.SelectionSet
-                .Select(id => run.Cards[id].TemplateId.ToString())
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            Assert.Contains(CardPool.TravelAgentSurpriseMeStepId, stepTemplateIds);
-            Assert.Contains(CardPool.TravelAgentBrowseAllStepId, stepTemplateIds);
-
-            var browseStep = run.SelectionSet
-                .Select(id => run.Cards[id])
-                .First(c => string.Equals(c.TemplateId.ToString(), CardPool.TravelAgentBrowseAllStepId, StringComparison.OrdinalIgnoreCase));
-            Assert.Null(eng.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(browseStep.InstanceId) }).Error);
 
             var dealtTickets = run.SelectionSet
                 .Select(id => run.Cards[id].TemplateId.ToString())
@@ -157,6 +147,7 @@ public sealed class GroupFeedbackWave_B043_B052_RegressionTests
             Assert.Contains(CardPool.CrashSiteExpeditionTicketId, dealtTickets);
             Assert.Contains(CardPool.JungleExpeditionTicketId, dealtTickets);
             Assert.Contains(CardPool.TinyWorldExpeditionTicketId, dealtTickets);
+            Assert.All(run.SelectionSet, id => Assert.Equal(ECardType.Item, run.Cards[id].Type));
         }
     }
 

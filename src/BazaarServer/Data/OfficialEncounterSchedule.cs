@@ -187,8 +187,6 @@ public static class OfficialEncounterSchedule
                 return RulesByKey.TryGetValue(wildPedKey, out rule);
             if (tpl.Id.Equals(CardPool.TravelAgentEncounterId, StringComparison.OrdinalIgnoreCase))
                 return RulesByKey.TryGetValue("thetravelagent", out rule);
-            if (tpl.Id.Equals(CardPool.GrandOpeningEncounterId, StringComparison.OrdinalIgnoreCase))
-                return RulesByKey.TryGetValue("grandopening", out rule);
         }
 
         string key = NormalizeKey(tpl.InternalName);

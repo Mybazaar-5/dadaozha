@@ -647,7 +647,8 @@ public sealed class CombatPriorityAndChainTimingTests
                 }
             });
 
-        // 1000ms 开火同时施加 2 次 Burn + 1 次 Poison（共 3 次状态施加，验证克总同帧不抢跑、次帧免 ICD 全额加 3*Custom_0，而自充按 250ms 串行）
+        // 1000ms 开火连续施加 3 次同类 Burn（S21 克总将自充拆分为 Ab[4](Poison)/Ab[5](Freeze)/Ab[6](Burn)，
+        // 同类 3 次 Burn 验证克总同帧不抢跑、次帧免 ICD 全额加 3*Custom_0，且单一自充能力 Ab[6] 按 250ms ICD 串行）
         var statusDriver = CreateSyntheticCard(
             "status_driver", "Item",
             attrs: new() { ["CooldownMax"] = 1000, ["AmmoMax"] = 1 },
@@ -665,7 +666,7 @@ public sealed class CombatPriorityAndChainTimingTests
                           "Actions":[
                             {"$type":"TActionPlayerBurnApply","ReferenceValue":{"$type":"TFixedValue","Value":2},"Target":{"$type":"TTargetPlayerRelative","TargetMode":"Opponent"}},
                             {"$type":"TActionPlayerBurnApply","ReferenceValue":{"$type":"TFixedValue","Value":2},"Target":{"$type":"TTargetPlayerRelative","TargetMode":"Opponent"}},
-                            {"$type":"TActionPlayerPoisonApply","ReferenceValue":{"$type":"TFixedValue","Value":2},"Target":{"$type":"TTargetPlayerRelative","TargetMode":"Opponent"}}
+                            {"$type":"TActionPlayerBurnApply","ReferenceValue":{"$type":"TFixedValue","Value":2},"Target":{"$type":"TTargetPlayerRelative","TargetMode":"Opponent"}}
                           ]
                         }
                         """)
@@ -682,7 +683,7 @@ public sealed class CombatPriorityAndChainTimingTests
         var snap950 = res.Timeline.First(t => t.TimeMs == 950);
         Assert.Equal((int)Math.Round(initialDmg), snap950.Cards.First(c => c.InstanceId == primordial.InstanceId).DamageAmount);
 
-        // 2. 次帧 t=1000ms：克总 3 次加攻（2 Burn + 1 Poison）按方案 2-B 免 250ms ICD 一次全叠，且排在 Medium 探针之后
+        // 2. 次帧 t=1000ms：克总 3 次加攻（3 Burn）按方案 2-B 免 250ms ICD 一次全叠，且排在 Medium 探针之后
         var snap1000 = res.Timeline.First(t => t.TimeMs == 1000);
         Assert.Equal((int)Math.Round(initialDmg + perTriggerGain * 3), snap1000.Cards.First(c => c.InstanceId == primordial.InstanceId).DamageAmount);
 
@@ -691,7 +692,7 @@ public sealed class CombatPriorityAndChainTimingTests
         Assert.True(medShieldIdx >= 0 && lowDmgGainIdx >= 0 && medShieldIdx < lowDmgGainIdx,
             $"次帧 t=1000ms 中 Medium 探针({medShieldIdx}) 应严格先于克总 Low 加攻({lowDmgGainIdx}) 结算");
 
-        // 3. 克总自充（Ab[4], TTriggerOr, Low）仍严格受 250ms ICD 串行限制（1000 / 1250 / 1500ms）
+        // 3. 克总 Burn 自充（S21 Ab[6], Low）仍严格受 250ms ICD 串行限制（1000 / 1250 / 1500ms）
         var chargeTimes = res.Events
             .Where(e => e.Type == CombatEventType.ChargeApplied && e.SourceCardInstanceId == primordial.InstanceId && e.TimeMs < 2000)
             .Select(e => e.TimeMs)

@@ -233,9 +233,13 @@ public sealed class Wave1C_ProtocolAndResumeP0Tests
     public void P0_14_ActivateEncounterCard_SynthesizedEncounter_MustNotEmitCardDealtAndCardPurchasedPair()
     {
         var shared = SharedGameDataFixture.Shared;
+        // 选取 SelectionContext == null 且不产卡的 EventEncounter，确保从 LevelUp 弹栈恢复空货架遭遇时不会发新卡而触发 BUG-N01 守卫，
+        // 真实覆盖「内部合成新顶栏卡 + 空货架 -> AppendStateSyncAtTail == true」分支，同时兼容第 4 步点选发 CardPurchased。
         var parentEnc = shared.Repo.CardsById.Values.First(c =>
             string.Equals(c.Type, "EventEncounter", StringComparison.OrdinalIgnoreCase) &&
-            Guid.TryParse(c.Id, out _));
+            c.SelectionContext == null &&
+            Guid.TryParse(c.Id, out _) &&
+            !c.Abilities.Values.Any(a => a.Action?.Type == "TActionGameSpawnCards"));
 
         var run = new RunState
         {

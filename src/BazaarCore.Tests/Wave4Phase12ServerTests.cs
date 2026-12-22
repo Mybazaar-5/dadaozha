@@ -333,7 +333,7 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
         Assert.False(defaultPrefs.AutoEquipAllFoilSkins);
 
         var (total0, owned0, opened0) = TempoNetEndpoints.GetFoilCardSkinCounts(acc, accounts, _fx.Repo);
-        Assert.Equal(1241, total0);
+        Assert.Equal(1303, total0);
         Assert.Equal(2, owned0);
         Assert.Equal(2, opened0);
 
@@ -350,8 +350,8 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
         // 2. 开启一键解锁全闪卡（未开自动装备）：动态并入全部 1,241 张，不污染真实开箱集合
         accounts.UpdateFoilSkinPreferences(acc, unlockAllFoilCardSkins: true, autoEquipAllFoilSkins: false);
         var (total1, owned1, opened1) = TempoNetEndpoints.GetFoilCardSkinCounts(acc, accounts, _fx.Repo);
-        Assert.Equal(1241, total1);
-        Assert.Equal(1241, owned1);
+        Assert.Equal(1303, total1);
+        Assert.Equal(1303, owned1);
         Assert.Equal(2, opened1);
         Assert.Equal(2, accounts.GetOpenedCardSkinIds(acc).Count);
 
@@ -362,13 +362,13 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
         // 未开自动装备时英雄配装仍仅含手工项
         var unlockedNoAutoLoadout = TempoNetEndpoints.BuildEffectiveHeroLoadoutsResponse(acc, accounts, _fx.Repo);
         Assert.Single(unlockedNoAutoLoadout.loadouts.Single(l => l.heroId == "Vanessa").cardSkinIds);
-        Assert.Equal(1241, unlockedNoAutoLoadout.collection.cardSkinIds.Length);
+        Assert.Equal(1303, unlockedNoAutoLoadout.collection.cardSkinIds.Length);
 
         // 3. 开启自动装备全闪卡：全 1,241 张闪卡自动生效，且玩家手工单卡替换项保持第 0 位最高优先
         accounts.UpdateFoilSkinPreferences(acc, autoEquipAllFoilSkins: true);
         var autoLoadout = TempoNetEndpoints.BuildEffectiveHeroLoadoutsResponse(acc, accounts, _fx.Repo);
         var vanessaAuto = autoLoadout.loadouts.Single(l => l.heroId == "Vanessa");
-        Assert.Equal(1241, vanessaAuto.cardSkinIds.Length);
+        Assert.Equal(1303, vanessaAuto.cardSkinIds.Length);
         Assert.Equal(norm2, vanessaAuto.cardSkinIds[0]);
 
         // 4. 单独关闭全闪卡解锁（保留自动装备）：收藏平滑回退至原本真实开出的 2 张闪卡，自动装备继续保持开启并自动装备这 2 张真实拥有的闪卡
@@ -378,7 +378,7 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
         Assert.True(autoOnlyPrefs.AutoEquipAllFoilSkins);
 
         var (total2, owned2, opened2) = TempoNetEndpoints.GetFoilCardSkinCounts(acc, accounts, _fx.Repo);
-        Assert.Equal(1241, total2);
+        Assert.Equal(1303, total2);
         Assert.Equal(2, owned2);
         Assert.Equal(2, opened2);
 
@@ -528,7 +528,7 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
             Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
             Assert.False(doc.RootElement.GetProperty("unlockAllFoilCardSkins").GetBoolean());
             Assert.False(doc.RootElement.GetProperty("autoEquipAllFoilSkins").GetBoolean());
-            Assert.Equal(1241, doc.RootElement.GetProperty("totalFoilCardSkins").GetInt32());
+            Assert.Equal(1303, doc.RootElement.GetProperty("totalFoilCardSkins").GetInt32());
             Assert.Equal(1, doc.RootElement.GetProperty("ownedFoilCardSkins").GetInt32());
         }
 
@@ -543,7 +543,7 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             Assert.True(doc.RootElement.GetProperty("unlockAllFoilCardSkins").GetBoolean());
             Assert.True(doc.RootElement.GetProperty("autoEquipAllFoilSkins").GetBoolean());
-            Assert.Equal(1241, doc.RootElement.GetProperty("ownedFoilCardSkins").GetInt32());
+            Assert.Equal(1303, doc.RootElement.GetProperty("ownedFoilCardSkins").GetInt32());
         }
 
         // 校验 /api/Loadouts/me 下发 1,241 张闪卡
@@ -555,7 +555,7 @@ public sealed class Wave4Phase12ServerTests : IClassFixture<SharedGameDataFixtur
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             var vanessa = doc.RootElement.GetProperty("loadouts").EnumerateArray()
                 .First(x => x.GetProperty("heroId").GetString() == "Vanessa");
-            Assert.Equal(1241, vanessa.GetProperty("cardSkinIds").GetArrayLength());
+            Assert.Equal(1303, vanessa.GetProperty("cardSkinIds").GetArrayLength());
         }
 
         // unequipAll=true 仅关闭自动装备，保留解锁

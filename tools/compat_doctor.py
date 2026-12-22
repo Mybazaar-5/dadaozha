@@ -436,7 +436,11 @@ def run_stage2_asset_audit(
         elif isinstance(coll_json, dict):
             wl_coll_ids = set(coll_json.get("valid_ids", []))
 
-    coll_in_db_not_wl = sorted(set(db_collectibles.keys()) - wl_coll_ids)
+    blocked_non_equippable_collectibles = {"a416f947-7a14-7134-cb12-74f1c402bcd6"}
+    coll_in_db_not_wl = sorted(
+        cid for cid in (set(db_collectibles.keys()) - wl_coll_ids)
+        if cid.lower() not in blocked_non_equippable_collectibles
+    )
     coll_stale_in_wl = sorted(wl_coll_ids - set(db_collectibles.keys()))
 
     status = "GREEN"
@@ -1594,6 +1598,15 @@ def scan_android_hooks_and_contracts(android_repo: pathlib.Path) -> dict[str, An
                 elif "Setter" in kind:
                     mn, pc = "set_" + mn, "1"
                 lm[mv] = (lcls.get(cv, cv), mn, pc, p0)
+            if "FindMethodByNameAndParamTypes(" in line:
+                pt_window = " ".join(ln.split("//", 1)[0].strip() for ln in lines[idx : min(len(lines), idx + 4)])
+                pm = re.search(
+                    r'\b(\w+)\s*=\s*(?:BazaarCompat::)?FindMethodByNameAndParamTypes\(\s*([A-Za-z0-9_:]+)\s*,\s*"([^"]+)"\s*,\s*[A-Za-z0-9_:]+\s*,\s*(\d+)',
+                    pt_window,
+                )
+                if pm:
+                    mv, cv, mn, pc = pm.group(1), pm.group(2).split("::")[-1], pm.group(3), pm.group(4)
+                    lm[mv] = (lcls.get(cv, cv), mn, pc, "")
             if "SafeInstallHook(" in line and not (path.name == "bazaar_mod_bridge.cpp" and "const MethodInfo* m" in line):
                 raw_window = " ".join(ln.split("//", 1)[0].strip() for ln in lines[idx : min(len(lines), idx + 8)])
                 pos = raw_window.find("SafeInstallHook(")
@@ -1980,6 +1993,8 @@ def _strip_c_comments_preserve_lines(src: str) -> list[str]:
 def load_android_apk_metadata_strings(android_repo: pathlib.Path) -> tuple[pathlib.Path | None, set[str]]:
     """从真实安卓 APK 内读取 assets/bin/Data/Managed/Metadata/global-metadata.dat 全量标识符字符串池。"""
     candidates = (
+        android_repo / "build" / "_slim_base_13659" / "lite_base.apk",
+        android_repo / "input" / "TheBazaar_21.0_official.apk",
         android_repo / "input" / "game_android_TheBazaar.apk",
         android_repo / "build" / "_slim_base" / "lite_base.apk",
         android_repo / "build" / "_slim_base" / "TheBazaar_Slim_ASTC6x6.apk",
@@ -3097,6 +3112,8 @@ def _locate_arm64_il2cpp_sources(android_repo: pathlib.Path) -> tuple[str, bytes
         return str(standalone_so), so_bytes, meta_bytes, standalone_dump
 
     apk_path = first_existing(
+        android_repo / "build" / "_slim_base_13659" / "lite_base.apk",
+        android_repo / "input" / "TheBazaar_21.0_official.apk",
         android_repo / "build" / "_slim_base" / "lite_base.apk",
         android_repo / "build" / "_slim_base" / "TheBazaar_Slim_ASTC6x6.apk",
         android_repo / "input" / "game_android_TheBazaar.apk",

@@ -37,8 +37,8 @@ public sealed class V10ScheduleLevelMonstersTests
     private const string GrabTheLootStepId = "87d3d519-00e8-4208-ba8d-c79f424b9e7a";
     private const string JungleRuinsGrabLootStepId = "e73e7956-1875-4f40-b5f2-d3c4ed975751";
     private const string HaddyMysteryBundleStepId = "ed15d9f2-b77e-4038-a540-84f381e0cb08";
-    private const string BurnTrainingStepId = "4a1560bc-dcc8-43e1-b080-8cbfafb84eb2";
-    private const string PoisonTrainingStepId = "1289bed0-75d7-434d-892d-e5da6018490a";
+    private const string PipEnchantedItemRewardStepId = "8f0ee98c-3d74-4879-ae38-ae6498cd6f0d";
+    private const string CallAFriendStepId = "b0277496-e935-46ac-9e1a-23757fca768e";
 
     private sealed class Fx
     {
@@ -268,24 +268,27 @@ public sealed class V10ScheduleLevelMonstersTests
             Assert.Equal(800, fx.LevelUps.HealthIncreaseFor(lvl));
         }
 
-        // 1b. Lv1->Lv2 (targetNewLevel = 2) 读取 DB Id=1：瓦内莎标准状态应产出 Shiny!(e286d583) + Pip(e2fc8bd4)，绝不能出现 Get Bronze item 或随机垃圾青铜技能
+        // 1b. Lv1->Lv2 (targetNewLevel = 2) 读取 DB Id=1：S21 瓦内莎标准状态产出 3 项 EncounterStep（Package + Pip - Enchanted Item Reward(8f0ee98c) + Pip - Surprise Me），绝不出现随机垃圾青铜技能
         var vanessaLv2 = new PlayerState("p", "Vanessa", "Vanessa", 350, 20, 10, 10) { Level = 2, Day = 1 };
         var ctxLv2 = new RuleExecutionContext(fx.Repo, RuleScope.OutOfCombat, vanessaLv2, vanessaLv2, new Random(101));
         var lv2Rewards = fx.LevelUps.RollRewards(2, ctxLv2, id => fx.Pool.IsPlayerSpawnableId(id, allowGuidOnly: true));
-        Assert.Equal(2, lv2Rewards.Count);
-        Assert.Contains(lv2Rewards, id => id.StartsWith("e286d583", StringComparison.OrdinalIgnoreCase)); // Shiny!
-        Assert.Contains(lv2Rewards, id => id.StartsWith("e2fc8bd4", StringComparison.OrdinalIgnoreCase)); // Pip
-        Assert.False(fx.LevelUps.IsStandardMultiChoiceLevel(2, ctxLv2));
+        Assert.Equal(3, lv2Rewards.Count);
+        Assert.Contains(lv2Rewards, id => fx.Repo.GetCard(id)?.InternalName.Contains("Package", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.Contains(lv2Rewards, id => id.StartsWith("8f0ee98c", StringComparison.OrdinalIgnoreCase)); // Pip - Enchanted Item Reward
+        Assert.Contains(lv2Rewards, id => fx.Repo.GetCard(id)?.InternalName.StartsWith("Pip - Surprise Me", StringComparison.OrdinalIgnoreCase) == true);
+        // S21 起 Lv2 官方升级表已升级为 3 项可选里程碑（Package + 8f0ee98c + Pip - Surprise Me），属于标准多选升级
+        Assert.True(fx.LevelUps.IsStandardMultiChoiceLevel(2, ctxLv2));
 
-        // DealLevelUpChoices(2, ...) 同等只发出 Shiny! 与 Pip，不会硬塞多余垃圾技能
+        // DealLevelUpChoices(2, ...) 同等只发出这 3 项，不会硬塞多余垃圾技能
         var runLv2 = new RunState { RunId = "v10_lv2_deal", GameModeId = fx.Pool.DefaultGameModeId, Hero = EHero.Vanessa, Day = 1, RngSeed = 102 };
         runLv2.PlayerAttributes[EPlayerAttributeType.Level] = 2;
         var shopLv2 = new ShopEngine(runLv2, fx.Pool, fx.Repo);
         shopLv2.DealLevelUpChoices(2, fx.LevelUps, vanessaLv2);
-        Assert.Equal(2, runLv2.SelectionSet.Count);
+        Assert.Equal(3, runLv2.SelectionSet.Count);
         var lv2DealtTpls = runLv2.SelectionSet.Select(id => runLv2.Cards[id].TemplateId.ToString()).ToList();
-        Assert.Contains(lv2DealtTpls, id => id.StartsWith("e286d583", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(lv2DealtTpls, id => id.StartsWith("e2fc8bd4", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(lv2DealtTpls, id => fx.Repo.GetCard(id)?.InternalName.Contains("Package", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.Contains(lv2DealtTpls, id => id.StartsWith("8f0ee98c", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(lv2DealtTpls, id => fx.Repo.GetCard(id)?.InternalName.StartsWith("Pip - Surprise Me", StringComparison.OrdinalIgnoreCase) == true);
 
         // 1c. Lv2->Lv3 (targetNewLevel = 3) 读取 DB Id=2：
         //     - 瓦内莎获得 Get Bronze item + Get Bronze Loot + 2 项瓦内莎合法分支（共 4 项）
@@ -404,7 +407,7 @@ public sealed class V10ScheduleLevelMonstersTests
         Assert.Equal(7, run.PlayerAttributes[EPlayerAttributeType.Experience]);
         Assert.Equal(ERunState.Choice, run.State);
 
-        // H4 完成常规遭遇 (+1 XP -> 累计 8 XP) 触发 Lv1 -> Lv2：血量精确 +100，弹窗选项为 Shiny! 与 Pip
+        // H4 完成常规遭遇 (+1 XP -> 累计 8 XP) 触发 Lv1 -> Lv2：血量精确 +100，弹窗选项为 S21 三项升级步骤（Package + Pip - Enchanted Item Reward + Pip - Surprise Me）
         var pol4 = InjectChoiceEncounter(run, ov.Pool, PolShopId);
         Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(pol4.InstanceId) }).Error);
         Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
@@ -413,10 +416,11 @@ public sealed class V10ScheduleLevelMonstersTests
         Assert.Equal(2, run.PlayerAttributes[EPlayerAttributeType.Level]);
         Assert.Equal(baseHp + 100, run.PlayerAttributes[EPlayerAttributeType.HealthMax]);
         Assert.Equal(ERunState.LevelUp, run.State);
-        Assert.Equal(2, run.SelectionSet.Count);
+        Assert.Equal(3, run.SelectionSet.Count);
         var lvlChoiceTpls = run.SelectionSet.Select(id => run.Cards[id].TemplateId.ToString()).ToList();
-        Assert.Contains(lvlChoiceTpls, id => id.StartsWith("e286d583", StringComparison.OrdinalIgnoreCase)); // Shiny!
-        Assert.Contains(lvlChoiceTpls, id => id.StartsWith("e2fc8bd4", StringComparison.OrdinalIgnoreCase)); // Pip
+        Assert.Contains(lvlChoiceTpls, id => ov.Repo.GetCard(id)?.InternalName.Contains("Package", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.Contains(lvlChoiceTpls, id => id.StartsWith("8f0ee98c", StringComparison.OrdinalIgnoreCase)); // Pip - Enchanted Item Reward
+        Assert.Contains(lvlChoiceTpls, id => ov.Repo.GetCard(id)?.InternalName.StartsWith("Pip - Surprise Me", StringComparison.OrdinalIgnoreCase) == true);
 
         // 完成 Lv2 升级弹层后推进至 Hour 5 -> Hour 6 Choice 进入 Day 1 PvP
         Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
@@ -483,10 +487,11 @@ public sealed class V10ScheduleLevelMonstersTests
         Assert.Equal(2, runZero.PlayerAttributes[EPlayerAttributeType.Level]);
         Assert.Equal(baseHpZero + 100, runZero.PlayerAttributes[EPlayerAttributeType.HealthMax]);
         Assert.Equal(ERunState.LevelUp, runZero.State);
-        Assert.Equal(2, runZero.SelectionSet.Count);
+        Assert.Equal(3, runZero.SelectionSet.Count);
         var zLvlChoices = runZero.SelectionSet.Select(id => runZero.Cards[id].TemplateId.ToString()).ToList();
-        Assert.Contains(zLvlChoices, id => id.StartsWith("e286d583", StringComparison.OrdinalIgnoreCase));
-        Assert.Contains(zLvlChoices, id => id.StartsWith("e2fc8bd4", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(zLvlChoices, id => ov.Repo.GetCard(id)?.InternalName.Contains("Package", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.Contains(zLvlChoices, id => id.StartsWith("8f0ee98c", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(zLvlChoices, id => ov.Repo.GetCard(id)?.InternalName.StartsWith("Pip - Surprise Me", StringComparison.OrdinalIgnoreCase) == true);
 
         Assert.Null(engineZero.Handle(new ExitCurrentStateCommand()).Error);
         Assert.Equal(ERunState.Choice, runZero.State);
@@ -581,8 +586,8 @@ public sealed class V10ScheduleLevelMonstersTests
     }
 
     [Theory]
-    [InlineData(BurnTrainingStepId)]
-    [InlineData(PoisonTrainingStepId)]
+    [InlineData(PipEnchantedItemRewardStepId)]
+    [InlineData(CallAFriendStepId)]
     public void Test02b_SinglePickFreeChoiceEvents_StillExitAfterFirstPick(string singlePickStepId)
     {
         var fx = RealFixture.Value;

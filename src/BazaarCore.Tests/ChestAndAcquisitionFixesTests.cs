@@ -32,7 +32,7 @@ public sealed class ChestAndAcquisitionFixesTests
 
     private static SharedGameDataFixture.SharedGameDataSnapshot Fx => SharedGameDataFixture.Shared;
 
-    private const string TreasureChestBronzeId = "71e387b6-bcb5-4c39-aa65-957ee5f6fbec";
+    private const string SecurityCenterBronzeId = "0370b2b5-e856-457e-a8dc-b7fd0ab098fc"; // S21 免费青铜遭遇（原 Bronze Treasure Chest 已删除）
     private const string TreasureChestSilverId = "246ba7e6-f593-4a3c-a57a-c23c77b9532b";
     private const string TreasureChestGoldId = "213c6a72-de3d-445c-8950-3c922f0fff46";
     private const string AilaMerchantId = "dc12f4bd-6c33-41f0-b7ad-d62a0be09a47";
@@ -47,8 +47,6 @@ public sealed class ChestAndAcquisitionFixesTests
     private const string SprayCanId = "9324d058-b2e0-4552-9b5b-295b6e48161c";
     private const string FortuneCookieId = "1a0c645a-8a0b-424b-bff1-124263589749";
     private const string AdvancedSyntheticsId = "663ca415-c46a-46d1-8f63-c04080fb6a30";
-    private const string TinyWorldTicketId = "24dc340b-bb3d-4c9b-8715-a807c0c06a8c";
-    private const string GrandOpeningEncounterId = "39e4aeb6-06f8-45af-a5d1-7e0ca01bd194";
 
     private const string PropertyMogulId = "61ffd0e3-a0fe-43d2-8112-85fc90580d71";
     private const string ArmsDealerId = "560a532c-73f4-4edd-b197-0127e2ca4cc9";
@@ -349,10 +347,10 @@ public sealed class ChestAndAcquisitionFixesTests
         Assert.True(runAtm.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Income, 0) > incomeBefore);
         Assert.Contains(pickAtmOut.Events, e => e is GameSimEventPlayerIncomeGained);
 
-        // 3. 藏宝箱拿 Caracal -> 获得 2 个随机标签（不能成为 0 标签废卡）
+        // 3. 免费青铜遭遇拿 Caracal -> 获得 2 个随机标签（不能成为 0 标签废卡）
         var (runCaracal, engCaracal) = CreateStartedEngine(EHero.Vanessa, seed: 9203);
         var shelfCaracal = EnterEncounterWithCustomShelfCard(
-            runCaracal, engCaracal, TreasureChestBronzeId, CaracalId, ETier.Bronze, expectedFree: true);
+            runCaracal, engCaracal, SecurityCenterBronzeId, CaracalId, ETier.Bronze, expectedFree: true);
         int caracalTagsBefore = shelfCaracal.CoreCard!.GetAllTags().Count();
         Assert.Null(engCaracal.Handle(new SelectItemCommand
         {
@@ -361,10 +359,10 @@ public sealed class ChestAndAcquisitionFixesTests
         }).Error);
         Assert.Equal(caracalTagsBefore + 2, shelfCaracal.CoreCard.GetAllTags().Count());
 
-        // 4. 藏宝箱拿 Lightbulb -> 生成 1 件小型 Tech 物品
+        // 4. 免费青铜遭遇拿 Lightbulb -> 生成 1 件小型 Tech 物品
         var (runBulb, engBulb) = CreateStartedEngine(EHero.Dooley, seed: 9204);
         var shelfBulb = EnterEncounterWithCustomShelfCard(
-            runBulb, engBulb, TreasureChestBronzeId, LightbulbId, ETier.Bronze, expectedFree: true);
+            runBulb, engBulb, SecurityCenterBronzeId, LightbulbId, ETier.Bronze, expectedFree: true);
         Assert.Null(engBulb.Handle(new SelectItemCommand
         {
             InstanceId = new InstanceId(shelfBulb.InstanceId),
@@ -408,12 +406,12 @@ public sealed class ChestAndAcquisitionFixesTests
         var goldTruffle = Assert.Single(freeFuseTruffles);
         Assert.Equal(ETier.Gold, goldTruffle.Tier);
 
-        // 2. 免费藏宝箱二合一融合 Lightbulb（纯 TTriggerOnCardPurchased(Self)，不含 TTriggerOnCardUpgraded）：
+        // 2. 免费青铜遭遇二合一融合 Lightbulb（纯 TTriggerOnCardPurchased(Self)，不含 TTriggerOnCardUpgraded）：
         //    必须恰好产出 1 件小型 Tech 物品（不被 isFree 吞掉）
         var (runBulbFuse, engBulbFuse) = CreateStartedEngine(EHero.Dooley, seed: 9302);
         var ownedBulb = AddOwnedItem(runBulbFuse, LightbulbId, EInventorySection.Hand, slot: 0, tier: ETier.Bronze);
         var shelfBulb = EnterEncounterWithCustomShelfCard(
-            runBulbFuse, engBulbFuse, TreasureChestBronzeId, LightbulbId, ETier.Bronze, expectedFree: true);
+            runBulbFuse, engBulbFuse, SecurityCenterBronzeId, LightbulbId, ETier.Bronze, expectedFree: true);
 
         var bulbFuseOut = engBulbFuse.Handle(new SelectItemCommand { InstanceId = new InstanceId(shelfBulb.InstanceId) });
         Assert.Null(bulbFuseOut.Error);
@@ -506,12 +504,5 @@ public sealed class ChestAndAcquisitionFixesTests
         var cookieBatch = OutOfCombatController.OnItemPurchased(pNest, cookie, repo, new Random(9403), isFree: true);
         Assert.Contains(cookie, cookieBatch.EnchantedCards);
         Assert.False(string.IsNullOrEmpty(cookie.Enchantment));
-
-        // 4. Tiny World Ticket 免费拿取后 ExclusionSet 正常加入 Grand Opening
-        var pTicket = new PlayerState("p_tkt", "Tkt", HeroNames.Pygmalien, 500, 10, 50, 10) { Day = 5, Hour = 2 };
-        var ticket = new CardInstance(repo.GetCard(TinyWorldTicketId)!, CardTier.Legendary, instanceId: "iso_ticket");
-        Assert.True(pTicket.Stash.TryPlaceOrShift(ticket, 0));
-        OutOfCombatController.OnItemPurchased(pTicket, ticket, repo, new Random(9404), isFree: true);
-        Assert.Contains(GrandOpeningEncounterId, pTicket.ExclusionSet, StringComparer.OrdinalIgnoreCase);
     }
 }

@@ -1102,12 +1102,47 @@ public sealed class ServerModHost
         return Math.Abs(core.GetAttribute(attrName)) > 1e-9;
     }
 
-    private static string FormatGraftAttrValue(string attrName, double rawVal)
+    private static string FormatGraftAttrValue(string attrName, double rawVal, bool forceDuration = false)
     {
-        bool isDur = GraftDurationAttrNames.Contains(attrName);
+        bool isDur = forceDuration || GraftDurationAttrNames.Contains(attrName);
         double disp = isDur && Math.Abs(rawVal) >= 100.0 ? rawVal / 1000.0 : rawVal;
         double rounded = Math.Round(disp, isDur ? 2 : 1);
         return rounded.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    private static bool LooksLikeDurationPlaceholderInTooltip(string line, Match match, string attrName, CardInstance donorProbe)
+    {
+        if (GraftDurationAttrNames.Contains(attrName)) return true;
+        int end = match.Index + match.Length;
+        if (end < line.Length)
+        {
+            string tail = line.Substring(end, Math.Min(12, line.Length - end)).TrimStart();
+            if (tail.StartsWith("秒", StringComparison.Ordinal)
+                || tail.StartsWith("second", StringComparison.OrdinalIgnoreCase)
+                || (tail.StartsWith("s", StringComparison.OrdinalIgnoreCase)
+                    && (tail.Length == 1 || !char.IsLetter(tail[1]))))
+            {
+                return true;
+            }
+        }
+        // 兜底检查供体 Auras 是否直接用该 Custom_* 修改毫秒时长属性（如 Tree Club 的 FlatCooldownReduction）
+        if (attrName.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var aura in donorProbe.ActiveAuras)
+            {
+                string? targetAttr = aura.Action?.AttributeType;
+                string? refAttr = aura.Action?.GetValueNode(GameDatabaseLoader.JsonOptions)?.AttributeType
+                    ?? aura.Action?.ReferenceValue?.AttributeType;
+                if (!string.IsNullOrEmpty(targetAttr)
+                    && (GraftDurationAttrNames.Contains(targetAttr)
+                        || string.Equals(targetAttr, "FlatCooldownReduction", StringComparison.OrdinalIgnoreCase))
+                    && string.Equals(refAttr, attrName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void ResolveHostGraftedTooltipLines(
@@ -1171,7 +1206,8 @@ public sealed class ServerModHost
                 if (!double.IsFinite(donorVal)) donorVal = 0.0;
                 if (!isCustomAttr && !tierAttrMap.ContainsKey(attrName))
                     tierAttrMap[attrName] = donorVal;
-                return FormatGraftAttrValue(attrName, donorVal);
+                bool forceDur = LooksLikeDurationPlaceholderInTooltip(line, m, attrName, donorProbe);
+                return FormatGraftAttrValue(attrName, donorVal, forceDur);
             });
         }
     }

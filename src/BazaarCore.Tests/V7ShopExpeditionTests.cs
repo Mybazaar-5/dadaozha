@@ -591,18 +591,16 @@ public sealed class V7ShopExpeditionTests
         Assert.Equal(10 + ShopEngine.EmptyFreeDealFallbackGold, emptyStepRun.PlayerAttributes[EPlayerAttributeType.Gold]);
         Assert.True(emptyStepRun.SelectionRules.CanExit);
 
-        // 4c. GuidOnly 白名单：允许有效+zh-CN 的 Fates 选择与 Travel Agent / Expedition，严禁 Never 与无 zh-CN/无效资产卡
+        // 4c. GuidOnly 白名单：允许有效+zh-CN 的 Fates 选择与 Travel Agent / Expedition 门票，严禁 Never 与无 zh-CN/无效资产卡
         const string futuraId = "aef5e7d8-ea0b-4e7e-8f3d-6e7ba492fa10";
-        const string surpriseMeId = "32dd98de-811c-45bc-98ab-9e416ccefba7";
-        const string browseTicketsId = "cb0fd755-c9d9-4e2b-9096-de13c3773d30"; // B049: Browse All Tickets 已补齐汉化并纳入白名单
         const string swoleNeverId = "c08396cd-ffc6-4b3f-86f8-18c053bee76f";    // Spawnable=Never
 
         Assert.True(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(futuraId));
-        Assert.True(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(surpriseMeId));
         Assert.True(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(CardPool.TravelAgentEncounterId));
         Assert.True(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(CardPool.JungleExpeditionTicketId));
+        Assert.True(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(CardPool.CrashSiteExpeditionTicketId));
+        Assert.True(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(CardPool.TinyWorldExpeditionTicketId));
         Assert.True(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(CardPool.JungleExpeditionRoomId));
-        Assert.True(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(browseTicketsId));
         Assert.False(SpawnQueryEngine.IsExplicitlyAllowedGuidOnlyId(swoleNeverId));
 
         // Futura (Fates) 的真实 SelectionContext 应成功发出其全部 3 个子 EncounterStep
@@ -623,7 +621,7 @@ public sealed class V7ShopExpeditionTests
         {
             Type = "TSpawnContextQuery",
             SelectionMethod = "Sequential",
-            Limit = new RuleNode { Type = "TFixedValue", RawValueNode = JsonNumber(5) },
+            Limit = new RuleNode { Type = "TFixedValue", RawValueNode = JsonNumber(6) },
             Groups =
             [
                 new RuleNode
@@ -634,20 +632,21 @@ public sealed class V7ShopExpeditionTests
                         new RuleNode
                         {
                             Type = "TSpawnFilterIdList",
-                            Ids = [surpriseMeId, CardPool.JungleExpeditionTicketId, browseTicketsId, unallowedGuidOnlyId, swoleNeverId],
+                            Ids = [CardPool.TravelAgentEncounterId, CardPool.JungleExpeditionTicketId, CardPool.CrashSiteExpeditionTicketId, CardPool.TinyWorldExpeditionTicketId, unallowedGuidOnlyId, swoleNeverId],
                         },
                     ],
                     SelectionMethod = "Sequential",
-                    Limit = new RuleNode { Type = "TFixedValue", RawValueNode = JsonNumber(5) },
+                    Limit = new RuleNode { Type = "TFixedValue", RawValueNode = JsonNumber(6) },
                 },
             ],
         };
 
         var spawnedGuidOnly = SpawnQueryEngine.SpawnCards(mixedQuery, qCtx, validAssetIds: validAssets);
         var spawnedIds = spawnedGuidOnly.Select(c => c.Template.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        Assert.Contains(surpriseMeId, spawnedIds);
+        Assert.Contains(CardPool.TravelAgentEncounterId, spawnedIds);
         Assert.Contains(CardPool.JungleExpeditionTicketId, spawnedIds);
-        Assert.Contains(browseTicketsId, spawnedIds);
+        Assert.Contains(CardPool.CrashSiteExpeditionTicketId, spawnedIds);
+        Assert.Contains(CardPool.TinyWorldExpeditionTicketId, spawnedIds);
         Assert.DoesNotContain(unallowedGuidOnlyId, spawnedIds);
         Assert.DoesNotContain(swoleNeverId, spawnedIds);
     }

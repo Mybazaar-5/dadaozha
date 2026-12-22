@@ -60,7 +60,7 @@ public sealed class OfficialPatch20_2EncounterParityTests
     {
         var pool = Fx.Value.Pool;
 
-        // 1. 全部 17 个核心封闭天数窗（既有最早天、又有截止天）
+        // 1. 全部 16 个核心封闭天数窗（既有最早天、又有截止天；S21 已移除 Grand Opening）
         (string Name, int[] AllowedSampleDays, int[] ForbiddenSampleDays)[] closedWindows =
         [
             ("Borrow (Day 1-2)",          [1, 2],       [3, 4, 6]),
@@ -79,7 +79,6 @@ public sealed class OfficialPatch20_2EncounterParityTests
             ("The Docks",                 [4, 5, 7],    [1, 3, 8, 10]),
             ("Mountain Pass",             [4, 6, 7],    [1, 3, 8, 10]),
             ("Sterling",                  [6, 7, 8],    [1, 3, 5, 9, 10]),
-            ("Grand Opening",             [3, 6, 9],    [1, 2, 10]),
         ];
 
         foreach (var (name, allowed, forbidden) in closedWindows)
@@ -593,7 +592,7 @@ public sealed class OfficialPatch20_2EncounterParityTests
             .Where(c => !string.Equals(c.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase)
                      && rightGroupKeys.Contains(OfficialEncounterSchedule.NormalizeKey(c.InternalName)))
             .ToList();
-        Assert.True(rightTemplates.Count >= 7, $"应覆盖 Gunpowder Cache(3)+Moonlit Meadow(4)，实际={rightTemplates.Count}");
+        Assert.True(rightTemplates.Count >= 6, $"应覆盖 Gunpowder Cache(3)+Moonlit Meadow(3)，实际={rightTemplates.Count}");
         foreach (var tpl in rightTemplates)
         {
             Assert.Equal(EOfficialEncounterSlot.RightFreeItem, OfficialEncounterSchedule.ClassifySlot(tpl, isMerchantFallback: false));
@@ -692,7 +691,6 @@ public sealed class OfficialPatch20_2EncounterParityTests
                 !string.Equals(c.SpawningEligibility, "Never", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(c.InternalName, name, StringComparison.OrdinalIgnoreCase));
 
-        var mmBronze = FindExact("Moonlit Meadow (Bronze)");
         var mmSilver = FindExact("Moonlit Meadow (Silver)");
         var mmGold = FindExact("Moonlit Meadow (Gold)");
         var mmDiamond = FindExact("Moonlit Meadow (Diamond)");
@@ -701,12 +699,7 @@ public sealed class OfficialPatch20_2EncounterParityTests
         var gcGold = FindExact("Gunpowder Cache (Gold)");
         var gcDiamond = FindExact("Gunpowder Cache (Diamond)");
 
-        // 1) 严格分阶天数窗断言
-        Assert.True(ShopEngine.IsWithinOfficialDayWindow(mmBronze, 1, 1, HeroNames.Mak));
-        Assert.True(ShopEngine.IsWithinOfficialDayWindow(mmBronze, 2, 1, HeroNames.Mak));
-        foreach (int d in new[] { 3, 4, 5, 6, 8, 10 })
-            Assert.False(ShopEngine.IsWithinOfficialDayWindow(mmBronze, d, 1, HeroNames.Mak), $"Moonlit Meadow (Bronze) 在 Day {d} 绝不允许入窗");
-
+        // 1) 严格分阶天数窗断言（S21 已移除 Moonlit Meadow (Bronze)）
         Assert.True(ShopEngine.IsWithinOfficialDayWindow(mmSilver, 1, 1, HeroNames.Mak));
         Assert.True(ShopEngine.IsWithinOfficialDayWindow(mmSilver, 5, 1, HeroNames.Mak));
         Assert.False(ShopEngine.IsWithinOfficialDayWindow(mmSilver, 6, 1, HeroNames.Mak));

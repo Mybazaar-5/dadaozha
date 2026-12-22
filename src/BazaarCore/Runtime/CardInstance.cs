@@ -2073,9 +2073,18 @@ public sealed class CardInstance
         {
             foreach (var (gk, gv) in graftBonuses)
             {
-                if (string.IsNullOrWhiteSpace(gk) || !double.IsFinite(gv) || Math.Abs(gv) < 1e-9)
+                if (string.IsNullOrWhiteSpace(gk) || !double.IsFinite(gv))
                     continue;
+                bool isZero = Math.Abs(gv) < 1e-9;
                 bool hasExisting = BaseAttributes.TryGetValue(gk, out double existingBase);
+                // #6288 根治：供体自带 0 值输出属性键（如小火龙 BurnApplyAmount=0）必须保留在 BaseAttributes，
+                // 否则 HasNonAuraAttribute 返回 false，导致火附魔健身房等全盘增益光环静默跳过该缝合卡。
+                if (isZero)
+                {
+                    if (IsOutputMagnitudeAttribute(gk) && !hasExisting)
+                        BaseAttributes[gk] = 0.0;
+                    continue;
+                }
                 if (gk.Equals("Multicast", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(Template.Type, "Item", StringComparison.OrdinalIgnoreCase)
                     && !hasExisting
@@ -2241,8 +2250,24 @@ public sealed class CardInstance
             if (string.IsNullOrWhiteSpace(attrKey)
                 || GraftExcludedAttributes.Contains(attrKey)
                 || attrKey.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase)
-                || !double.IsFinite(attrVal)
-                || Math.Abs(attrVal) < 1e-9)
+                || !double.IsFinite(attrVal))
+                continue;
+
+            bool isOutputAttr = IsOutputMagnitudeAttribute(attrKey);
+            if (Math.Abs(attrVal) < 1e-9)
+            {
+                // #6288 根治：保留供体声明的 0 值输出属性键（影响全库 169 张含 0 值输出属性的供体卡，如 Dragon Whelp 的 BurnApplyAmount=0）
+                if (isOutputAttr)
+                    data.GraftedAttrBonuses.TryAdd(attrKey, 0.0);
+                continue;
+            }
+
+            // #6417 根治：部分供体（如 Private Hot Springs 半血全场冻结被动）带有 FreezeTargets=20 等“全场哨兵值”，
+            // 若直接累加到宿主的单次触发目标数（如 Freezer 的 FreezeTargets=1~2）会导致每次普攻冻结 22 件物品失真；
+            // 对 *Targets 属性，若供体值为 >=10 的全场哨兵且宿主自身已有正目标数，跳过叠加（不污染宿主常规目标数）。
+            if (attrKey.EndsWith("Targets", StringComparison.OrdinalIgnoreCase)
+                && attrVal >= 10.0
+                && GetAttribute(attrKey) > 0.0)
                 continue;
 
             double scaled = Math.Abs(attrScale - 1.0) < 1e-9
@@ -2250,6 +2275,8 @@ public sealed class CardInstance
                 : (Math.Abs(attrVal) >= 1.0 ? Math.Round(attrVal * attrScale) : Math.Round(attrVal * attrScale, 3));
             if (Math.Abs(scaled) >= 1e-9)
                 data.GraftedAttrBonuses[attrKey] = data.GraftedAttrBonuses.GetValueOrDefault(attrKey, 0.0) + scaled;
+            else if (isOutputAttr)
+                data.GraftedAttrBonuses.TryAdd(attrKey, 0.0);
         }
 
         // 4. 克隆并重映射供体主/被动能力与光环（强加单场熔断上限防 A↔B 自充能死循环）

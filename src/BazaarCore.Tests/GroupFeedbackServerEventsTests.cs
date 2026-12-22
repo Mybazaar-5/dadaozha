@@ -30,6 +30,7 @@ public sealed class GroupFeedbackServerEventsTests
 {
     private const string QuixelMerchantId = "323e2c05-f077-4774-84a5-9e89d8d1c9b9"; // Silver Always Merchant, StartingCost=3, CostIncrease=0
     private const string PipLevelUpId = "e2fc8bd4-b97d-485b-8bb6-5c966d336c4a";     // Pip (Level Up), EventEncounter
+    private const string PipEnchantedItemRewardId = "8f0ee98c-3d74-4879-ae38-ae6498cd6f0d"; // S21 Lv2 Pip - Enchanted Item Reward, EncounterStep
 
     private static SharedGameDataFixture.SharedGameDataSnapshot Fx => SharedGameDataFixture.Shared;
 
@@ -625,21 +626,54 @@ public sealed class GroupFeedbackServerEventsTests
         Assert.Null(run.ActiveEncounterCardInstanceId);
         Assert.NotEmpty(run.SelectionSet);
 
-        // 3. 在 Lv2 升级中优先点选 EventEncounter 类型的 Pip (Level Up)，验证 InterruptStateExited 与 SocketsUnlocked 均严格早于 StateTransitioned
+        // 3. S21 Lv2 下发 3 个含 TActionGameDealCards 的 EncounterStep（如 Pip - Enchanted Item Reward / Package），
+        //    先点选步骤展开子货架，再从子货架选卡或退出 LevelUp，验证离开 LevelUp 帧中 InterruptStateExited 与 SocketsUnlocked 均严格早于 StateTransitioned
         string? pipInstId = run.SelectionSet.FirstOrDefault(id =>
-            string.Equals(RunState.ResolveCoreTemplateId(run.Cards[id]), PipLevelUpId, StringComparison.OrdinalIgnoreCase));
+            string.Equals(RunState.ResolveCoreTemplateId(run.Cards[id]), PipEnchantedItemRewardId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(RunState.ResolveCoreTemplateId(run.Cards[id]), PipLevelUpId, StringComparison.OrdinalIgnoreCase));
         string pickLvlId = pipInstId ?? run.SelectionSet[0];
         var pickLvlEntry = run.Cards[pickLvlId];
         var lvlStateBefore = run.State;
         INetCommand pickLvlCmd = pickLvlEntry.Type switch
         {
-            ECardType.Item => new SelectItemCommand { InstanceId = new InstanceId(pickLvlId) },
+            ECardType.Item => new SelectItemCommand { InstanceId = new InstanceId(pickLvlId), Section = EInventorySection.Hand },
             ECardType.Skill => new SelectSkillCommand { InstanceId = new InstanceId(pickLvlId) },
             _ => new SelectEncounterCommand { InstanceId = new InstanceId(pickLvlId) },
         };
 
         var pickLvlOut = engine.Handle(pickLvlCmd);
         Assert.Null(pickLvlOut.Error);
+
+        // 若选中的 S21 Lv2 步骤（含 TActionGameDealCards）在 LevelUp 原地展开子货架，继续选取子货架卡或退出以触发真正的 LevelUp 退出帧
+        if (run.State == ERunState.LevelUp)
+        {
+            lvlStateBefore = run.State;
+            if (run.SelectionSet.Count > 0)
+            {
+                string subId = run.SelectionSet[0];
+                var subEntry = run.Cards[subId];
+                pickLvlCmd = subEntry.Type switch
+                {
+                    ECardType.Item => new SelectItemCommand { InstanceId = new InstanceId(subId), Section = EInventorySection.Hand },
+                    ECardType.Skill => new SelectSkillCommand { InstanceId = new InstanceId(subId) },
+                    _ => new SelectEncounterCommand { InstanceId = new InstanceId(subId) },
+                };
+            }
+            else
+            {
+                pickLvlCmd = new ExitCurrentStateCommand();
+            }
+            pickLvlOut = engine.Handle(pickLvlCmd);
+            Assert.Null(pickLvlOut.Error);
+
+            if (run.State == ERunState.LevelUp)
+            {
+                lvlStateBefore = run.State;
+                pickLvlCmd = new ExitCurrentStateCommand();
+                pickLvlOut = engine.Handle(pickLvlCmd);
+                Assert.Null(pickLvlOut.Error);
+            }
+        }
 
         var lvlExitEvents = pickLvlOut.SecondaryGameSimEvents ?? pickLvlOut.Events;
         int stateIdx = lvlExitEvents.FindIndex(e => e is GameSimEventStateTransitioned);

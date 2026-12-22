@@ -2685,6 +2685,13 @@ public static class CombatSimulator
                     if (mechanicRuntime != null)
                         mechanicRuntime.ReplaceCard(owner, oldCard, newCard);
                     FlushDirtyAurasIfNeeded();
+                },
+                // #6327 根治：将 TActionCardDestroy / TActionCardDisable 战内摧毁（含自毁）统一路由至海克斯运行时（涅槃修复/残骸回收）
+                OnCardDestroyed = (cardOwner, destroyedCard) =>
+                {
+                    CancelPendingMulticasts(destroyedCard);
+                    hexRuntime?.OnCardDestroyed(cardOwner, destroyedCard, timeMs);
+                    auraDirty = true;
                 }
             };
         }
@@ -3194,13 +3201,13 @@ public static class CombatSimulator
                             }
                             if (!suppressNormalDestroyTriggers)
                             {
+                                hexRuntime?.OnCardDestroyed(targetOwner, targetCard, timeMs);
                                 if (changeKind.Equals("Disable", StringComparison.OrdinalIgnoreCase))
                                 {
                                     DispatchEvent("TTriggerOnCardDisabled", targetOwner, srcCard, targetCard, targetOwner);
                                 }
                                 else
                                 {
-                                    hexRuntime?.OnCardDestroyed(targetOwner, targetCard, timeMs);
                                     DispatchEvent("TTriggerOnCardDestroyed", targetOwner, srcCard, targetCard, targetOwner);
                                 }
                                 DispatchEvent("TTriggerOnCardPerformedDestruction", srcOwner, srcCard, targetCard, targetOwner);
@@ -5167,7 +5174,11 @@ public static class CombatSimulator
             }
 
             // 5a-hex. H4 战中海克斯周期结算（清心吐纳 / 失重编队 / 瘟疫蔓延 / 绝境回春 / 涅槃修复 / 炼金永续）
-            hexRuntime?.OnTick(timeMs, rng);
+            hexRuntime?.OnTick(timeMs, rng, (revOwner, revCard) =>
+            {
+                triggerIndexDirty = true;
+                DispatchEvent("TTriggerOnCardRepaired", revOwner, null, revCard, revOwner);
+            });
 
             // 5b. 突变词条：冰霜荒原（每 PeriodicFreezeIntervalMs 随机冻结双方各 1 件未冻结物品）
             if (timeMs >= nextPeriodicFreezeMs && nextPeriodicFreezeMs != int.MaxValue)

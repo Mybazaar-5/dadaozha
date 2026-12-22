@@ -1810,8 +1810,6 @@ public static class OfficialStartingEventCatalog
 
     public const string PartnerPortalId = "partner_portal";
     public const string PartnerPortalCardId = "d16c204b-33d5-41d8-9621-67b240cd1fd5";
-    public const string BjornGiftExchangeId = "bjorn_gift_exchange";
-    public const string BjornGiftExchangeCardId = "a64974ac-1250-41fe-aada-508b22c93ac4";
     public const string UndergroundResistanceId = "underground_resistance";
     public const string UndergroundResistanceSkillCardId = "254017cc-e3b9-486e-9276-850867ceba6b";
     public const string AnnexianSabotageId = "annexian_sabotage";
@@ -1819,10 +1817,8 @@ public static class OfficialStartingEventCatalog
     public const string StarterSkillChoiceId = "starter_skill_choice";
     public const string TravelAgentId = "travel_agent";
     public const string TravelAgentCardId = "002d8f6d-0e36-4921-89ed-3f0f28682d7b";
-    public const string GrandOpeningId = "grand_opening";
-    public const string GrandOpeningCardId = "39e4aeb6-06f8-45af-a5d1-7e0ca01bd194";
     public const string TrophyHuntId = "trophy_hunt";
-    public const string TrophyHuntCardId = "9ddb3457-d4a5-45ec-913e-ae52fce9cb22";
+    public const string TrophyHuntCardId = "58e800bd-a2ae-4135-a8c3-2eca839c17d2";
     public const string WishingFountainId = "wishing_fountain";
     public const string WishingFountainCardId = "3212ade4-8e23-49cd-b9b5-f729280ba0b5";
     public const string MysteryBoxId = "mystery_box";
@@ -1836,15 +1832,12 @@ public static class OfficialStartingEventCatalog
     public const string BazaarConId = "bazaarcon";
     public const string BazaarConCardId = "6e840bf1-1cda-4c20-9c6b-44b4523c31a1";
 
-    /// <summary>全部 14 项可自由勾选保底的官方活动与稀有奇遇（中后期奇遇按原版起始天 0 耗时保底必刷）。</summary>
+    /// <summary>全部 12 项可自由勾选保底的官方活动与稀有奇遇（中后期奇遇按原版起始天 0 耗时保底必刷；S21 已淘汰 BjornGiftExchange 与 GrandOpening）。</summary>
     public static IReadOnlyList<OfficialStartingEventMetadata> All { get; } =
     [
         new(PartnerPortalId, PartnerPortalCardId, "搭档传送门", "Partner Portal",
             "开局免费选择一位跨英雄搭档技能，常规商店将持续混入该搭档英雄的专属物品，并解锁对应 Forja 跨界祭坛（支持开启多搭档杂交）",
             "seasonal", "官方赛季活动", "portal", true, "encounter", TriggerDay: 1),
-        new(BjornGiftExchangeId, BjornGiftExchangeCardId, "比约恩的礼物交换", "Bjorn's Gift Exchange",
-            "官方节日限定活动：开局进入比约恩的礼物台，免费挑选或交换一件节日惊喜礼盒与稀有奖励",
-            "seasonal", "官方赛季活动", "gift", true, "encounter", TriggerDay: 1),
         new(UndergroundResistanceId, UndergroundResistanceSkillCardId, "地下反抗军（快递包裹）", "Underground Resistance",
             "官方赛季活动技能：开局直接装备「地下反抗军」，并随机获赠 1 份当前英雄可交付的商人快递包裹",
             "seasonal", "官方赛季活动", "package", true, "skill", TriggerDay: 1),
@@ -1855,13 +1848,10 @@ public static class OfficialStartingEventCatalog
             "官方经典开局体验：进入第 1 天第 1 小时前额外进行一次免费本职业起始技能三选一（可与其他官方活动自由叠加）",
             "opening", "经典开局事件", "skill", true, "starter_skills", TriggerDay: 1),
         new(TravelAgentId, TravelAgentCardId, "旅行社（远征门票商）", "The Travel Agent",
-            "第 2 天开始时 0 耗时保底必刷：6 金随机抽取或 12 金自选购买三大远征门票（第 6 / 9 / 10 天启用）",
+            "第 2 天开始时 0 耗时保底必刷：直接出售三大远征门票（第 6 / 9 / 10 天启用）",
             "opening", "经典远征事件", "compass", true, "encounter", TriggerDay: 2),
-        new(GrandOpeningId, GrandOpeningCardId, "盛大开业", "Grand Opening",
-            "第 3 天开始时 0 耗时保底必刷：免费获赠 1 张微缩世界探险门票（第 10 天启用，可售 6 金）",
-            "opening", "经典远征事件", "sparkle", true, "encounter", TriggerDay: 3),
         new(TrophyHuntId, TrophyHuntCardId, "战利品狩猎", "Trophy Hunt",
-            "开局直接获赠青铜阶野怪战利品（直入背包，无额外弹窗）",
+            "开局直接获赠野怪战利品（直入背包，无额外弹窗）",
             "opening", "经典开局事件", "trophy", true, "encounter", TriggerDay: 1),
         new(WishingFountainId, WishingFountainCardId, "许愿池", "Wishing Fountain",
             "开局 0 耗时保底必刷：按天数定价，首日可免费或花 2 / 4 金许愿抽取装备、技能或属性祝福",

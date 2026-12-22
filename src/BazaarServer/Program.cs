@@ -592,9 +592,12 @@ public static class BazaarStaticDataPipeline
 {
     private static readonly PathString[] StrippableRoutePrefixes =
     [
+        new PathString("/bz-bazaar-static-data"),
+        new PathString("/bz-static-data"),
         new PathString("/bz-enter"),
         new PathString("/bz-server"),
-        new PathString("/bz-static-data"),
+        new PathString("/bz-api"),
+        new PathString("/bz-game"),
     ];
 
     private static readonly ConcurrentDictionary<string, (long LastWriteUtcTicks, long Length, string ETag)> FileSha256EtagCache =

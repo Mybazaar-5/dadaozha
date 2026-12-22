@@ -74,6 +74,8 @@ public sealed class QuickLaunchPage : UserControl
     private readonly GoldButton _btnAutoLocate;
     private readonly GoldButton _btnBrowseGame;
     private readonly GoldButton _btnOpenGame;
+    private readonly GoldButton _btnDecoupleStandalone;
+    private readonly GoldButton _btnImportBasePack;
 
     private readonly GoldTextBox _txtPlayerName;
     private readonly GoldToggleChip _chkAutoSync;
@@ -105,6 +107,8 @@ public sealed class QuickLaunchPage : UserControl
     public event Action? AutoLocateRequested;
     public event Action? BrowseGameDirRequested;
     public event Action? OpenGameDirRequested;
+    public event Action? DecoupleOrSyncStandaloneRequested;
+    public event Action? ImportStandaloneZipRequested;
     public event Action<ServerMode>? ServerModeChanged;
     public event Action? ProbeRefreshRequested;
     public event Action? SavePlayerAndConfigRequested;
@@ -209,7 +213,7 @@ public sealed class QuickLaunchPage : UserControl
         _pillHeroNet.SetState(PillTone.Neutral, "正在探测节点...", showDot: true);
 
         _pillPtrHint = new StatusPill { Height = 26, Margin = new Padding(0, 1, 0, 2) };
-        _pillPtrHint.SetState(PillTone.Amber, "PTR 测试服分支", showDot: false, icon: HubIconKind.Warning);
+        _pillPtrHint.SetState(PillTone.Blue, "21.x 独立分轨", showDot: false, icon: HubIconKind.Shield);
 
         pillsFlow.Controls.Add(_pillHeroMode);
         pillsFlow.Controls.Add(_pillHeroNet);
@@ -577,7 +581,7 @@ public sealed class QuickLaunchPage : UserControl
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 4,
+            RowCount = 5,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
@@ -585,6 +589,7 @@ public sealed class QuickLaunchPage : UserControl
         gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         gameLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var gameHeader = new TableLayoutPanel
@@ -687,6 +692,46 @@ public sealed class QuickLaunchPage : UserControl
         gameBtnRow.Controls.Add(_btnBrowseGame, 1, 0);
         gameBtnRow.Controls.Add(_btnOpenGame, 2, 0);
         gameLayout.Controls.Add(gameBtnRow, 0, 3);
+
+        var standaloneBtnRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 6, 0, 0)
+        };
+        standaloneBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
+        standaloneBtnRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
+        standaloneBtnRow.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        _btnDecoupleStandalone = new GoldButton
+        {
+            Text = "创建独立客户端",
+            Variant = GoldButtonVariant.OutlineGold,
+            Icon = HubIconKind.Shield,
+            Dock = DockStyle.Fill,
+            LogicalMinHeight = 36,
+            Margin = new Padding(0, 1, 6, 1)
+        };
+        _btnDecoupleStandalone.Click += (_, _) => DecoupleOrSyncStandaloneRequested?.Invoke();
+
+        _btnImportBasePack = new GoldButton
+        {
+            Text = "导入独立包 (.zip)",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Download,
+            Dock = DockStyle.Fill,
+            LogicalMinHeight = 36,
+            Margin = new Padding(0, 1, 0, 1)
+        };
+        _btnImportBasePack.Click += (_, _) => ImportStandaloneZipRequested?.Invoke();
+
+        standaloneBtnRow.Controls.Add(_btnDecoupleStandalone, 0, 0);
+        standaloneBtnRow.Controls.Add(_btnImportBasePack, 1, 0);
+        gameLayout.Controls.Add(standaloneBtnRow, 0, 4);
         gameCard.Controls.Add(gameLayout);
 
         // 3B. 右卡：玩家身份与启动选项
@@ -1113,6 +1158,7 @@ public sealed class QuickLaunchPage : UserControl
 
             _lblGameStatus.MinimumSize = new Size(0, m.GameStatusMinHeight);
             ApplyRowButtonHeight(m.GameBtnRowHeight, _btnAutoLocate, _btnBrowseGame, _btnOpenGame);
+            ApplyRowButtonHeight(m.GameBtnRowHeight, _btnDecoupleStandalone, _btnImportBasePack);
 
             // 3. 2×2 胶囊开关
             foreach (GoldToggleChip chip in new[] { _chkAutoSync, _chkAcceptServerMods, _chkBypassSteam, _chkUnlockAll })
@@ -1219,14 +1265,32 @@ public sealed class QuickLaunchPage : UserControl
         if (info == null || string.IsNullOrWhiteSpace(info.GameDirectory))
         {
             _txtGameDir.Text = string.Empty;
-            _lblGameStatus.Text = "未自动检测到《The Bazaar》安装目录，请点击下方「选择目录」手动指定。";
+            _lblGameStatus.Text = "未检测到游戏目录，请点击「创建独立客户端」、「导入独立包」或「选择目录」。";
             _lblGameStatus.ForeColor = HubTheme.StatusYellow;
             _pillGameBadge.SetState(PillTone.Amber, "未定位", showDot: true);
+            _pillPtrHint.SetState(PillTone.Amber, "建议创建独立客户端", showDot: false, icon: HubIconKind.Shield);
+            _btnDecoupleStandalone.Text = "创建独立客户端";
             return;
         }
 
         _txtGameDir.Text = info.GameDirectory;
         _lblGameStatus.Text = $"{info.BuildSummaryText()}（来源：{info.SourceHint}）";
+
+        if (info.IsIsolatedStandalone)
+        {
+            _pillPtrHint.SetState(PillTone.Green, "独立客户端 · 已隔离更新", showDot: false, icon: HubIconKind.Shield);
+            _btnDecoupleStandalone.Text = "同步官方新版本";
+        }
+        else if (info.IsSteamManagedDirectory)
+        {
+            _pillPtrHint.SetState(PillTone.Amber, "Steam 目录 · 建议分轨", showDot: false, icon: HubIconKind.Warning);
+            _btnDecoupleStandalone.Text = "一键创建独立客户端";
+        }
+        else
+        {
+            _pillPtrHint.SetState(PillTone.Blue, "21.x 本地客户端", showDot: false, icon: HubIconKind.Shield);
+            _btnDecoupleStandalone.Text = "同步官方新版本";
+        }
 
         if (!info.IsValidGameInstall)
         {

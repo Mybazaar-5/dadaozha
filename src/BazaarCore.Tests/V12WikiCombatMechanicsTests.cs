@@ -890,10 +890,10 @@ public sealed class V12WikiCombatMechanicsTests
         var f950 = res.Timeline.First(t => t.TimeMs == 950);
         Assert.True(f950.P1Enraged);
         var wFrame = f950.Cards.First(c => c.InstanceId == weapon.InstanceId);
-        // Enraged 清零己方全场 Slow/Freeze 且全场武器 CD -10% (4000 -> 3600)
+        // S21 Base Rage Effect 清零己方全场 Slow/Freeze（移除了旧版 -10% CDR 光环，CD 保持 4000ms）
         Assert.Equal(0, wFrame.SlowMs);
         Assert.Equal(0, wFrame.FreezeMs);
-        Assert.Equal(3600, wFrame.CooldownMaxMs);
+        Assert.Equal(4000, wFrame.CooldownMaxMs);
     }
 
     [Fact]
@@ -1042,7 +1042,7 @@ public sealed class V12WikiCombatMechanicsTests
 
         var leftSmall = CreateRealCard("d66bcc8c-a817-4b0c-bda1-eb13b28acb2b", CardTier.Bronze); // Claws (Small, slot 0)
         var printer = CreateRealCard("723880db-8a97-4833-a9a1-80c75cde4c17", CardTier.Diamond);  // 3D Printer (Large, slots 1..3, CD=5000)
-        var hacksaw = CreateRealCard("d50bb808-14f8-4554-950d-d0630899ba85", CardTier.Gold);     // Hacksaw (Medium, slots 4..5, CD=8000)
+        var hacksaw = CreateRealCard("d50bb808-14f8-4554-950d-d0630899ba85", CardTier.Gold);     // Hacksaw (Medium, slots 4..5, S21 Gold CD=6000)
         Assert.True(p1c.Hand.TryPlaceOrShift(leftSmall, 0));
         Assert.True(p1c.Hand.TryPlaceOrShift(printer, 1));
         Assert.True(p1c.Hand.TryPlaceOrShift(hacksaw, 4));
@@ -1061,8 +1061,8 @@ public sealed class V12WikiCombatMechanicsTests
         // 原始 printer 已不在战中序列，而多了 3 张临时小卡（与 leftSmall 合计 P1 场上 5 张：1 Claws + 3 临时 Claws + 1 Hacksaw = 5）
         Assert.DoesNotContain(f5000.Cards, c => c.InstanceId == printer.InstanceId);
 
-        // 验证 Hacksaw 于 t=7950 将 enemyMed (2格) 变成 2 张 Small 卡（enemyLeg 为 Legendary 豁免，被变形卡属 p2c 故查 TargetPlayerId）
-        var p2Trans = resC.Events.Where(e => e.Type == CombatEventType.CardTransformed && e.TargetPlayerId == p2c.PlayerId && e.TimeMs == 7950).ToList();
+        // 验证 Hacksaw（S21 Gold CD=6000ms）于 t=5950 将 enemyMed (2格) 变成 2 张 Small 卡（enemyLeg 为 Legendary 豁免，被变形卡属 p2c 故查 TargetPlayerId）
+        var p2Trans = resC.Events.Where(e => e.Type == CombatEventType.CardTransformed && e.TargetPlayerId == p2c.PlayerId && e.TimeMs == 5950).ToList();
         Assert.Equal(2, p2Trans.Count);
 
         // 战后双方原始手牌完整无损还原！

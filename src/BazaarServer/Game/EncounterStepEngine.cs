@@ -3383,7 +3383,15 @@ public sealed class EncounterStepEngine
         if (bigTarget != null && bigTarget.CoreCard != null)
         {
             var core = bigTarget.CoreCard;
-            core.SizeOverride = core.EffectiveSize == CardSize.Large ? CardSize.Medium : CardSize.Small;
+            // B289 根治：单阶缩小优先走官方 21.0 标准 Tiny 属性，确保镜子/绿幕/Sizeinator 的 Tiny 条件分支与原生 100% 一致
+            if (!core.IsTiny && core.SizeOverride == null)
+            {
+                core.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
+            }
+            else
+            {
+                core.SizeOverride = core.EffectiveSize == CardSize.Large ? CardSize.Medium : CardSize.Small;
+            }
             core.MarkAttributeDirty();
             int prefSlot = bigTarget.Socket.HasValue ? (int)bigTarget.Socket.Value : Math.Clamp(core.StartSlot, 0, 9);
             _run.HandGrid.Remove(core);

@@ -57,6 +57,7 @@ public sealed class MainForm : Form
 
     private HubPresetConfig _preset = HubPresetRegistry.Current;
     private readonly GameLocatorService _locator = new();
+    private readonly StandaloneClientService _standaloneClientService = new();
     private readonly LauncherConfigService _configService = new();
     private readonly ServerProbeService _probeService = new();
     private readonly UpdateSyncService _syncService = new();
@@ -403,14 +404,14 @@ public sealed class MainForm : Form
             Margin = new Padding(0, 1, 8, 1)
         };
         _topPtrPill.SetState(
-            PillTone.Amber,
-            "需使用 Steam 官方测试服（PTR 分支）客户端 · 切换说明",
+            PillTone.Blue,
+            "独立客户端分轨 · 防 Steam 自动更新说明",
             showDot: false,
-            icon: HubIconKind.Warning);
+            icon: HubIconKind.Shield);
         _topPtrPill.Click += (_, _) => ShowPtrNoticeDialog();
         _toolTip.SetToolTip(
             _topPtrPill,
-            "本项目必须配合 Steam 官方测试服（PTR 分支）客户端使用，暂不支持官方正式服最新版。\n在 Steam 库右键《The Bazaar》→ 属性 → 测试版（Betas）中切换至官方测试服（PTR）更新即可。");
+            "已全面适配官方正式版 21.x 并支持独立客户端分轨运行。\n点击查看如何一键创建独立客户端、隔离 Steam 自动更新及后续增量同步官方新内容。");
         topLeftFlow.Controls.Add(_topPtrPill);
 
         // 右侧全局状态胶囊组（节点连通灯 + 游戏路径状态 + 版本号）
@@ -622,6 +623,8 @@ public sealed class MainForm : Form
         _launchPage.AutoLocateRequested += () => LocateGame(forceFullScan: true);
         _launchPage.BrowseGameDirRequested += BrowseGameDirectory;
         _launchPage.OpenGameDirRequested += () => OpenDirectorySafely(_gameInstall?.GameDirectory);
+        _launchPage.DecoupleOrSyncStandaloneRequested += async () => await DecoupleOrSyncStandaloneClientAsync();
+        _launchPage.ImportStandaloneZipRequested += async () => await ImportStandaloneBasePackZipAsync();
         _launchPage.ServerModeChanged += mode =>
         {
             _preferences.SelectedMode = mode;
@@ -715,18 +718,199 @@ public sealed class MainForm : Form
 
     private void ShowPtrNoticeDialog()
     {
+        string trackStatus = _gameInstall?.IsIsolatedStandalone == true
+            ? $"当前状态：已使用独立分轨客户端（{_gameInstall.GameDirectory}），完全不受 Steam 自动更新影响。"
+            : (_gameInstall?.IsSteamManagedDirectory == true
+                ? $"当前状态：正在直接使用 Steam 目录（{_gameInstall.GameDirectory}），强烈建议点击「一键创建独立客户端」进行隔离。"
+                : "当前状态：尚未创建独立分轨客户端，可通过 Steam 一键克隆或导入 PC 独立基础资源包完成部署。");
+
         MessageBox.Show(
             this,
-            "客户端版本要求（必看）：\n\n" +
-            "本自建服与启动器必须配合 Steam 官方测试服（PTR 分支）客户端使用，暂不支持官方正式服最新版。\n\n" +
-            "切换步骤：\n" +
-            "1. 打开 Steam 游戏库，右键《The Bazaar》；\n" +
-            "2. 点击「属性」→ 左侧选择「测试版（Betas）」；\n" +
-            "3. 在参与测试版下拉菜单中切换至官方测试服（PTR）并等待更新完成；\n" +
-            "4. 回到本启动器确认游戏目录与节点后，一键启动即可。",
-            "Steam 官方测试服（PTR 分支）说明",
+            "独立客户端分轨说明（适配官方正式版 21.x）：\n\n" +
+            trackStatus + "\n\n" +
+            "为什么要使用独立客户端？\n" +
+            "1. 官方 Steam 客户端随时可能静默自动更新，直接覆盖原目录易引发版本不匹配或闪退；\n" +
+            "2. 点击「一键创建独立客户端」会将本机 Steam 官方文件复制到启动器旁边的 GameClient 独立目录，并移除 Steam 绑定，后续 Steam 自动更新绝不干扰大盗扎；\n" +
+            "3. 没有安装 Steam 的玩家可直接点击「导入独立包 (.zip)」导入群内分发的 PC 基础资源包，解压即玩；\n" +
+            "4. 未来大盗扎适配官方新赛季内容后，只需再次点击「同步官方新版本」，启动器会自动跳过未变动文件、仅增量更新变更内容，且保留全部本地配置与存档。",
+            "独立客户端分轨说明",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
+    }
+
+    private async Task DecoupleOrSyncStandaloneClientAsync()
+    {
+        if (_isLaunching)
+        {
+            MessageBox.Show(this, "当前正在执行启动或同步任务，请稍候再试。", "操作进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        // 1. 寻找官方源目录（优先本机 Steam 安装目录，否则弹窗让玩家选源目录）
+        string? sourceOfficialDir = null;
+        if (_gameInstall?.IsValidGameInstall == true && _gameInstall.IsSteamManagedDirectory)
+        {
+            sourceOfficialDir = _gameInstall.GameDirectory;
+        }
+        else if (_gameInstall?.StandaloneManifest != null
+            && !string.IsNullOrWhiteSpace(_gameInstall.StandaloneManifest.SyncedFromDirectory)
+            && Directory.Exists(_gameInstall.StandaloneManifest.SyncedFromDirectory)
+            && File.Exists(Path.Combine(_gameInstall.StandaloneManifest.SyncedFromDirectory, "TheBazaar.exe")))
+        {
+            sourceOfficialDir = _gameInstall.StandaloneManifest.SyncedFromDirectory;
+        }
+        else
+        {
+            var allFound = _locator.DiscoverAll();
+            sourceOfficialDir = allFound.FirstOrDefault(x => x.IsValidGameInstall && !x.IsIsolatedStandalone)?.GameDirectory;
+        }
+
+        if (string.IsNullOrWhiteSpace(sourceOfficialDir))
+        {
+            using var srcDlg = new FolderBrowserDialog
+            {
+                Description = "请选择本机官方《The Bazaar》客户端目录（作为独立客户端的同步来源）",
+                UseDescriptionForTitle = true,
+                ShowNewFolderButton = false
+            };
+            if (srcDlg.ShowDialog(this) != DialogResult.OK) return;
+            sourceOfficialDir = srcDlg.SelectedPath;
+        }
+
+        // 2. 确定目标独立目录（若当前已是独立客户端则原地增量同步，否则默认启动器同级 GameClient）
+        string targetDir = _gameInstall?.IsIsolatedStandalone == true && !string.IsNullOrWhiteSpace(_gameInstall.GameDirectory)
+            ? _gameInstall.GameDirectory
+            : StandaloneClientService.ResolveDefaultStandaloneDirectory();
+
+        bool isIncrementalUpdate = StandaloneClientService.TryReadManifest(targetDir, out _);
+        string confirmMsg = isIncrementalUpdate
+            ? $"即将从官方客户端增量同步最新变更到独立目录：\n\n源目录：{sourceOfficialDir}\n目标目录：{targetDir}\n\n未变动文件将自动跳过，且完整保留您的本地配置与存档。是否继续？"
+            : $"即将从官方客户端创建一份彻底隔离 Steam 自动更新的独立客户端：\n\n源目录：{sourceOfficialDir}\n独立目录：{targetDir}\n\n不会修改 Steam 原目录，约需 6 GB 磁盘空间。是否开始？";
+
+        if (MessageBox.Show(this, confirmMsg, isIncrementalUpdate ? "同步官方客户端更新" : "一键创建独立客户端",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+        {
+            return;
+        }
+
+        _isLaunching = true;
+        try
+        {
+            AppendLog($"[信息] 开始{(isIncrementalUpdate ? "增量同步" : "创建")}独立客户端：{sourceOfficialDir} -> {targetDir}");
+            var progress = new Progress<(int Percent, string Status)>(p =>
+            {
+                if (!IsClosingOrDisposed)
+                {
+                    _launchPage.SetLaunchBusy(true, p.Status, p.Percent);
+                }
+            });
+
+            var result = await _standaloneClientService.CloneOrSyncFromOfficialAsync(
+                sourceOfficialDir, targetDir, progress, _formCts.Token);
+
+            if (!result.Success)
+            {
+                AppendLog($"[错误] 独立客户端分轨失败：{result.Message}");
+                MessageBox.Show(this, result.Message, "独立客户端操作失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            AppendLog($"[成功] {result.Message}");
+            GameInstallInfo isolatedInfo = _locator.InspectGameDirectory(result.TargetDirectory, "独立分轨客户端");
+            SetGameInstall(isolatedInfo);
+            MessageBox.Show(
+                this,
+                $"{result.Message}\n\n独立目录：{result.TargetDirectory}\n后续点击「启动游戏」将自动使用此独立客户端，不再受 Steam 自动更新影响。",
+                "独立客户端已就绪",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("[信息] 已取消独立客户端同步操作。");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[错误] 独立客户端操作异常：{ex.Message}");
+            MessageBox.Show(this, $"创建/同步独立客户端时发生错误：\n{ex.Message}", "操作失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _isLaunching = false;
+            if (!IsClosingOrDisposed)
+                _launchPage.SetLaunchBusy(false, "准备就绪", 0);
+            RefreshGameInstallSnapshotQuietly();
+        }
+    }
+
+    private async Task ImportStandaloneBasePackZipAsync()
+    {
+        if (_isLaunching)
+        {
+            MessageBox.Show(this, "当前正在执行启动或同步任务，请稍候再试。", "操作进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        using var dlg = new OpenFileDialog
+        {
+            Title = "选择大盗扎 PC 独立基础资源包 (.zip)",
+            Filter = "PC 独立基础资源包 (*.zip)|*.zip|所有文件 (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+        string targetDir = _gameInstall?.IsIsolatedStandalone == true && !string.IsNullOrWhiteSpace(_gameInstall.GameDirectory)
+            ? _gameInstall.GameDirectory
+            : StandaloneClientService.ResolveDefaultStandaloneDirectory();
+
+        _isLaunching = true;
+        try
+        {
+            AppendLog($"[信息] 开始导入 PC 独立基础资源包：{dlg.FileName} -> {targetDir}");
+            var progress = new Progress<(int Percent, string Status)>(p =>
+            {
+                if (!IsClosingOrDisposed)
+                {
+                    _launchPage.SetLaunchBusy(true, p.Status, p.Percent);
+                }
+            });
+
+            var result = await _standaloneClientService.ImportFromBasePackZipAsync(
+                dlg.FileName, targetDir, progress, _formCts.Token);
+
+            if (!result.Success)
+            {
+                AppendLog($"[错误] 导入独立资源包失败：{result.Message}");
+                MessageBox.Show(this, result.Message, "导入失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            AppendLog($"[成功] {result.Message}");
+            GameInstallInfo isolatedInfo = _locator.InspectGameDirectory(result.TargetDirectory, "独立分轨客户端");
+            SetGameInstall(isolatedInfo);
+            MessageBox.Show(
+                this,
+                $"{result.Message}\n\n独立目录：{result.TargetDirectory}\n现在即可直接点击「启动游戏」开始游玩！",
+                "导入完成",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("[信息] 已取消导入独立基础资源包。");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[错误] 导入独立基础资源包异常：{ex.Message}");
+            MessageBox.Show(this, $"导入过程中发生错误：\n{ex.Message}", "导入失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _isLaunching = false;
+            if (!IsClosingOrDisposed)
+                _launchPage.SetLaunchBusy(false, "准备就绪", 0);
+            RefreshGameInstallSnapshotQuietly();
+        }
     }
 
     private void ShowSponsorDialog()
@@ -788,7 +972,7 @@ public sealed class MainForm : Form
         if (IsClosingOrDisposed) return;
         try
         {
-            AppendLog($"[信息] 大盗扎自建服启动器 BazaarHub v{LauncherConstants.HubVersion} 已就绪（需使用 Steam 官方测试服 PTR 分支客户端）。");
+            AppendLog($"[信息] 大盗扎启动器 v{LauncherConstants.HubVersion} 已就绪（适配官方正式版 21.x · 支持独立客户端分轨）。");
             _preferences = _configService.LoadHubPreferences();
             _launchPage.SetAutoSyncCloudSaveChecked(_preferences.AutoSyncCloudSave);
             _perfPage.LoadOptions(_preferences.PerformanceOptions);
@@ -2212,6 +2396,20 @@ public sealed class MainForm : Form
     {
         ServerMode mode = _launchPage.SelectedMode;
         string modeName = FormatModeName(mode);
+
+        // 顶部客户端分轨状态胶囊实时联动
+        if (_gameInstall?.IsIsolatedStandalone == true)
+        {
+            _topPtrPill.SetState(PillTone.Green, "独立客户端 · 已隔离 Steam 更新", showDot: false, icon: HubIconKind.Shield);
+        }
+        else if (_gameInstall?.IsSteamManagedDirectory == true)
+        {
+            _topPtrPill.SetState(PillTone.Amber, "当前使用 Steam 目录 · 建议一键分轨", showDot: false, icon: HubIconKind.Warning);
+        }
+        else
+        {
+            _topPtrPill.SetState(PillTone.Blue, "独立客户端分轨 · 21.x 正式版", showDot: false, icon: HubIconKind.Shield);
+        }
 
         // 侧边栏底部摘要
         _lblSidebarMode.Text = $"模式：{modeName}";

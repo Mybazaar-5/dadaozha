@@ -53,18 +53,18 @@ public sealed class CollectiblesAndClientAuditTests
             .Where(x => string.Equals(x.Type, "hero_skin", StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        Assert.Equal(168, heroSkins.Count);
+        Assert.Equal(184, heroSkins.Count);
 
         var expectedHeroCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Dooley"] = 30,
-            ["Vanessa"] = 30,
-            ["Pygmalien"] = 32,
-            ["Stelle"] = 27,
-            ["Mak"] = 26,
-            ["Jules"] = 18,
-            ["Karnok"] = 4,
-            ["Hero8"] = 1,
+            ["Dooley"] = 31,
+            ["Vanessa"] = 32,
+            ["Pygmalien"] = 34,
+            ["Stelle"] = 28,
+            ["Mak"] = 27,
+            ["Jules"] = 22,
+            ["Karnok"] = 7,
+            ["Hero8"] = 3,
         };
 
         var actualCounts = heroSkins
@@ -103,7 +103,7 @@ public sealed class CollectiblesAndClientAuditTests
                 $"白名单合法皮肤未通过配装槽位校验: {skin.Id} ({skin.InternalName})");
         }
 
-        // 核验 GameData.db 中所有非白名单 hero_skin 仅由 1 款黑名单变身皮肤 + 4 款官方包缺失皮肤构成（零误删）
+        // 核验 GameData.db 中所有非白名单 hero_skin 仅由 1 款黑名单变身皮肤构成（S21 白名单覆盖 1729/1730，零误删）
         var whitelistIds = new HashSet<string>(
             whitelist.Select(x => AccountStore.NormalizeCollectibleId(x.Id)),
             StringComparer.OrdinalIgnoreCase);
@@ -113,7 +113,7 @@ public sealed class CollectiblesAndClientAuditTests
                         && !whitelistIds.Contains(AccountStore.NormalizeCollectibleId(c.Id)))
             .ToList();
 
-        Assert.Equal(5, excludedDbSkins.Count);
+        Assert.Equal(1, excludedDbSkins.Count);
         Assert.Contains(excludedDbSkins, c =>
             string.Equals(c.Id, KarnokBeastFormId, StringComparison.OrdinalIgnoreCase));
     }

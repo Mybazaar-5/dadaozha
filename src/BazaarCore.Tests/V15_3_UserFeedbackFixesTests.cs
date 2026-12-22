@@ -115,7 +115,6 @@ public sealed class V15_3_UserFeedbackFixesTests
         var fx = Fx.Value;
         // 验证常规 3 选项奇遇（如 The Docks / Jungle Ruins）与 3 槽商店在玩家已有高阶物品时不会漏掉选项或货架空缺
         const string travelAgentId = CardPool.TravelAgentEncounterId;
-        const string surpriseMeId = "32dd98de-811c-45bc-98ab-9e416ccefba7";
 
         var run = new RunState
         {
@@ -134,8 +133,10 @@ public sealed class V15_3_UserFeedbackFixesTests
         var evs = shop.DealEncounterShelf(travelAgentId, isReroll: false, playerState: ps);
         var dealtTpls = evs.OfType<GameSimEventCardDealt>().Select(e => e.TemplateId).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        // 严守项目汉化门禁（V7ShopExpeditionTests）：已汉化的 Surprise Me 正常发放，未汉化卡不偷跑
-        Assert.Contains(surpriseMeId, dealtTpls);
+        // S21 Travel Agent 改为在货架直出全部 3 张远征门票物品（Day 5 < 6/9/10 全部满足前置天数）
+        Assert.Contains(CardPool.JungleExpeditionTicketId, dealtTpls);
+        Assert.Contains(CardPool.CrashSiteExpeditionTicketId, dealtTpls);
+        Assert.Contains(CardPool.TinyWorldExpeditionTicketId, dealtTpls);
     }
 
     [Fact]
@@ -187,14 +188,14 @@ public sealed class V15_3_UserFeedbackFixesTests
     }
 
     [Theory]
-    [InlineData("401bca74-0dc2-442c-a0d6-1a674bd63c9f", 2)] // Free Samples (2 Bronze Loot)
-    [InlineData("13eac6e3-a43a-4b09-8bab-a722ae1ac0c3", 2)] // Regular Set (2 Silver Loot)
-    [InlineData("c44fe8a3-3e9c-4e91-b76c-83c38c9dc7e4", 2)] // Premium Set (2 Gold Loot)
-    [InlineData("9b3a3d54-f958-4151-9849-9a5a5e46eff3", 3)] // Scavenger Hunt (3 Loot)
-    [InlineData("11f652c7-3e03-4ed2-9370-66e828f8d3f0", 2)] // Sharpening Stone (Level Up) (2)
-    [InlineData("f5e5e60a-6265-4883-8ca8-9f74ad5e7dd2", 2)] // Scrap (Level Up) (2)
-    [InlineData("956ca346-2e58-4060-ac50-a13a8fc153e8", 3)] // Forage (3 citrus/coconut)
-    [InlineData("d7c85eed-8511-4327-afaf-bce3bc182232", 4)] // Collect Spare Change (4)
+    [InlineData("c1f2f198-e577-4e1f-a3c9-842fca7922be", 2)] // Introspection (2 Catalysts)
+    [InlineData("8ed16f5c-ee20-4cc9-acec-c84831701b6b", 5)] // Coin Collector (Silver) (Level Up) (5)
+    [InlineData("cb2959f6-d683-4142-b7d8-8dbfd08dd386", 5)] // Basic Chocolate Bars (Eating Contest) (5)
+    [InlineData("b43b3aab-b64e-4a37-a3b1-e8143b626cf3", 5)] // Candy Collector (Bronze) (Level Up) (5)
+    [InlineData("4f5ce836-a555-4906-82d2-7bdb61fd3b55", 5)] // Coin Collector (Bronze) (Level Up) (5)
+    [InlineData("9f471f5c-3b77-44c4-86c1-e2be724eb359", 5)] // Grab Bag (5)
+    [InlineData("d05a49b1-1973-47c5-a95c-9e2d85d82558", 5)] // Deluxe Chocolate Bars (Eating Contest) (5)
+    [InlineData("5d44b42e-8e87-48f5-97c5-1b72adc55cbe", 5)] // Get 5 Gumballs (5)
     public void Issue4_MultiSpawnStepsGrantFullCountAcrossHandOccupancyModes(string stepId, int expectedCount)
     {
         var fx = Fx.Value;

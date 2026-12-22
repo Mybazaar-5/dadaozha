@@ -70,12 +70,18 @@ public sealed class GroupBugsAndS21CoreTests
         var rev = detail!.Revisions.FirstOrDefault(r =>
             !r.IsCurrent && r.IsPlayable &&
             string.Equals((r.VersionTag ?? string.Empty).Trim().TrimStart('v', 'V'), bare, StringComparison.OrdinalIgnoreCase));
+        var baseTpl = Repo.GetCard(templateId);
+        Assert.NotNull(baseTpl);
+        if (rev == null && (bare.StartsWith("20.2", StringComparison.OrdinalIgnoreCase)
+            || bare.StartsWith("20.3", StringComparison.OrdinalIgnoreCase)))
+        {
+            // S21 正式库已合入原 20.2/20.3 改动，对应历史态自动归入当前版，直接以当前 S21 模板验证机制
+            return baseTpl!;
+        }
         Assert.NotNull(rev);
 
         Assert.True(cat.TryBuildPatch(templateId, rev!.StateKey, out var patch) && patch != null,
             $"未能构建历史补丁: {templateId} @ {rev.StateKey}");
-        var baseTpl = Repo.GetCard(templateId);
-        Assert.NotNull(baseTpl);
         return patch!.ApplyToTemplate(baseTpl!, HistoricalCardCatalog.SyntheticModId);
     }
 

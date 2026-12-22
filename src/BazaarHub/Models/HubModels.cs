@@ -39,6 +39,12 @@ public sealed class GameInstallInfo
     public bool HasAddressablesSettings { get; init; }
     public string? LauncherPluginVersion { get; init; }
     public string SourceHint { get; init; } = string.Empty;
+    /// <summary>是否为已隔离 Steam 自动更新的独立客户端目录（存在 dadaozha_client.json）。</summary>
+    public bool IsIsolatedStandalone { get; init; }
+    /// <summary>是否位于 Steam 库受管路径下（存在被 Steam 自动更新覆盖的风险）。</summary>
+    public bool IsSteamManagedDirectory { get; init; }
+    /// <summary>独立客户端分轨清单（非独立客户端时为 null）。</summary>
+    public StandaloneClientManifest? StandaloneManifest { get; init; }
 
     /// <summary>核心本体文件是否完整。</summary>
     public bool IsValidGameInstall => Exists && HasGameExecutable && HasManagedDirectory;
@@ -79,15 +85,19 @@ public sealed class GameInstallInfo
             ? (HasBazaarLauncherPlugin ? "已安装" : "未安装")
             : $"v{displayVer}";
 
+        string trackTag = IsIsolatedStandalone
+            ? "独立客户端 · 已隔离 Steam 更新"
+            : (IsSteamManagedDirectory ? "Steam 目录 · 建议一键分轨" : "本地目录");
+
         if (IsBepInExReady)
         {
             if (IsPluginOutdated)
             {
                 string targetVer = SemVerComparer.FormatDisplayVersion(LauncherConstants.HubVersion);
-                return $"已定位游戏本体 ｜ 游戏内旧版插件（{pluginVer}），启动或插件同步时将更新至 v{targetVer}";
+                return $"已定位游戏本体（{trackTag}）｜ 游戏内旧版插件（{pluginVer}），将更新至 v{targetVer}";
             }
 
-            return $"已定位游戏本体 ｜ BepInEx 与插件就绪（BazaarLauncher {pluginVer}）";
+            return $"已定位游戏本体（{trackTag}）｜ 已就绪（BazaarLauncher {pluginVer}）";
         }
 
         var missing = new List<string>();
@@ -96,7 +106,7 @@ public sealed class GameInstallInfo
         if (!HasBepInExCore) missing.Add("BepInEx.dll");
         if (!HasBazaarLauncherPlugin) missing.Add("BazaarLauncher.dll");
         if (!HasBazaarModSdk) missing.Add("BazaarModSdk.dll");
-        return $"已定位游戏本体 ｜ 缺少引导或核心插件（{string.Join(" / ", missing)}）";
+        return $"已定位游戏本体（{trackTag}）｜ 缺少启动组件（{string.Join(" / ", missing)}）";
     }
 }
 
@@ -194,7 +204,9 @@ public sealed class ServerProbeResult
 /// </summary>
 public static class LauncherConstants
 {
-    private const string FallbackHubVersion = "18.0";
+    private const string FallbackHubVersion = "18.1";
+    public const string TargetOfficialClientVersion = "1.0.13638";
+    public const string TargetOfficialSteamBuildId = "27551845";
 
     /// <summary>
     /// 启动器版本号（D7-P1-01：动态读取根级 Directory.Build.props 注入的 AssemblyInformationalVersion）。

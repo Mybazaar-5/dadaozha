@@ -249,7 +249,7 @@ public sealed class V15_6_GhostCrossVersionSanitizationTests
         Assert.False(caneCard.PermanentAdd.ContainsKey("Multicast"));
 
         var coralCard = ps.Hand.Cards.First(c => c.Template.Id == coral.Id);
-        Assert.Equal(30.0, coralCard.GetAttribute("HealAmount"), precision: 3);
+        Assert.Equal(20.0, coralCard.GetAttribute("HealAmount"), precision: 3);
         Assert.False(coralCard.PermanentAdd.ContainsKey("HealAmount"));
         Assert.False(coralCard.PermanentAdd.ContainsKey("Lifesteal"));
 
@@ -440,7 +440,7 @@ public sealed class V15_6_GhostCrossVersionSanitizationTests
         var coralCard = ps.Hand.Cards.First(c => c.Template.Id == coral.Id);
         Assert.Equal(15.0, coralCard.PermanentAdd["HealAmount"], precision: 3);
         Assert.False(coralCard.PermanentMult.ContainsKey("HealAmount"));
-        Assert.Equal(45.0, coralCard.GetAttribute("HealAmount"), precision: 3);
+        Assert.Equal(35.0, coralCard.GetAttribute("HealAmount"), precision: 3);
 
         var summary = collector.BuildSummary();
         Assert.Equal(1, summary.CountsByReason.GetValueOrDefault("invalid_enchantment"));

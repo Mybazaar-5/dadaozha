@@ -313,11 +313,22 @@ public static class BazaarSdkV2Endpoints
                 }
             }
 
-            // 回退：若带有效 Bearer Token 或客户端身份头，平滑续发避免切服/重启后无故掉线
+            // 回退：若带有效 Bearer Token 或自建服客户端身份头 / 首启引导令牌，平滑续发避免切服/重启或安卓首启无故掉线
             var fallbackAcc = ResolveBearerAccount(ctx, accounts);
             if (fallbackAcc != null)
             {
                 var issued = accounts.IssuePersistentTokens(fallbackAcc, clientKind: "game", deviceId: deviceId);
+                return Results.Json(BuildSessionDto(deviceId, issued), JsonOpts, statusCode: StatusCodes.Status200OK);
+            }
+
+            string? tokenHeaderUser = ExtractUsernameFromHeaders(ctx.Request);
+            bool isSelfHostedBootstrap = !string.IsNullOrWhiteSpace(refreshToken)
+                && refreshToken.StartsWith("bazaar-selfhosted-", StringComparison.Ordinal);
+            if (!string.IsNullOrWhiteSpace(tokenHeaderUser) || isSelfHostedBootstrap)
+            {
+                string resolvedName = ResolveSelfHostedBootstrapUsername(accounts, tokenHeaderUser);
+                var accByHdr = accounts.GetOrCreateByName(resolvedName, clientKind: "game", deviceId: deviceId);
+                var issued = accounts.IssuePersistentTokens(accByHdr, clientKind: "game", deviceId: deviceId);
                 return Results.Json(BuildSessionDto(deviceId, issued), JsonOpts, statusCode: StatusCodes.Status200OK);
             }
 
@@ -764,6 +775,68 @@ public static class BazaarSdkV2Endpoints
             ResolveBearerAccount(ctx, accounts) == null ? Results.StatusCode(StatusCodes.Status401Unauthorized) : Results.StatusCode(StatusCodes.Status204NoContent));
         app.MapPut("/cheats/game-access", (HttpContext ctx) =>
             ResolveBearerAccount(ctx, accounts) == null ? Results.StatusCode(StatusCodes.Status401Unauthorized) : Results.StatusCode(StatusCodes.Status204NoContent));
+
+        // 21.0 客户端主菜单锦标赛轮询与 SSE 事件流接口（自建单机/联机均平滑返回空闲态，彻底消除每 4 秒 404 报错）
+        app.MapGet("/tournaments/membership", () =>
+            Results.Json(new
+            {
+                state = "none",
+                lobbyId = (string?)null,
+                sessionId = (string?)null,
+                removal = (object?)null
+            }, JsonOpts, statusCode: StatusCodes.Status200OK));
+
+        app.MapGet("/tournaments/queue", () =>
+            Results.Json(new
+            {
+                inQueue = false,
+                queueSize = 0
+            }, JsonOpts, statusCode: StatusCodes.Status200OK));
+
+        app.MapGet("/tournaments/lobbies", () =>
+            Results.Json(Array.Empty<object>(), JsonOpts, statusCode: StatusCodes.Status200OK));
+
+        app.MapGet("/tournaments/events", async (HttpContext ctx) =>
+        {
+            ctx.Response.StatusCode = StatusCodes.Status200OK;
+            ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+            ctx.Response.Headers["Cache-Control"] = "no-cache";
+            try
+            {
+                await ctx.Response.WriteAsync(": connected\n\n", ctx.RequestAborted);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                while (!ctx.RequestAborted.IsCancellationRequested)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(20), ctx.RequestAborted);
+                    await ctx.Response.WriteAsync(": keepalive\n\n", ctx.RequestAborted);
+                    await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 客户端切换场景主动取消 SSE 连接属正常行为
+            }
+        });
+    }
+
+    /// <summary>
+    /// 安卓/PC 自建服零登录墙引导认证（refresh_token 以 bazaar-selfhosted- 开头）解析目标用户名：
+    /// 1) 优先采用请求头显式传入的 X-Username / X-Bazaar-Username-Utf8；
+    /// 2) 未传时优先继承本机已有最活跃账号（避免老玩家从 18.0 升级到 21.x SDK V2 后被切到全新的 "Player" 空白档）；
+    /// 3) 全新设备无历史账号时回退 "Player"。
+    /// </summary>
+    private static string ResolveSelfHostedBootstrapUsername(AccountStore accounts, string? headerUsername)
+    {
+        if (!string.IsNullOrWhiteSpace(headerUsername))
+            return headerUsername.Trim();
+
+        var existing = accounts.All
+            .Where(a => !string.IsNullOrWhiteSpace(a.Username))
+            .OrderByDescending(a => !string.Equals(a.Username, "Player", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(a => a.LastActiveUtc)
+            .FirstOrDefault();
+
+        return existing != null ? existing.Username : "Player";
     }
 
     // ── 核心登录 / 注册处理（POST /sessions 与 POST /accounts 共用）─────────────────────────
@@ -840,9 +913,12 @@ public static class BazaarSdkV2Endpoints
                         issued = refreshed.Tokens;
                     }
                 }
-                if (acc == null && !string.IsNullOrWhiteSpace(headerUsername))
+                if (acc == null && (!string.IsNullOrWhiteSpace(headerUsername)
+                    || (!string.IsNullOrWhiteSpace(refreshToken)
+                        && refreshToken.StartsWith("bazaar-selfhosted-", StringComparison.Ordinal))))
                 {
-                    acc = accounts.GetOrCreateByName(headerUsername, clientKind: "game", deviceId: deviceId);
+                    string resolvedName = ResolveSelfHostedBootstrapUsername(accounts, headerUsername);
+                    acc = accounts.GetOrCreateByName(resolvedName, clientKind: "game", deviceId: deviceId);
                     issued = accounts.IssuePersistentTokens(acc, clientKind: "game", deviceId: deviceId);
                 }
                 if (acc == null)

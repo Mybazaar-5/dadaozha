@@ -230,7 +230,7 @@ public class ShopMutatorMatrixInvariantTests
 
     /// <summary>
     /// 场景 2（全量技能商 × 全量词条/模式组合矩阵）：
-    /// 遍历真实 GameData.db 中全部有效技能商（含 Nufu / Nonna / Statia / Zurphin's Safari / 全部 21 个 LevelUp 技能商）
+    /// 遍历真实 GameData.db 中全部有效技能商（含 Nufu / Nonna / Zurphin's Safari / 全部 21 个 LevelUp 技能商；S21 已移除旧版 Statia）
     /// × 全部 14 条内置词条 + 高危组合 + 海克斯跨界/附魔 + 沙盒模式，
     /// 验证首进与刷新：100% 非空、100% 仅出 Skill、零附魔、宽度 <= 10、价格合法。
     /// </summary>
@@ -255,7 +255,7 @@ public class ShopMutatorMatrixInvariantTests
             .OrderBy(t => t.InternalName, StringComparer.Ordinal)
             .ToList();
 
-        Assert.True(skillMerchants.Count >= 24, $"应覆盖全库至少 24 家有效技能商，实际仅发现 {skillMerchants.Count} 家");
+        Assert.True(skillMerchants.Count >= 23, $"应覆盖全库至少 23 家有效技能商，实际仅发现 {skillMerchants.Count} 家");
 
         var matrixCases = new List<(string Label, CustomRunRuleSet Rules, string[]? HextechIds)>();
         foreach (var mut in MutatorCatalog.All)

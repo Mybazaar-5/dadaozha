@@ -75,7 +75,8 @@ public static class MonsterPool
             || name.Contains("LOADOUT TEMPLATE", StringComparison.OrdinalIgnoreCase)
             || name.Contains("Greenheart", StringComparison.OrdinalIgnoreCase)
             || name.Contains("Test Subject Alpha", StringComparison.OrdinalIgnoreCase)
-            || name.Contains("Big Bad Wolf", StringComparison.OrdinalIgnoreCase);
+            || name.Contains("Big Bad Wolf", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Perf Stress", StringComparison.OrdinalIgnoreCase);
     }
 
     // P3-08：官方 GameData.db 已知 Never + 空 ArtKey 调试/占位技能 ID 集合（含非 [DEBUG] 命名的遗留占位卡 Virulent Research）
@@ -114,6 +115,10 @@ public static class MonsterPool
         if (!string.IsNullOrWhiteSpace(tpl.Id) && OfficialKnownBlankArtPlaceholderSkillIds.Contains(tpl.Id.Trim()))
             return true;
         if (string.Equals(name.Trim(), "Virulent Research", StringComparison.OrdinalIgnoreCase))
+            return true;
+        // S21+ 官方 DB 中所有 SpawningEligibility=="Never" 且显式为空字符串 ArtKey=""、具备官方 Localization 的未实装技能
+        // （人工构造的合成测试卡 ArtKey=null/Localization=null 及 Mod 自定义卡 IsCustomModCard=true 绝不误杀）
+        if (!tpl.IsCustomModCard && tpl.ArtKey != null && tpl.Localization?.Title != null)
             return true;
 
         return false;

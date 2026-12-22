@@ -1051,13 +1051,13 @@ public sealed class HextechCombatRuntime
     }
 
     /// <summary>每 50ms 仿真步回调：清心吐纳 / 失重编队 / 瘟疫蔓延 / 绝境回春 / 涅槃修复 / 黑火药引 / 帧末荆棘甲胄。</summary>
-    public void OnTick(int timeMs, Random rng)
+    public void OnTick(int timeMs, Random rng, Action<PlayerState, CardInstance>? onCardRevived = null)
     {
         FlushFrameThornPlate(timeMs);
         TickSide(_p1, _p2, 0, _p1Hex, timeMs, rng);
         TickSide(_p2, _p1, 1, _p2Hex, timeMs, rng);
 
-        // 涅槃修复到期复活
+        // 涅槃修复到期复活（同步清除 IsDestroyed 与 TActionCardDisable 写入的 IsDisabled，并满充能）
         for (int i = _pendingPhoenix.Count - 1; i >= 0; i--)
         {
             var (side, card, reviveAt) = _pendingPhoenix[i];
@@ -1066,10 +1066,12 @@ public sealed class HextechCombatRuntime
                 _pendingPhoenix.RemoveAt(i);
                 var owner = side == 0 ? _p1 : _p2;
                 card.IsDestroyed = false;
+                card.IsDisabled = false;
                 if (!owner.Hand.Cards.Contains(card))
                     owner.Hand.Cards.Add(card);
                 double cd = card.GetAttribute("CooldownMax");
                 if (cd > 0) card.CooldownProgressMs = (int)Math.Round(cd);
+                onCardRevived?.Invoke(owner, card);
             }
         }
     }

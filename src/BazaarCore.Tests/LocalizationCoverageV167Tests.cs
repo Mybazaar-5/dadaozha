@@ -166,7 +166,7 @@ public sealed class LocalizationCoverageV167Tests : IClassFixture<Wave2CLauncher
             }
         }
 
-        Assert.True(cardCount >= 3400, $"预期至少 3,400 张卡，实际 {cardCount}");
+        Assert.True(cardCount >= 3200, $"预期至少 3,200 张卡，实际 {cardCount}");
         Assert.True(totalCheckedTexts >= 25000, $"预期至少扫描 25,000 条文本，实际 {totalCheckedTexts}");
         Assert.Empty(missing);
         Assert.Empty(brokenPlaceholders);
@@ -253,8 +253,9 @@ public sealed class LocalizationCoverageV167Tests : IClassFixture<Wave2CLauncher
         Assert.True(InvokeFallback("When this is destroyed, Burn {ability.0}", out string? fireBombZh));
         Assert.Equal("此物品被摧毁时，造成{ability.0}灼烧", fireBombZh);
 
-        Assert.True(InvokeFallback("This has +1 Multicast if an enemy has a Friend", out string? dartZh));
-        Assert.Equal("若敌方拥有伙伴，此物品+1多重释放", dartZh);
+        // S21 官方 zh-CN.bytes 已原生收录 "an enemy" 并移除 "the enemy"，传入漂移入参 "the enemy" 校验自动自愈
+        Assert.True(InvokeFallback("This has +1 Multicast if the enemy has a Friend", out string? dartZh));
+        Assert.Equal("如果敌人拥有伙伴，此物品+1多重释放", dartZh);
 
         Assert.True(InvokeFallback("When this is destroyed, Freeze {ability.0.targets} items {ability.0} second(s)", out string? freezeZh));
         Assert.Equal("此物品被摧毁时，冻结{ability.0.targets}件物品{ability.0}秒", freezeZh);

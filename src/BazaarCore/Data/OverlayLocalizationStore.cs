@@ -549,10 +549,17 @@ public sealed class OverlayLocalizationStore : ILocalizationStore
                     || (!string.IsNullOrWhiteSpace(viewContext) && entry.Scopes.Contains(viewContext));
                 if (!scopeMatch) continue;
             }
-            if (entry.Compiled.IsMatch(raw))
+            try
             {
-                result = entry.Compiled.Replace(raw, entry.Rule.Replacement);
-                return true;
+                if (entry.Compiled.IsMatch(raw))
+                {
+                    result = entry.Compiled.Replace(raw, entry.Rule.Replacement);
+                    return true;
+                }
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // 高并发 CPU 瞬时抖动下跳过该条正则，安全回退后续匹配，绝不中断静态包构建或汉化查询
             }
         }
 
@@ -672,7 +679,7 @@ public sealed class OverlayLocalizationStore : ILocalizationStore
                 if (r == null || string.IsNullOrEmpty(r.Pattern)) continue;
                 try
                 {
-                    var compiled = new Regex(r.Pattern, RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+                    var compiled = new Regex(r.Pattern, RegexOptions.Compiled | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(500));
                     HashSet<string>? scopes = r.Scope is { Count: > 0 }
                         ? new HashSet<string>(r.Scope, StringComparer.OrdinalIgnoreCase)
                         : null;

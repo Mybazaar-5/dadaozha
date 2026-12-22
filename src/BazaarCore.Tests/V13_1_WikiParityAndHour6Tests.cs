@@ -396,7 +396,7 @@ public sealed class V13_1_WikiParityAndHour6Tests
     {
         var fx = Fx.Value;
 
-        // 1. 全表覆盖全部 134 只官方常规 PvE 可实战野怪，严格排除事件独占怪（Aleppa Tantius）与远征首领（Bananniboss），零调试怪/空手牌/失效白名单
+        // 1. 全表覆盖全部 126 只 S21 官方常规 PvE 可实战野怪，严格排除事件独占怪（Aleppa Tantius）与远征首领（Bananniboss），零调试怪/空手牌/失效白名单
         var allScheduledIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var roster in OfficialDaySchedule.CuratedDayRosters.Values)
         {
@@ -406,7 +406,7 @@ public sealed class V13_1_WikiParityAndHour6Tests
         foreach (string id in OfficialDaySchedule.LateGameRoster.AllIds())
             allScheduledIds.Add(id);
 
-        Assert.Equal(134, allScheduledIds.Count);
+        Assert.Equal(126, allScheduledIds.Count);
         Assert.DoesNotContain("b988bbe5-35cf-445e-bea5-ec54b8daf54a", allScheduledIds); // Aleppa Tantius (Family Reunion 事件独占)
         Assert.DoesNotContain("2048fa32-9254-4858-8ec4-ad2815977e0b", allScheduledIds); // Bananniboss (Tiny World 远征首领)
         foreach (string id in allScheduledIds)
@@ -571,6 +571,12 @@ public sealed class V13_1_WikiParityAndHour6Tests
                         void CheckSpawnContextSkills(RuleNode? sc, BazaarCore.Models.CardTemplate hostTpl)
                         {
                             if (sc == null) return;
+                            // S21 Lv2 Pip - Surprise Me 新增显式定向 Common/野怪技能步（2 Bronze Monster Skills / Silver Merchant Club），豁免常规职业技能约束
+                            if (string.Equals(hostTpl.Id, "4d734efc-df77-482f-9796-5ab8bee25ef2", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(hostTpl.Id, "0f58f985-3f29-4de3-82cf-6c383885b81d", StringComparison.OrdinalIgnoreCase))
+                            {
+                                return;
+                            }
                             var subCtx = new RuleExecutionContext(fx.Repo, RuleScope.OutOfCombat, ps, ps, rng)
                             {
                                 CurrentDay = Math.Min(10, targetLv),

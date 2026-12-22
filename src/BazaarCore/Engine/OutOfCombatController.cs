@@ -716,7 +716,8 @@ public static class OutOfCombatController
         string combatOutcome,
         GameDataRepository repo,
         Random? rng = null,
-        PlayerState? opponent = null)
+        PlayerState? opponent = null,
+        CardInstance? encounterCard = null)
     {
         string normalizedOutcome = combatOutcome switch
         {
@@ -728,7 +729,7 @@ public static class OutOfCombatController
         return ExecuteLifecycleEvent(
             player, repo, rng,
             eventType: "TTriggerOnFightEnded",
-            sourceCard: null, targetCard: null, subjectPlayer: player,
+            sourceCard: encounterCard, targetCard: null, subjectPlayer: player,
             combatType: combatType,
             combatOutcome: normalizedOutcome,
             opponent: opponent);

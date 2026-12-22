@@ -275,6 +275,11 @@ public sealed class V12SemanticAuditHeroesATests
         bool neighborNeedsEmptyAmmo = NeedsEmptyAmmoCondition(triggerNode, prereqs, actionNode);
         bool needsDestroyedPartner = allowDestroyedPartner || NeedsDestroyedCondition(triggerNode, prereqs, actionNode);
         int minDayRequired = FindRequiredMinDay(prereqs);
+        int minLevelRequired = FindRequiredMinLevel(prereqs);
+        bool needsTinyLeftNeighbor = NeedsTinyNeighbor(prereqs, actionNode);
+        string leftPartnerTplSize = needsTinyLeftNeighbor && string.Equals(neighborSize, "Medium", StringComparison.OrdinalIgnoreCase)
+            ? "Large"
+            : neighborSize;
         string? uniqueTagOnly = FindUniqueSelfHandTagRequirement(prereqs);
         string? notEqualOneTag = FindNotEqualOneTagRequirement(prereqs);
         string? zeroTagInHand = FindZeroTagInHandOrNeighborRequirement(prereqs);
@@ -309,7 +314,7 @@ public sealed class V12SemanticAuditHeroesATests
             : AllCoreHiddenTags.ToList();
         var leftPartnerTpl = MakeSyntheticCard(
             "v12_syn_left",
-            size: neighborSize,
+            size: leftPartnerTplSize,
             heroes: [hero],
             tags: leftTags,
             hiddenTags: leftHidden,
@@ -500,7 +505,7 @@ public sealed class V12SemanticAuditHeroesATests
         {
             Day = Math.Max(5, minDayRequired),
             Hour = 3,
-            Level = 5,
+            Level = Math.Max(5, minLevelRequired),
             CurrentHealth = needsSelfHpGreaterOpp ? 800 : (needsOppLowHp20 ? 100 : 400), // < 50% 满足半血；若需要压对血线或 <20% 处决则自动协同设置
             Shield = 50,
             Burn = 20,
@@ -519,7 +524,7 @@ public sealed class V12SemanticAuditHeroesATests
         {
             Day = Math.Max(5, minDayRequired),
             Hour = 3,
-            Level = 5,
+            Level = Math.Max(5, minLevelRequired),
             CurrentHealth = needsOppLowHp20 ? 150 : 450, // < 50% 同时保证 400 < 450，满足 Self.Health < Opponent.Health；若需 20% 处决则设 150
             Shield = 50,
             Burn = 20,
@@ -544,9 +549,7 @@ public sealed class V12SemanticAuditHeroesATests
                     CardSize.Medium => 3,
                     _ => 3
                 };
-                // 先在目标卡左侧放置邻接卡（若是 Mirror 等要求左邻为 Medium 则按需占据 1..2）
-                int leftWidth = TierHelper.ParseSize(neighborSize).SlotCount();
-                int leftSlot = targetSlot - leftWidth;
+                // 先在目标卡左侧放置邻接卡（若是 Mirror / Assembly Line 等要求左邻为 Medium 或 Tiny Large 则按实际缩格后 SlotWidth 紧邻排位）
                 leftNeighbor = new CardInstance(leftPartnerTpl, CardTier.Bronze, null)
                 {
                     CurrentAmmo = neighborNeedsEmptyAmmo ? 0 : 2,
@@ -554,8 +557,10 @@ public sealed class V12SemanticAuditHeroesATests
                     SlowMs = 500,
                     HasteMs = 500
                 };
-                if (NeedsTinyNeighbor(prereqs, actionNode))
+                if (needsTinyLeftNeighbor)
                     leftNeighbor.ModifyAttribute("Tiny", "Add", 1, DurationTarget.Permanent);
+                int leftWidth = leftNeighbor.SlotWidth;
+                int leftSlot = targetSlot - leftWidth;
                 player.Hand.TryPlaceOrShift(leftNeighbor, Math.Max(0, leftSlot));
 
                 player.Hand.TryPlaceWithDisplaceOrSwap(subjectCard, targetSlot);
@@ -961,7 +966,10 @@ public sealed class V12SemanticAuditHeroesATests
                           || harness.SubjectCard.ActiveAuras.Count > prevAuCount
                           || !DictionariesRoughlyEqual(prevAttrs, harness.SubjectCard.BaseAttributes)
                           || entry.Reward == null
-                          || (entry.Reward.Abilities is not { Count: > 0 } && entry.Reward.Auras is not { Count: > 0 } && entry.Reward.Attributes is not { Count: > 0 } && entry.Reward.Tiers is not { Count: > 0 });
+                          || (entry.Reward.Abilities is not { Count: > 0 }
+                              && entry.Reward.Auras is not { Count: > 0 }
+                              && entry.Reward.Attributes is not { Count: > 0 }
+                              && (entry.Reward.Tiers == null || entry.Reward.Tiers.Values.All(t => t.Attributes is not { Count: > 0 })));
 
         if (newProgress >= targetVal && completed && questUpdatedCalls > 0 && questCompletedCalls > 0 && rewardApplied)
         {
@@ -1816,6 +1824,29 @@ public sealed class V12SemanticAuditHeroesATests
         }
         if (prereqs != null) foreach (var p in prereqs) Walk(p);
         return maxDay;
+    }
+
+    private static int FindRequiredMinLevel(List<RuleNode>? prereqs)
+    {
+        int maxLevel = 0;
+        void Walk(RuleNode? n)
+        {
+            if (n == null) return;
+            if (n.Type == "TPlayerConditionalAttribute" && string.Equals(n.Attribute, "Level", StringComparison.OrdinalIgnoreCase))
+            {
+                double val = n.GetComparisonValueNode(GameDatabaseLoader.JsonOptions)?.GetFixedNumericValue() ?? n.GetFixedComparisonValue() ?? 0;
+                int req = string.Equals(n.ComparisonOperator, "GreaterThan", StringComparison.OrdinalIgnoreCase)
+                    ? (int)Math.Floor(val) + 1
+                    : (int)Math.Ceiling(val);
+                maxLevel = Math.Max(maxLevel, req);
+            }
+            if (n.Subject != null) Walk(n.Subject);
+            var c = n.GetSingleCondition(GameDatabaseLoader.JsonOptions);
+            if (c != null) Walk(c);
+            foreach (var sub in n.GetConditionList(GameDatabaseLoader.JsonOptions)) Walk(sub);
+        }
+        if (prereqs != null) foreach (var p in prereqs) Walk(p);
+        return maxLevel;
     }
 
     private static string? FindUniqueSelfHandTagRequirement(List<RuleNode>? prereqs)

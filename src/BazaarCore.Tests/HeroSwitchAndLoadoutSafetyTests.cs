@@ -155,12 +155,12 @@ public sealed class HeroSwitchAndLoadoutSafetyTests
             whitelist.Select(x => AccountStore.NormalizeCollectibleId(x.Id)),
             StringComparer.OrdinalIgnoreCase);
 
-        // 找出存在于 GameData.db 但不在客户端白名单中的资产（含 Skin_PYG_10b / Skin_JUL_08b 等）
+        // 找出存在于 GameData.db 但不在客户端白名单中的资产（S21 仅剩余黑名单变身皮肤 Skin_KAR_01_Creature: a416f947）
         var nonWhitelistItems = repo.CollectiblesById.Values
             .Where(c => !whitelistIds.Contains(AccountStore.NormalizeCollectibleId(c.Id)))
             .ToList();
         Assert.NotEmpty(nonWhitelistItems);
-        Assert.Contains(nonWhitelistItems, c => string.Equals(c.Id, "3809c54a-2d55-af74-0943-4dfa8b0c1631", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(nonWhitelistItems, c => string.Equals(c.Id, "a416f947-7a14-7134-cb12-74f1c402bcd6", StringComparison.OrdinalIgnoreCase));
 
         var vanessaSkin = whitelist.First(x => x.Type == "hero_skin" && string.Equals(x.HeroId, "Vanessa", StringComparison.OrdinalIgnoreCase));
         var dooleySkin = whitelist.First(x => x.Type == "hero_skin" && string.Equals(x.HeroId, "Dooley", StringComparison.OrdinalIgnoreCase));
@@ -215,11 +215,11 @@ public sealed class HeroSwitchAndLoadoutSafetyTests
         var validCardBack = whitelist.First(x => x.Type == "card_back");
         var validDooleySkin = whitelist.First(x => x.Type == "hero_skin" && string.Equals(x.HeroId, "Dooley", StringComparison.OrdinalIgnoreCase));
         var validVanessaSkin = whitelist.First(x => x.Type == "hero_skin" && string.Equals(x.HeroId, "Vanessa", StringComparison.OrdinalIgnoreCase));
-        var nonWhitelistPygSkin = repo.CollectiblesById.Values.First(c =>
-            string.Equals(c.Id, "3809c54a-2d55-af74-0943-4dfa8b0c1631", StringComparison.OrdinalIgnoreCase));
-        var nonWhitelistCarpet = repo.CollectiblesById.Values.First(c =>
-            string.Equals(c.GetCanonicalCategoryKey(), "carpet", StringComparison.OrdinalIgnoreCase) &&
-            !whitelistIds.Contains(AccountStore.NormalizeCollectibleId(c.Id)));
+        // S21 全部 108 款地毯均已入白名单，DB 仅余 a416f947 (Skin_KAR_01_Creature) 非白名单；地毯脏数据用合法格式的非白名单合成 GUID 构造
+        var nonWhitelistBlockedSkin = repo.CollectiblesById.Values.First(c =>
+            string.Equals(c.Id, "a416f947-7a14-7134-cb12-74f1c402bcd6", StringComparison.OrdinalIgnoreCase));
+        const string nonWhitelistCarpetId = "11111111-2222-3333-4444-555555555555";
+        Assert.DoesNotContain(AccountStore.NormalizeCollectibleId(nonWhitelistCarpetId), whitelistIds);
 
         var (app, http, dbPath, accounts) = await StartTempoNetWithGameDataAsync(repo);
         try
@@ -237,7 +237,7 @@ public sealed class HeroSwitchAndLoadoutSafetyTests
             var batchResp = await http.PostAsJsonAsync("/api/Loadouts/hero/Dooley/equip-loadout", new
             {
                 boardId = (string?)null,
-                carpetId = nonWhitelistCarpet.Id,
+                carpetId = nonWhitelistCarpetId,
                 cardBackId = validCardBack.Id,
                 toyId = validBoard.Id,           // 错类型（棋盘填入 toy）
                 heroSkinId = validVanessaSkin.Id // 跨英雄皮肤填入 Dooley
@@ -278,7 +278,7 @@ public sealed class HeroSwitchAndLoadoutSafetyTests
                 acc!, "Pygmalien",
                 boardId: null, carpetId: null, cardBackId: null, toyId: null,
                 stashId: null, bankId: null, albumId: null,
-                heroSkinId: nonWhitelistPygSkin.Id); // 非白名单皮肤脏数据
+                heroSkinId: nonWhitelistBlockedSkin.Id); // 非白名单皮肤脏数据
             accounts.ApplyEquipLoadout(
                 acc!, "Vanessa",
                 boardId: null, carpetId: null, cardBackId: null, toyId: null,
@@ -303,7 +303,7 @@ public sealed class HeroSwitchAndLoadoutSafetyTests
             // collection.heroSkinIds 只能包含合法且匹配对应英雄的皮肤
             var collectionSkinIds = allLoadouts["collection"]!["heroSkinIds"]!.AsArray().Select(x => x!.GetValue<string>()).ToList();
             Assert.Contains(AccountStore.NormalizeCollectibleId(validVanessaSkin.Id), collectionSkinIds);
-            Assert.DoesNotContain(AccountStore.NormalizeCollectibleId(nonWhitelistPygSkin.Id), collectionSkinIds);
+            Assert.DoesNotContain(AccountStore.NormalizeCollectibleId(nonWhitelistBlockedSkin.Id), collectionSkinIds);
 
             // Bootstrap 同样返回已清洗的配装
             var boot = JsonNode.Parse(await http.GetStringAsync("/api/Bootstrap/app"))!;
