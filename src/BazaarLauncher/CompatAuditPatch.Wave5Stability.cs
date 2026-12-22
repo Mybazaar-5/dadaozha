@@ -822,6 +822,7 @@ internal static partial class CompatAuditPatch
         Exception __exception,
         ref Task __result)
     {
+        R12.Driver(__instance, __result);
         try
         {
             // 若 Prefix 因空/全失活列表短路，不干扰可能仍在运行的其他 PlayableGraph

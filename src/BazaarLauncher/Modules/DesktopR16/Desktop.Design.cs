@@ -76,7 +76,7 @@ internal sealed partial class Desktop
         return r;
     }
 
-    TMP_Text Text14(Transform p, string s, float px)
+    internal TMP_Text Text14(Transform p, string s, float px)
     {
         var t = Node("Label", p).AddComponent<TextMeshProUGUI>();
         if (date5) t.font = date5.font;
@@ -88,8 +88,8 @@ internal sealed partial class Desktop
         return t;
     }
 
-    RectTransform slot15;
-    object state15;
+    internal RectTransform slot15;
+    internal object state15;
     int from15, to15 = -1;
 
     static int Next15(string[] tiers, int at)

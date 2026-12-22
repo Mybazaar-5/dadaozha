@@ -1713,7 +1713,8 @@ public sealed class RunEngine
         // H1 专项海克斯即时效果（77 枚扩展）
         if (string.Equals(aug.Id, "hex_s_potion_belt", StringComparison.OrdinalIgnoreCase))
         {
-            GrantRandomBonusItemsForHextech(1, crossHeroOnly: false, forceGoldEnchanted: false, aug.Id, events);
+            // BUG-JBMR：炼金腰带描述为「立即获赠 1 瓶随机白银药水」；严格限定 Potion 标签与 Silver 阶（若当前英雄池无药水则放宽至全英雄可生成药水池，绝不退化成广告牌等无关物品）
+            GrantRandomBonusItemsForHextechFiltered(1, crossHeroOnly: false, forceGoldEnchanted: false, aug.Id, events, requiredTag: "Potion", forcedTier: CardTier.Silver);
         }
         else if (string.Equals(aug.Id, "hex_g_black_market_loan", StringComparison.OrdinalIgnoreCase))
         {
@@ -1725,7 +1726,18 @@ public sealed class RunEngine
             int nextPrestige = _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Prestige, -5, minBase: 1);
             if (nextPrestige != curPrestige)
                 events.Add(new GameSimEventPlayerPrestigeChanged(nextPrestige - curPrestige));
-            GrantRandomBonusItemsForHextech(2, crossHeroOnly: false, forceGoldEnchanted: true, aug.Id, events);
+            // 血契豪赌描述为「立刻获赠 2 件当前天数高 1 阶的随机附魔物品」：按本库天数自然品阶上浮 1 阶（Day 1-2 白银 / Day 3-5 黄金 / Day 6+ 钻石）
+            CardTier oneTierAboveDay = _run.Day <= 2
+                ? CardTier.Silver
+                : (_run.Day <= 5 ? CardTier.Gold : CardTier.Diamond);
+            GrantRandomBonusItemsForHextechFiltered(
+                2,
+                crossHeroOnly: false,
+                forceGoldEnchanted: true,
+                aug.Id,
+                events,
+                requiredTag: null,
+                forcedTier: oneTierAboveDay);
         }
         else if (string.Equals(aug.Id, "hex_s_full_refund", StringComparison.OrdinalIgnoreCase))
         {
@@ -1894,21 +1906,45 @@ public sealed class RunEngine
         bool forceGoldEnchanted,
         string seedSalt,
         List<IGameSimEvent> events)
+        => GrantRandomBonusItemsForHextechFiltered(count, crossHeroOnly, forceGoldEnchanted, seedSalt, events, requiredTag: null, forcedTier: null);
+
+    private void GrantRandomBonusItemsForHextechFiltered(
+        int count,
+        bool crossHeroOnly,
+        bool forceGoldEnchanted,
+        string seedSalt,
+        List<IGameSimEvent> events,
+        string? requiredTag,
+        CardTier? forcedTier)
     {
         string heroName = _run.Hero == EHero.Common ? "Vanessa" : _run.Hero.ToString();
         int masterSeed = _run.MasterSeed != 0 ? _run.MasterSeed : _run.RngSeed;
         var rng = DailyChallengeSeedGenerator.CreateStreamRng(masterSeed, "hex_grant_" + seedSalt, Math.Max(1, (int)_run.Day), Math.Max(1, (int)_run.Hour), _run.ActiveHextechIds.Count);
 
-        var pool = _pool.AllItems
+        static bool HasRequiredTag(CardPool.CardTemplate c, string tag)
+            => c.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase)
+            || c.HiddenTags.Contains(tag, StringComparer.OrdinalIgnoreCase);
+
+        var baseCandidates = _pool.AllItems
             .Where(c => _pool.IsPlayerSpawnable(c)
-                && (crossHeroOnly
-                    ? c.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)
-                                     && !string.Equals(h, heroName, StringComparison.OrdinalIgnoreCase))
-                    : (c.Heroes.Length == 0
-                        || c.Heroes.Contains(heroName, StringComparer.OrdinalIgnoreCase)
-                        || _run.CustomRules.SpecialModeId == ESpecialModeId.CrossHeroMayhem))
+                && (string.IsNullOrEmpty(requiredTag) || HasRequiredTag(c, requiredTag))
                 && (!forceGoldEnchanted || ShopEngine.HasLegalEnchantment(_repo.GetCard(c.Id))))
             .ToList();
+
+        var pool = baseCandidates
+            .Where(c => crossHeroOnly
+                ? c.Heroes.Any(h => HeroNames.PlayableHeroes.Contains(h, StringComparer.OrdinalIgnoreCase)
+                                 && !string.Equals(h, heroName, StringComparison.OrdinalIgnoreCase))
+                : (c.Heroes.Length == 0
+                    || c.Heroes.Contains(heroName, StringComparer.OrdinalIgnoreCase)
+                    || _run.CustomRules.SpecialModeId == ESpecialModeId.CrossHeroMayhem))
+            .ToList();
+
+        // 若指定了必填标签（如 Potion）但当前英雄池无匹配物品（如 Pygmalien），放宽至全英雄可生成同标签池，严禁丢掉标签退化为随机杂物
+        if (pool.Count == 0 && !string.IsNullOrEmpty(requiredTag))
+        {
+            pool = baseCandidates;
+        }
 
         for (int i = 0; i < count && pool.Count > 0; i++)
         {
@@ -1917,9 +1953,9 @@ public sealed class RunEngine
             var coreTpl = _repo.GetCard(pick.Id);
             if (coreTpl == null) continue;
 
-            var targetTier = forceGoldEnchanted
+            var targetTier = forcedTier ?? (forceGoldEnchanted
                 ? CardTier.Gold
-                : (_run.Day >= 4 ? CardTier.Gold : CardTier.Silver);
+                : (_run.Day >= 4 ? CardTier.Gold : CardTier.Silver));
             var clampedTier = SpawnQueryEngine.ClampToSupportedTier(coreTpl, targetTier);
 
             string? ench = null;
@@ -13411,6 +13447,7 @@ public sealed class RunEngine
                         prestige: livePrestige,
                         level: liveLevel,
                         rating: 1200 + (int)lockedOpp.Victories * 40);
+                    _run.OpponentHero = liveHero;
                     _run.OpponentAttributes = RunState.CreateDefaultCombatantAttributes(
                         liveHp,
                         liveHp,
@@ -13446,7 +13483,12 @@ public sealed class RunEngine
                     : Random.Shared);
             try
             {
-                _run.PendingPvpGhost = _ghosts?.PickOpponent(
+                PvpGhostPool.GhostBoard? bossRushMilestonePreview = (
+                    _run.CustomRules.SpecialModeId == ESpecialModeId.BossRush
+                    && BossRushCatalog.GetWave(day).IsMilestonePvpWave)
+                    ? _ghosts?.PickTieredOpponentForDay(day, maxTier: 1, ghostRng, _repo)
+                    : null;
+                _run.PendingPvpGhost = bossRushMilestonePreview ?? _ghosts?.PickOpponent(
                     day,
                     (int)_run.Victories,
                     (int)_run.Defeats,
@@ -13491,6 +13533,7 @@ public sealed class RunEngine
             prestige: Math.Max(1, ghost.Prestige),
             level: Math.Max(1, ghost.Level),
             rating: 1000 + (int)(ghost.EstimatedWinRate * 500));
+        _run.OpponentHero = oppHero;
         _run.OpponentAttributes = RunState.CreateDefaultCombatantAttributes(
             previewHp,
             previewHp,

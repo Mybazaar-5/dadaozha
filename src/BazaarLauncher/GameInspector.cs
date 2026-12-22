@@ -294,17 +294,11 @@ internal static class GameInspector
         => string.Equals(activeScene, "MainMenuScene", StringComparison.OrdinalIgnoreCase)
            || string.Equals(activeScene, "HeroSelectScene", StringComparison.OrdinalIgnoreCase);
 
+    internal static bool IsEndOfRunAppStateName(string appStateName)
+        => Core.ClientLifecycleDecisionMath.IsEndOfRunAppStateName(appStateName);
+
     internal static bool IsActiveInRunState(string activeScene, string appStateName)
-    {
-        // 主大厅场景即使残留旧 Data.Run/Data.CurrentState，也必须判定为不在局内
-        if (IsMainMenuSceneName(activeScene)) return false;
-        if (appStateName is "null" or "EmptyState" or "err" &&
-            !string.Equals(activeScene, "Gameplay", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-        return true;
-    }
+        => Core.ClientLifecycleDecisionMath.EvaluateIsActiveInRunState(activeScene, appStateName);
 
     internal static object GetDataRun() { EnsureHandles(); return SafeInvoke(_getDataRun); }
     internal static object GetDataCurrentState() { EnsureHandles(); return SafeInvoke(_getDataCurrentState); }

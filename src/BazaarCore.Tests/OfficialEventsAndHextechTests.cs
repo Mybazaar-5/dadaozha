@@ -1434,4 +1434,131 @@ public sealed class OfficialEventsAndHextechTests
         Assert.Equal(4, run.HextechStageIndex);
         Assert.Equal(ERunState.Choice, run.State);
     }
+
+    [Theory]
+    [InlineData(1, 980375606)]
+    [InlineData(5, 20261222)]
+    public void BUG_JBMR_PotionBelt_GrantsSilverPotionForHeroWithoutPotions(uint day, int seed)
+    {
+        var rules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.HextechAugments };
+        var (run, engine) = CreateFreshRun(rules, EHero.Pygmalien, seed: seed);
+        Assert.Null(engine.StartRun().Error);
+        run.Day = day;
+
+        // 清理开局自带手牌，确保只检查炼金腰带发放的新物品
+        var handBefore = run.Cards.Values.Where(c => c.Owner == ECombatantId.Player && c.Section == EInventorySection.Hand).Select(c => c.InstanceId).ToHashSet();
+        var aug = HextechAugmentCatalog.All.FirstOrDefault(a => string.Equals(a.Id, "hex_s_potion_belt", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(aug);
+
+        var applyMethod = typeof(RunEngine).GetMethod(
+            "ApplyHextechInstantEffects",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(applyMethod);
+
+        var events = new List<IGameSimEvent>();
+        var dirty = new HashSet<string>();
+        applyMethod!.Invoke(engine, new object[] { aug!, events, dirty });
+
+        var grantedIds = run.Cards.Values.Where(c => c.Owner == ECombatantId.Player && c.Section == EInventorySection.Hand).Select(c => c.InstanceId).Except(handBefore).ToList();
+        Assert.Single(grantedIds);
+
+        var granted = run.Cards[grantedIds[0]];
+        var coreTpl = Repo.Value.GetCard(granted.TemplateId.ToString());
+        Assert.NotNull(coreTpl);
+
+        bool isPotion = (coreTpl!.Tags?.Contains("Potion", StringComparer.OrdinalIgnoreCase) ?? false)
+            || (coreTpl.HiddenTags?.Contains("Potion", StringComparer.OrdinalIgnoreCase) ?? false);
+        Assert.True(isPotion, $"炼金腰带必须发放 Potion 标签物品，实际发放: {coreTpl.InternalName} ({granted.TemplateId})");
+        Assert.NotEqual("18e2e46f-6419-44b3-80fa-11b13bc7b831", coreTpl.Id);
+        Assert.Equal(ETier.Silver, granted.Tier);
+    }
+
+    [Theory]
+    [InlineData(1, ETier.Silver)]
+    [InlineData(4, ETier.Gold)]
+    [InlineData(7, ETier.Diamond)]
+    public void HextechBloodPact_GrantsItemsOneTierAboveCurrentDay(uint day, ETier expectedTier)
+    {
+        var rules = new CustomRunRuleSet { SpecialModeId = ESpecialModeId.HextechAugments };
+        var (run, engine) = CreateFreshRun(rules, EHero.Vanessa, seed: 20261223 + (int)day);
+        Assert.Null(engine.StartRun().Error);
+        run.Day = day;
+
+        var ownedBefore = run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && (c.Section == EInventorySection.Hand || c.Section == EInventorySection.Stash))
+            .Select(c => c.InstanceId)
+            .ToHashSet();
+        var aug = HextechAugmentCatalog.All.FirstOrDefault(a => string.Equals(a.Id, "hex_p_blood_pact", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(aug);
+
+        var applyMethod = typeof(RunEngine).GetMethod(
+            "ApplyHextechInstantEffects",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(applyMethod);
+
+        var events = new List<IGameSimEvent>();
+        var dirty = new HashSet<string>();
+        applyMethod!.Invoke(engine, new object[] { aug!, events, dirty });
+
+        var granted = run.Cards.Values
+            .Where(c => c.Owner == ECombatantId.Player && (c.Section == EInventorySection.Hand || c.Section == EInventorySection.Stash) && !ownedBefore.Contains(c.InstanceId))
+            .ToList();
+        Assert.NotEmpty(granted);
+        foreach (var item in granted)
+        {
+            var coreTpl = Repo.Value.GetCard(item.TemplateId.ToString());
+            Assert.NotNull(coreTpl);
+            var expectedClamped = SpawnQueryEngine.ClampToSupportedTier(coreTpl!, expectedTier switch
+            {
+                ETier.Silver => CardTier.Silver,
+                ETier.Gold => CardTier.Gold,
+                ETier.Diamond => CardTier.Diamond,
+                _ => CardTier.Gold,
+            });
+            Assert.Equal(expectedClamped.ToString(), item.Tier.ToString());
+        }
+    }
+
+    [Fact]
+    public void B288_EnsurePendingHour6PvpOpponentLocked_SyncsOpponentHeroWithPreview()
+    {
+        var rules = new CustomRunRuleSet();
+        var (run, engine) = CreateFreshRun(rules, EHero.Vanessa, seed: 20261224);
+        Assert.Null(engine.StartRun().Error);
+
+        run.State = ERunState.Choice;
+        run.Day = 3;
+        run.Hour = 6;
+        run.OpponentHero = EHero.Pygmalien; // 模拟残留的旧英雄字段
+        run.PendingPvpGhost = new PvpGhostPool.GhostBoard
+        {
+            BoardId = "b288_jules_d3",
+            Hero = "Jules",
+            DisplayName = "ChefPreview",
+            Day = 3,
+            Wins = 2,
+            Prestige = 15,
+            Level = 4,
+            HealthMax = 650,
+            Gold = 10,
+            Income = 5,
+            PoolPartition = PvpGhostPool.StandardPartition,
+            IsCustomRule = false,
+            Items = new List<PvpGhostPool.GhostItem>(),
+        };
+
+        var lockMethod = typeof(RunEngine).GetMethod(
+            "EnsurePendingHour6PvpOpponentLocked",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(lockMethod);
+
+        var events = new List<IGameSimEvent>();
+        lockMethod!.Invoke(engine, new object?[] { events });
+
+        Assert.NotNull(run.PendingPvpGhost);
+        Assert.NotNull(run.CurrentPvpOpponent);
+        var expectedHero = PvpGhostPool.ParseHero(run.PendingPvpGhost!.Hero);
+        Assert.Equal(expectedHero, run.CurrentPvpOpponent!.Hero);
+        Assert.Equal(expectedHero, run.OpponentHero);
+    }
 }

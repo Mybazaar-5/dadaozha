@@ -23,7 +23,7 @@ namespace BazaarLauncher.Modules.DesktopR16;
 internal sealed partial class Desktop : MonoBehaviour
 {
     const BindingFlags flags = BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-    static Desktop self;
+    internal static Desktop self;
     static Type advisor, auth;
     static Assembly host;
     static readonly object _zipLock = new object();
@@ -31,7 +31,7 @@ internal sealed partial class Desktop : MonoBehaviour
 
     internal static bool IsActive => self != null;
 
-    static object Get(object v, string k)
+    internal static object Get(object v, string k)
     {
         if (v == null) return null;
         var t = v as Type ?? v.GetType();
@@ -346,7 +346,7 @@ internal sealed partial class Desktop : MonoBehaviour
     }
 
     object lastEvent, lastState;
-    string summary, summary12;
+    internal string summary, summary12;
     List<int> states;
     static string Join(params string[] lines) => string.Join("\n", lines.Where(x => !string.IsNullOrWhiteSpace(x)));
 
@@ -529,7 +529,7 @@ internal sealed partial class Desktop : MonoBehaviour
     }
 
     RectTransform rendered7;
-    Vector2 canvas7, dimensions7, position7;
+    internal Vector2 canvas7, dimensions7, position7;
     object event7;
     Transform choice7;
     float height7;
@@ -539,7 +539,7 @@ internal sealed partial class Desktop : MonoBehaviour
         if (!IsEventPreviewEnabled())
         {
             if (Get(mod, "_encounterPreviewGo") is GameObject panelGo && panelGo && panelGo.activeSelf)
-                panelGo.SetActive(false);
+                R14.Visible(panelGo, false);
             return;
         }
         if (Get(mod, "_encounterPreviewRt") is not RectTransform panel || !panel || !panel.gameObject.activeInHierarchy) return;
@@ -622,6 +622,7 @@ internal sealed partial class Desktop : MonoBehaviour
         position7 = new Vector2(-14, dimensions7.y > size.y - 260 ? -26 : 0);
         panel.sizeDelta = dimensions7;
         panel.anchoredPosition = position7;
+        R14.Header(this, panel);
         LayoutRebuilder.ForceRebuildLayoutImmediate(panel);
         rendered7 = panel;
         canvas7 = size;

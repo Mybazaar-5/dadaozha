@@ -2869,23 +2869,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
     private static bool ItemBoardPlayRevealPrefix(object __instance, ref Task __result)
     {
-        if (BazaarLauncherPlugin.SkipBoardRevealEffect?.Value != true) return true;
-        if (__instance == null || _baseCardsForRevealField == null) return true;
-
-        try
-        {
-            if (_baseCardsForRevealField.GetValue(__instance) is not IList cards)
-            {
-                return true;
-            }
-            __result = FastRevealItemsAsync(cards);
-            return false;
-        }
-        catch (Exception ex)
-        {
-            DiagLog.SwallowOnce("QoL.ItemBoardPlayRevealPrefix", ex);
-            return true;
-        }
+        return R12.Board(__instance);
     }
 
     /// <summary>
@@ -3035,39 +3019,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
 
     private static bool SkillBoardPlayRevealPrefix(object __instance, ref Task __result)
     {
-        if (BazaarLauncherPlugin.SkipBoardRevealEffect?.Value != true) return true;
-        if (__instance == null || _baseCardsForRevealField == null) return true;
-
-        try
-        {
-            if (_baseCardsForRevealField.GetValue(__instance) is not IList cards)
-            {
-                return true;
-            }
-            for (int i = 0; i < cards.Count; i++)
-            {
-                var skillCtrl = cards[i];
-                if (skillCtrl == null || (skillCtrl is UnityEngine.Object suo && suo == null)) continue;
-                if (_skillControllerType != null && _skillControllerType.IsInstanceOfType(skillCtrl))
-                {
-                    try { _skillResetPosMethod?.Invoke(skillCtrl, new object[] { false }); } catch { }
-                    try { _skillResetRigMethod?.Invoke(skillCtrl, null); } catch { }
-                    try { _cardShowMethod?.Invoke(skillCtrl, new object[] { true }); } catch { }
-                    try { _skillShowVfxMethod?.Invoke(skillCtrl, null); } catch { }
-                }
-                else
-                {
-                    try { _cardShowMethod?.Invoke(skillCtrl, new object[] { true }); } catch { }
-                }
-            }
-            __result = Task.CompletedTask;
-            return false;
-        }
-        catch (Exception ex)
-        {
-            DiagLog.SwallowOnce("QoL.SkillBoardPlayRevealPrefix", ex);
-            return true;
-        }
+        return R12.Board(__instance);
     }
 
     // ── [减负 6] FastChestOpening（极速开箱全链路加速 + 场景浮条 + 批量直开汇总 + 藏品热同步）──

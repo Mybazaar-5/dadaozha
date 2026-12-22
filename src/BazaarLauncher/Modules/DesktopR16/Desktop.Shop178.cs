@@ -32,7 +32,7 @@ internal sealed partial class Desktop
     object Player178 => Get178(Get178(runData, "Run"), "Player");
     object State178 => Get178(runData, "CurrentState");
     object Rules178 => Get178(State178, "SelectionContextRules");
-    object Ctrl178(object c) => InvokeOn(Get178(runData, "CardAndSkillLookup"), "GetCardController", c);
+    internal object Ctrl178(object c) => InvokeOn(Get178(runData, "CardAndSkillLookup"), "GetCardController", c);
     bool Room178(string side, object c) => InvokeOn(Get178(Get178(Player178, side), "Container"), "HasSpaceFor", c) is true;
     bool Hold178 => Get178(runData, "IsInCombat") is true
         || Get178(runData, "IsStorageOpen") is true

@@ -660,4 +660,38 @@ public sealed class HextechOverhaulRegressionTests
             Assert.Equal(100, (int)Math.Round(normalCard.GetAttribute("RegenApplyAmount")));
         }
     }
+
+    [Fact]
+    public void B289_MirrorCloner_RespectsSizeOverride()
+    {
+        var largeTpl = FindCardByPredicate(c => c.Type == "Item" && c.Size == "Large", "Large Item");
+        var smallTpl = FindCardByPredicate(c => c.Type == "Item" && c.Size == "Small", "Small Item");
+        var hexSet = new HashSet<string>(StringComparer.Ordinal) { "hex_p_mirror_cloner" };
+
+        // 1. Large 模板被 SizeOverride 为 Small：幻镜宽度应为 1 且绝不写入 Tiny
+        {
+            var p1 = new PlayerState("p1", "P1", HeroNames.Vanessa, initialHealthMax: 1500, unlockedHandSlots: 10);
+            var card = MakeCard(largeTpl, "b289_large_to_small");
+            card.SizeOverride = CardSize.Small;
+            p1.Hand.TryPlaceOrShift(card, 0);
+
+            Assert.Equal(1, HextechCombatEngine.GetTinySizeWidth(card));
+            var phantom = HextechCombatEngine.TrySpawnMirrorClonerPhantom(p1, hexSet);
+            Assert.NotNull(phantom);
+            Assert.Equal(0, phantom!.GetAttribute("Tiny"));
+        }
+
+        // 2. Small 模板被 SizeOverride 为 Large：幻镜宽度应为 2 且应写入 Tiny=1
+        {
+            var p1 = new PlayerState("p1", "P1", HeroNames.Vanessa, initialHealthMax: 1500, unlockedHandSlots: 10);
+            var card = MakeCard(smallTpl, "b289_small_to_large");
+            card.SizeOverride = CardSize.Large;
+            p1.Hand.TryPlaceOrShift(card, 0);
+
+            Assert.Equal(2, HextechCombatEngine.GetTinySizeWidth(card));
+            var phantom = HextechCombatEngine.TrySpawnMirrorClonerPhantom(p1, hexSet);
+            Assert.NotNull(phantom);
+            Assert.Equal(1, phantom!.GetAttribute("Tiny"));
+        }
+    }
 }

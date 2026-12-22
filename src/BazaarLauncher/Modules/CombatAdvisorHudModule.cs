@@ -318,6 +318,7 @@ internal sealed class HoverPreviewStateMachine
         int targetSocket,
         long nowMs)
     {
+        R12.Enter(this, instanceId);
         if (string.IsNullOrWhiteSpace(instanceId))
         {
             return Clear();
@@ -1641,7 +1642,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private CancellationTokenSource _sseCts;
     private CancellationTokenSource _previewCts;
     private readonly object _asyncLock = new();
-    private int _previewRequestSeq;
+    internal int _previewRequestSeq;
     private int _pollInFlight;
     private volatile bool _sseConnected;
     private long _lastStateReceivedMs;
@@ -1653,15 +1654,15 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     // ── 数据状态缓存 ──────────────────────────────────────────────────────────
     private volatile AdvisorStateDto _latestState;
-    private volatile AdvisorPreviewResponseDto _activePreview;
+    internal volatile AdvisorPreviewResponseDto _activePreview;
     private volatile bool _stateDirty;
-    private volatile bool _previewDirty;
+    internal volatile bool _previewDirty;
     private readonly HashSet<string> _monsterMoreInFlight = new(StringComparer.OrdinalIgnoreCase);
     private volatile int _monsterMoreInFlightCount;
-    private readonly HoverPreviewStateMachine _hoverSm = new(HoverPreviewStateMachine.DefaultDebounceMs);
+    internal readonly HoverPreviewStateMachine _hoverSm = new(HoverPreviewStateMachine.DefaultDebounceMs);
 
     // ── 实时场景/配置监测状态 ─────────────────────────────────────────────────
-    private bool _wasInRun;
+    internal bool _wasInRun;
     private bool _cachedInRunState;
     private float _nextInRunProbeTime;
     private bool _lastStorageOpen;
@@ -1701,7 +1702,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private static PropertyInfo _cardCtrlIsVisibleProp;
     private static Type _cardPreviewBaseType;
 
-    private static Type _encounterCtrlType;
+    internal static Type _encounterCtrlType;
     private static FieldInfo _encounterPortraitField;
     private static PropertyInfo _encounterIsHeroPortraitProp;
 
@@ -1845,9 +1846,9 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private TextMeshProUGUI _collapsedEarSubText;
     private Image _collapsedEarDot;
 
-    private GameObject _collapsedPreviewStripGo;
+    internal GameObject _collapsedPreviewStripGo;
     private RectTransform _collapsedPreviewStripRt;
-    private TextMeshProUGUI _collapsedPreviewStripText;
+    internal TextMeshProUGUI _collapsedPreviewStripText;
 
     private GameObject _curvePanelGo;
     private RectTransform _curvePanelRt;
@@ -1865,9 +1866,9 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private TextMeshProUGUI _axisXMidText;
     private TextMeshProUGUI _axisXMaxText;
     private TextMeshProUGUI _curveLegendText;
-    private GameObject _previewBannerGo;
-    private TextMeshProUGUI _previewBannerTitleText;
-    private TextMeshProUGUI _previewBannerDetailText;
+    internal GameObject _previewBannerGo;
+    internal TextMeshProUGUI _previewBannerTitleText;
+    internal TextMeshProUGUI _previewBannerDetailText;
     private TextMeshProUGUI _controlStatsText;
 
     private readonly NativeUguiFactory.ButtonHandle[] _modeChipBtns = new NativeUguiFactory.ButtonHandle[3];
@@ -1893,22 +1894,22 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     // 4c. 右侧非战斗事件预览面板（按 templateId 内存缓存零延迟切换，自动避让右侧 F8/F5 贴边栏与右下战斗计时条）
     private readonly Dictionary<string, AdvisorEncounterPreviewDto> _encounterPreviewCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _encounterPreviewInFlight = new(StringComparer.OrdinalIgnoreCase);
-    private WeakReference<Component> _selectedEncounterRef;
-    private string _selectedEncounterTemplateId = string.Empty;
+    internal WeakReference<Component> _selectedEncounterRef;
+    internal string _selectedEncounterTemplateId = string.Empty;
     private string _encounterDismissedTemplateId = string.Empty;
-    private bool _encounterCardHovered;
-    private bool _encounterPreviewPanelHovered;
+    internal bool _encounterCardHovered;
+    internal bool _encounterPreviewPanelHovered;
     private float _encounterExitHideDeadline;
-    private volatile AdvisorEncounterPreviewDto _activeEncounterPreview;
+    internal volatile AdvisorEncounterPreviewDto _activeEncounterPreview;
     private volatile bool _encounterPreviewDirty;
     private string _lastRenderedEncounterPreviewKey = string.Empty;
-    private GameObject _encounterPreviewGo;
-    private RectTransform _encounterPreviewRt;
+    internal GameObject _encounterPreviewGo;
+    internal RectTransform _encounterPreviewRt;
     private TextMeshProUGUI _encounterPreviewTitleText;
     private TextMeshProUGUI _encounterPreviewDescText;
     private TextMeshProUGUI _encounterPreviewRulesText;
     private TextMeshProUGUI _encounterPreviewChoicesHeaderText;
-    private NativeUguiFactory.ScrollViewHandle _encounterPreviewScroll;
+    internal NativeUguiFactory.ScrollViewHandle _encounterPreviewScroll;
     private LayoutElement _encounterPreviewScrollLayout;
     private TextMeshProUGUI _encounterPreviewFooterText;
 
@@ -2520,6 +2521,8 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private void OnMainThreadTick()
     {
         if (!_moduleActive) return;
+        R12.Tick(this);
+        R12.Consume(this);
 
         // 1. 检测设置页热更新（单次整数读取，零开销）
         int cfgVer = BazaarLauncherPlugin.AdvisorHudConfigVersion;
@@ -3186,7 +3189,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         bool changed = _hoverSm.OnHoverEnter(instanceId, candidateType, targetInstanceId, targetSocket, NowMonotonicMs());
         if (changed)
         {
-            CancelPreviewRequestAndClear();
+            R12.Switch(this);
         }
     }
 
@@ -3215,13 +3218,13 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             : ReadCardControllerCardData(ctrlObj);
         string instanceId = cardObj != null ? GameInspector.GetMember(cardObj, "InstanceId")?.ToString() : string.Empty;
 
-        if (_hoverSm.OnHoverExit(instanceId))
+        if (R12.Exit(_hoverSm, instanceId))
         {
             CancelPreviewRequestAndClear();
         }
     }
 
-    private void CancelPreviewRequestAndClear()
+    internal void CancelPreviewRequestAndClear()
     {
         Interlocked.Increment(ref _previewRequestSeq);
         lock (_asyncLock)
@@ -3274,8 +3277,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
                 var preview = AdvisorHudCore.ParsePreviewJson(resp.Body);
                 if (preview != null && preview.Ok && _hoverSm.IsStillTargeting(candidateInstanceId))
                 {
-                    _activePreview = preview;
-                    _previewDirty = true;
+                    R12.Publish(this, preview, reqSeq, candidateInstanceId);
                 }
             }
             catch (OperationCanceledException) { }
@@ -4741,7 +4743,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         }
         if (_collapsedPreviewStripGo != null)
         {
-            bool stripVis = show && !_curvePanelExpanded && _activePreview != null && IsHoverPreviewFeatureEnabled();
+            bool stripVis = show && !_curvePanelExpanded && R12.Strip(_activePreview, this) && IsHoverPreviewFeatureEnabled();
             if (_collapsedPreviewStripGo.activeSelf != stripVis) _collapsedPreviewStripGo.SetActive(stripVis);
         }
 
@@ -4872,13 +4874,14 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
     private void ApplyActivePreviewToUi()
     {
-        var prev = _activePreview;
+        var prev = R12.Visible(_activePreview);
         if (prev == null || !prev.Ok || !IsHoverPreviewFeatureEnabled())
         {
             _curveGraphic?.ClearPreview();
-            if (_previewBannerGo != null && _previewBannerGo.activeSelf) _previewBannerGo.SetActive(false);
-            if (_collapsedPreviewStripGo != null && _collapsedPreviewStripGo.activeSelf) _collapsedPreviewStripGo.SetActive(false);
+            if (_previewBannerGo != null && _previewBannerGo.activeSelf) R12.Hide(_previewBannerGo, false, this);
+            if (_collapsedPreviewStripGo != null && _collapsedPreviewStripGo.activeSelf) R12.Hide(_collapsedPreviewStripGo, false, this);
             RefreshChartControlsAndAxisLabels();
+            R12.Format(this);
             return;
         }
 
@@ -5463,7 +5466,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         _encounterExitHideDeadline = Time.unscaledTime + 0.22f;
     }
 
-    private void DismissCurrentEncounterPreview()
+    internal void DismissCurrentEncounterPreview()
     {
         _encounterDismissedTemplateId = _selectedEncounterTemplateId ?? string.Empty;
         _encounterPreviewPanelHovered = false;
@@ -5556,7 +5559,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         var dto = _activeEncounterPreview;
         if (dto == null || !dto.Ok || !dto.Supported)
         {
-            if (_encounterPreviewGo.activeSelf) _encounterPreviewGo.SetActive(false);
+            if (_encounterPreviewGo.activeSelf) R14.Visible(_encounterPreviewGo, false);
             return;
         }
 
@@ -5713,7 +5716,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         if (_encounterPreviewGo == null) return;
         if (string.IsNullOrEmpty(_selectedEncounterTemplateId))
         {
-            if (_encounterPreviewGo.activeSelf) _encounterPreviewGo.SetActive(false);
+            if (_encounterPreviewGo.activeSelf) R14.Visible(_encounterPreviewGo, false);
             return;
         }
 
@@ -5769,7 +5772,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
         if (string.Equals(_selectedEncounterTemplateId, _encounterDismissedTemplateId, StringComparison.OrdinalIgnoreCase))
         {
-            if (_encounterPreviewGo.activeSelf) _encounterPreviewGo.SetActive(false);
+            if (_encounterPreviewGo.activeSelf) R14.Visible(_encounterPreviewGo, false);
             return;
         }
 
@@ -5791,7 +5794,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
 
         if (_encounterPreviewGo.activeSelf != canShow)
         {
-            _encounterPreviewGo.SetActive(canShow);
+            R14.Visible(_encounterPreviewGo, canShow);
         }
         if (canShow)
         {
@@ -5799,7 +5802,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         }
     }
 
-    private bool IsTrackedEncounterTooltipLocked()
+    internal bool IsTrackedEncounterTooltipLocked()
     {
         if (string.IsNullOrEmpty(_selectedEncounterTemplateId)) return false;
         try
@@ -6219,16 +6222,16 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
     private static bool IsCurvePanelFeatureEnabled()
         => BazaarLauncherPlugin.AdvisorShowCurvePanel == null || BazaarLauncherPlugin.AdvisorShowCurvePanel.Value;
 
-    private static bool IsHoverPreviewFeatureEnabled()
+    internal static bool IsHoverPreviewFeatureEnabled()
         => BazaarLauncherPlugin.AdvisorShowHoverPreviewCurve == null || BazaarLauncherPlugin.AdvisorShowHoverPreviewCurve.Value;
 
-    private static bool IsTooltipTriggerChainFeatureEnabled()
+    internal static bool IsTooltipTriggerChainFeatureEnabled()
         => BazaarLauncherPlugin.AdvisorShowTooltipTriggerChain == null || BazaarLauncherPlugin.AdvisorShowTooltipTriggerChain.Value;
 
     private static bool GetConfiguredLogScale()
         => BazaarLauncherPlugin.AdvisorCurveLogScale != null && BazaarLauncherPlugin.AdvisorCurveLogScale.Value;
 
-    private static int GetConfiguredWindowSeconds()
+    internal static int GetConfiguredWindowSeconds()
         => AdvisorHudCore.SanitizeWindowSeconds(BazaarLauncherPlugin.AdvisorCurveWindowSeconds?.Value ?? 30);
 
     private static bool IsInActiveRun()
@@ -6239,7 +6242,9 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
             {
                 return false;
             }
-            return GameInspector.GetDataRun() != null && GameInspector.GetDataCurrentState() != null;
+            object curState = GameInspector.GetDataCurrentState();
+            if (GameInspector.GetDataRun() == null || curState == null) return false;
+            return !GameInspector.IsEndOfRunAppStateName(curState.GetType().Name);
         }
         catch { return false; }
     }
@@ -6859,7 +6864,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         catch { return false; }
     }
 
-    private static bool IsStrictlyPlayerOwnedBoardCard(object cardObj)
+    internal static bool IsStrictlyPlayerOwnedBoardCard(object cardObj)
     {
         if (cardObj == null) return false;
         try
@@ -7255,7 +7260,7 @@ internal sealed class CombatAdvisorHudModule : IBuiltInPatchModule
         catch { return null; }
     }
 
-    private static object ReadTooltipCurrentCard(object tooltipCtrl)
+    internal static object ReadTooltipCurrentCard(object tooltipCtrl)
     {
         try
         {

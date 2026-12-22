@@ -1119,4 +1119,20 @@ public sealed class ClientLifecycleDecisionMathTests
 
         Assert.True(executedCases >= 83, $"双端共享真值用例矩阵应至少执行 83 组核心用例，实际={executedCases}");
     }
+
+    [Theory]
+    [InlineData("Gameplay", "EndRunDefeatState", false)]
+    [InlineData("Gameplay", "EndRunVictoryState", false)]
+    [InlineData("Gameplay", "EndOfRunScreen", false)]
+    [InlineData("Gameplay", "ChoiceState", true)]
+    [InlineData("Gameplay", "CombatState", true)]
+    [InlineData("Gameplay", "EncounterState", true)]
+    [InlineData("MainMenuScene", "ChoiceState", false)]
+    [InlineData("HeroSelectScene", "ChoiceState", false)]
+    [InlineData("Bootstrap", "EmptyState", false)]
+    public void EvaluateIsActiveInRunState_HidesHudOnSettlementAndLobby(
+        string scene, string appState, bool expected)
+    {
+        Assert.Equal(expected, ClientLifecycleDecisionMath.EvaluateIsActiveInRunState(scene, appState));
+    }
 }

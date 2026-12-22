@@ -2944,7 +2944,6 @@ public static class AuraEngine
                                 fixedStaging.AppendFrom(committedTags);
                             tagsMergedIntoFixed = true;
                         }
-                        BazaarCore.Combat.CoreAnomalyCounters.RecordAuraNonConvergent();
                         activeCyclicState ??= (p1.CyclicAuraRuntime ??= new CyclicAuraState());
                         InitializeActiveCyclicStateFromColdStart(
                             activeCyclicState,
@@ -2953,6 +2952,10 @@ public static class AuraEngine
                             p1, p2, scope, day, hour, repo, selectionCards, externalAuraCards, currentEncounterId, timeMs, sandstormActive,
                             effectiveRng, effectiveAuraSeed, effectiveLockState, visitedEncounters, ownerMap,
                             depFlyingGranters, trackSnapshots, scratch, perf);
+                        // BUG-TBPU：仅当成环冷启动未能建立受控 CyclicAuraState 时才计入全局 AuraNonConvergent 异常，
+                        // 避免合法反馈环在商店预览/拓扑切换重算时反复刷爆全局异常计数（如 delta=15 而单场 auraNonConv=0）。
+                        if (!activeCyclicState.HasActiveCycle)
+                            BazaarCore.Combat.CoreAnomalyCounters.RecordAuraNonConvergent();
                         finalTier1Staging = null;
                         finalDepStaging = null;
                         if (trackSnapshots) replayCyclicSnapshots = activeCyclicState.PrevSnapshots;

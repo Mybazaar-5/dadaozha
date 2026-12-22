@@ -112,6 +112,12 @@ public sealed class CombatModifiers
     /// <summary>是否启用沙暴（默认 true；可被具体野怪/模式覆盖）。</summary>
     public bool SandstormEnabled { get; init; } = true;
 
+    /// <summary>是否为无尽模式战斗（默认 false，保持普通模式与旧单测 100% 无副作用）。</summary>
+    public bool IsEndlessMode { get; init; }
+
+    /// <summary>无尽开局 4 秒保护期判定的战斗天数（仅在 IsEndlessMode=true 且 >= 15 时生效）。</summary>
+    public int EndlessOpeningGuardDay { get; init; }
+
     /// <summary>周期性环境冰冻间隔毫秒（0 表示不启用；frozen_wasteland = 4000）。</summary>
     public int PeriodicFreezeIntervalMs { get; init; }
 
@@ -263,6 +269,7 @@ public sealed class CombatModifiers
         || PeriodicEffects.Count > 0
         || P1CircularBoard
         || P2CircularBoard
+        || EndlessOpeningGuard.IsActive(IsEndlessMode, EndlessOpeningGuardDay)
         || P1CircularAdjacentChargeMs > 0
         || P2CircularAdjacentChargeMs > 0
         || (P1OpeningLagBurstMs > 0 && P1OpeningLagBoostPct > 0)
@@ -718,6 +725,8 @@ public sealed class CombatModifiers
             ShieldAndRegenMultiplierP2 = Math.Clamp(shieldRegenMultP2, 0.1, 10.0),
             SandstormStartOffsetMs = sandstormOffset,
             SandstormEnabled = true,
+            IsEndlessMode = rules?.IsEndlessEnabled == true,
+            EndlessOpeningGuardDay = rules?.IsEndlessEnabled == true ? Math.Max(0, day) : 0,
             PeriodicFreezeIntervalMs = freezeInterval,
             PeriodicFreezeDurationMs = freezeDuration,
             PeriodicEffects = periodicEffects != null ? periodicEffects.ToArray() : Array.Empty<PeriodicCombatMutatorEffect>(),

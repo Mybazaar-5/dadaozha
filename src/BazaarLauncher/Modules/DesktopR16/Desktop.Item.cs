@@ -8,7 +8,7 @@ namespace BazaarLauncher.Modules.DesktopR16;
 
 internal sealed partial class Desktop
 {
-    Component tooltip, source5;
+    internal Component tooltip, source5;
     string lastId, lastTier;
 
     void Clear() { tooltip = null; }

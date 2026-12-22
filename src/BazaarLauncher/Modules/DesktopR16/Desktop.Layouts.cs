@@ -155,7 +155,7 @@ internal sealed partial class Desktop
         return style12 == 2 ? big + "\n" + Dim12(label) : Dim12(label) + "\n" + big;
     }
 
-    string Details12(object b, int sec)
+    internal string Details12(object b, int sec)
     {
         if (b == null) return "等待棋盘数据";
         string F(double n) => double.IsNaN(n) ? "—" : n.ToString("0");

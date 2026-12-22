@@ -38,14 +38,14 @@ internal sealed partial class Desktop
     sealed class Source12 { public string source, drawn; }
     readonly ConditionalWeakTable<TMP_Text, Source12> originals12 = new ConditionalWeakTable<TMP_Text, Source12>();
 
-    string Read12(TMP_Text t)
+    internal string Read12(TMP_Text t)
     {
         var saved = originals12.GetOrCreateValue(t);
         if (saved.source == null || t.text != saved.drawn) saved.source = t.text ?? "";
         return saved.source;
     }
 
-    void Draw12(TMP_Text t, string s) { originals12.GetOrCreateValue(t).drawn = t.text = s; }
+    internal void Draw12(TMP_Text t, string s) { originals12.GetOrCreateValue(t).drawn = t.text = s; }
 
     static readonly Regex amount12 = new Regex(@"<[^>]+>|[+-]?\d+(?:\.\d+)?%?");
 
@@ -123,7 +123,7 @@ internal sealed partial class Desktop
             mr.sizeDelta = new Vector2(28, 28);
             mr.anchoredPosition = new Vector2(8, right14 == 0 || right14 == 2 ? -4 : -7);
             var badge = medal.GetComponent<Medal12>();
-            badge.form = right14;
+            badge.form = 0;
             badge.color = Tone12(tone);
             badge.SetVerticesDirty();
             var num = medal.Find("Index").GetComponent<TMP_Text>();
@@ -154,5 +154,6 @@ internal sealed partial class Desktop
             if (st == 1 && !s.Contains("#7DDEAA")) s = s.Replace("已满足", "<color=#7DDEAA>已满足</color>");
             Draw12(desc, Amounts12(s, !disabled));
         }
+        R14.Row(this, row, st);
     }
 }

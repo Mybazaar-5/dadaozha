@@ -1071,5 +1071,34 @@ public static class ClientLifecycleDecisionMath
             ? Layer1FifoAction.EnqueueSerialized
             : Layer1FifoAction.DispatchDirect;
     }
+    /// <summary>
+    /// 判定给定 AppState 名称是否为局末结算页（第 7 天胜/负等），防止结算页仍处于 Gameplay 场景时残留军师面板与战斗计时器。
+    /// </summary>
+    public static bool IsEndOfRunAppStateName(string? appStateName)
+    {
+        if (string.IsNullOrWhiteSpace(appStateName)) return false;
+        return appStateName.IndexOf("EndRunDefeat", StringComparison.OrdinalIgnoreCase) >= 0
+            || appStateName.IndexOf("EndRunVictory", StringComparison.OrdinalIgnoreCase) >= 0
+            || appStateName.IndexOf("EndOfRun", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    /// <summary>
+    /// 统一裁决当前场景与 AppState 是否处于活跃对局中（排除主大厅、选英雄、空状态与结算页）。
+    /// </summary>
+    public static bool EvaluateIsActiveInRunState(string? activeScene, string? appStateName)
+    {
+        if (string.Equals(activeScene, "MainMenuScene", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(activeScene, "HeroSelectScene", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (IsEndOfRunAppStateName(appStateName)) return false;
+        if (appStateName is "null" or "EmptyState" or "err"
+            && !string.Equals(activeScene, "Gameplay", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return true;
+    }
 #nullable restore
 }

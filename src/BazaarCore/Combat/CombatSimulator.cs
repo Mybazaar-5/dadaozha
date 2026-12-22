@@ -929,6 +929,7 @@ public static class CombatSimulator
 
         int nextBurnTickMs = 500;
         int nextPoisonTickMs = 1000;
+        bool endlessOpeningGuardActive = EndlessOpeningGuard.IsActive(mod.IsEndlessMode, mod.EndlessOpeningGuardDay);
         int nextRegenTickMs = 1000;
         int nextPeriodicFreezeMs = (mod.PeriodicFreezeIntervalMs > 0 && mod.PeriodicFreezeDurationMs > 0)
             ? mod.PeriodicFreezeIntervalMs
@@ -1880,6 +1881,10 @@ public static class CombatSimulator
             double pctRed = isRadiant ? 100.0 : SafeMath.ClampFinite(targetCard.GetAttribute(reductionAttr), 0.0, 100.0, 0.0);
             double flyingMult = (checkRadiantAndFlying && IsCardFlying(targetCard)) ? 0.5 : 1.0;
             int actual = SafeMath.ToSafeInt(ms * (1.0 - pctRed / 100.0) * flyingMult, 0, SafeMath.DefaultCombatMax);
+            if (endlessOpeningGuardActive && (evType == CombatEventType.FreezeApplied || evType == CombatEventType.SlowApplied))
+            {
+                actual = EndlessOpeningGuard.ScaleDurationMs(actual, true, mod.EndlessOpeningGuardDay, timeMs);
+            }
             var targetCardOwner = FindCardOwnerFast(targetCard, activeBoardOnly: true);
             if (hexRuntime != null && targetCardOwner != null)
             {
@@ -1974,7 +1979,7 @@ public static class CombatSimulator
             }
         }
 
-        static int ApplyPlayerDamageReduction(PlayerState target, double rawDmg)
+        int ApplyPlayerDamageReduction(PlayerState target, double rawDmg)
         {
             if (!double.IsFinite(rawDmg) || rawDmg <= 0) return 0;
             // D1-P2-07：先扣玩家级固定减伤 FlatDamageReduction（非负钳制），再应用 PercentDamageReduction
@@ -1983,7 +1988,10 @@ public static class CombatSimulator
             if (afterFlat <= 0) return 0;
             double red = SafeMath.ClampFinite(target.GetAttribute("PercentDamageReduction"), 0.0, 100.0, 0.0);
             if (red >= 100.0 - 1e-9) return 0;
-            return SafeMath.ToSafeInt(afterFlat * (1.0 - red / 100.0), 0, SafeMath.DefaultCombatMax);
+            double openingGuardMult = endlessOpeningGuardActive
+                ? EndlessOpeningGuard.GetEffectiveMultiplier(true, mod.EndlessOpeningGuardDay, timeMs)
+                : 1.0;
+            return SafeMath.ToSafeInt(afterFlat * (1.0 - red / 100.0) * openingGuardMult, 0, SafeMath.DefaultCombatMax);
         }
 
         double GetLagBurstMultiplier(PlayerState actor)

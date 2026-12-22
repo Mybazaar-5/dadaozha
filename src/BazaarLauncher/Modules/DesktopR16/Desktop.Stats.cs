@@ -11,11 +11,11 @@ namespace BazaarLauncher.Modules.DesktopR16;
 
 internal sealed partial class Desktop
 {
-    static double N(object x, string k, double missing = 0) => Get(x, k) is IConvertible v ? v.ToDouble(null) : missing;
-    static string Safe5(object x) => Regex.Replace(x?.ToString() ?? "", "<[^>]+>", "").Trim();
-    static IEnumerable<object> List5(object x, string k) => (Get(x, k) as IEnumerable)?.Cast<object>() ?? Enumerable.Empty<object>();
+    internal static double N(object x, string k, double missing = 0) => Get(x, k) is IConvertible v ? v.ToDouble(null) : missing;
+    internal static string Safe5(object x) => Regex.Replace(x?.ToString() ?? "", "<[^>]+>", "").Trim();
+    internal static IEnumerable<object> List5(object x, string k) => (Get(x, k) as IEnumerable)?.Cast<object>() ?? Enumerable.Empty<object>();
 
-    static double At5(object b, string k, int sec)
+    internal static double At5(object b, string k, int sec)
     {
         var c = Get(b, k + "Curve") as float[];
         int step = (int)N(b, "StepMs");
@@ -137,11 +137,11 @@ internal sealed partial class Desktop
         defense11.text = Kpi("总防御", "TotalDefense", "#71E6CD");
         string report = Stats(board, win, hoverId);
         int cut = report.IndexOf("<color=#FF99CE>单卡明细", StringComparison.Ordinal);
-        body5.text = Details12(board, win);
+        body5.text = R14.Bars(this, board, win);
         focus11.text = cut < 0 ? "" : report.Substring(cut).Replace("单卡明细   ", "");
         if (cut >= 0)
         {
-            var hint = showHint15 ? Tip5(board, hoverId) : "";
+            var hint = showHint15 ? R14.Empty(board, hoverId) : "";
             if (hint != "") focus11.text += "\n<size=93%><color=#F3D59D>" + hint + "</color></size>";
         }
         focus11.gameObject.SetActive(cut >= 0);
@@ -195,13 +195,12 @@ internal sealed partial class Desktop
 
     object banner5;
 
-    void Banner5()
+    internal void Banner5()
     {
         if (statsModule == null || hover7 != null) return;
         var p = Get(statsModule, "_activePreview");
         if (p != null && (Safe5(Get(p, "ActionNote")).StartsWith("选择事件") || Safe5(Get(p, "CandidateType")).Contains("Event")) && N(p, "DeltaDamage") == 0 && N(p, "DeltaDefense") == 0 && N(p, "DeltaKillTimeMs") == 0)
         {
-            if (Get(statsModule, "_previewBannerGo") is GameObject block && block && block.activeSelf) block.SetActive(false);
             return;
         }
         if (p == banner5 && Get(statsModule, "_previewBannerTitleText") is TMP_Text existing && existing && existing.text.StartsWith("预览 ")) return;
@@ -222,7 +221,7 @@ internal sealed partial class Desktop
     }
 
     bool showHint15;
-    object statsModule, statsState;
+    internal object statsModule, statsState;
     int statsWin;
     string hoverId, statsId;
     TMP_Text date5, body5;

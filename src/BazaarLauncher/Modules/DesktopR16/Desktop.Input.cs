@@ -393,6 +393,7 @@ internal sealed partial class Desktop
             {
                 CheckHover16(mod);
                 Tick14(mod);
+                R14.Watch(this);
                 bool modal = Modal16() || InIntro16();
                 if (modal || wasModal16)
                 {

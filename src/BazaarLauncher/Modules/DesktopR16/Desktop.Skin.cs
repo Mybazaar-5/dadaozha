@@ -37,8 +37,8 @@ internal sealed class TooltipPaper8 : MaskableGraphic
 internal sealed partial class Desktop
 {
     static readonly Color cream8 = new Color(1, .86f, .68f), gold8 = new Color(1, .77f, .39f);
-    TMP_Text head8, copy8;
-    Image frame8, rule8;
+    internal TMP_Text head8, copy8;
+    internal Image frame8, rule8;
     bool looked8;
 
     static object Base8(Component src, string key)

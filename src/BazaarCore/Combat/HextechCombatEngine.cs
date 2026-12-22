@@ -336,9 +336,9 @@ public static class HextechCombatEngine
     }
 
     internal static int GetTinySizeWidth(CardInstance c)
-        => c.Template.Size?.ToLowerInvariant() switch
+        => (c.SizeOverride ?? c.Template.CardSize) switch
         {
-            "large" => 2,
+            CardSize.Large => 2,
             _ => 1,
         };
 
@@ -388,7 +388,7 @@ public static class HextechCombatEngine
             phantom.StartSlot = slot;
             phantom.IsCombatTemporary = true;
             // Layer 1 硬红线：Tiny 仅写入属性层，严禁写入 ExtraTags；原模板已是 Small 的物品不写 Tiny，防客户端误开 _ISTINY_ON 拉伸卡面
-            if (phantom.Template.CardSize != CardSize.Small)
+            if ((phantom.SizeOverride ?? phantom.Template.CardSize) != CardSize.Small)
                 phantom.ModifyAttribute("Tiny", "Set", 1, DurationTarget.Combat);
             phantom.MarkAttributeDirty();
             self.Hand.Cards.Add(phantom);

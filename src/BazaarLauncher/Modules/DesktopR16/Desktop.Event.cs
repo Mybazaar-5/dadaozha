@@ -7,15 +7,15 @@ namespace BazaarLauncher.Modules.DesktopR16;
 
 internal sealed partial class Desktop
 {
-    Component eventSource7;
+    internal Component eventSource7;
     string hover7;
-    Component candidate16;
+    internal Component candidate16;
     string key16;
     object dto7;
     float leave7;
     GameObject masked7;
 
-    static bool IsEventPreviewEnabled()
+    internal static bool IsEventPreviewEnabled()
         => BazaarLauncherPlugin.AdvisorShowEventPreview == null
            || BazaarLauncherPlugin.AdvisorShowEventPreview.Value;
 
@@ -35,7 +35,7 @@ internal sealed partial class Desktop
         {
             InvokeOn(m, "ClearEncounterPreviewState");
             if (Get(m, "_encounterPreviewGo") is GameObject panel && panel && panel.activeSelf)
-                panel.SetActive(false);
+                R14.Visible(panel, false);
         }
     }
 
@@ -71,6 +71,7 @@ internal sealed partial class Desktop
 
     void SyncEvent7(object m)
     {
+        R12.Layout(this, m);
         if (!IsEventPreviewEnabled())
         {
             ClearEventPreview7(m);
@@ -87,7 +88,6 @@ internal sealed partial class Desktop
                 mask = extra ? candidate16.gameObject : panel;
             }
         }
-        if (hover7 != null && Get(m, "_previewBannerGo") is GameObject banner && banner && banner.activeSelf) banner.SetActive(false);
         if (masked7 == mask) return;
         if (masked7) MaskObject6(masked7, false);
         masked7 = mask;
@@ -123,7 +123,7 @@ internal sealed partial class Desktop
                 {
                     InvokeOn(mod, "ClearEncounterPreviewState");
                     if (Get(mod, "_encounterPreviewGo") is GameObject panel && panel && panel.activeSelf)
-                        panel.SetActive(false);
+                        R14.Visible(panel, false);
                 }
                 return false;
             }

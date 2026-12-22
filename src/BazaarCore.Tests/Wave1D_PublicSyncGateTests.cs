@@ -404,8 +404,8 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
             Assert.Contains("Mr.WaveYerh", md, StringComparison.Ordinal);
             Assert.Contains("Mbird🈷鳥", md, StringComparison.Ordinal);
             Assert.Contains("花瓣脱离花蕊（捐赠两次 & 阿里云 OSS 赞助）", md, StringComparison.Ordinal);
-            Assert.Contains("三位没留名字的好心人", md, StringComparison.Ordinal);
-            Assert.DoesNotContain("四位没留名字的好心人", md, StringComparison.Ordinal);
+            Assert.Contains("五位没留名字的好心人（其中一位已捐赠两次）", md, StringComparison.Ordinal);
+            Assert.DoesNotContain("三位没留名字的好心人", md, StringComparison.Ordinal);
             Assert.Contains("排名不分先后，赞助时欢迎备注昵称，将录入下期致谢墙", md, StringComparison.Ordinal);
             Assert.DoesNotContain(forbiddenServerCostWord, md, StringComparison.Ordinal);
             Assert.DoesNotContain(forbiddenSubsidyWord, md, StringComparison.Ordinal);
@@ -422,8 +422,8 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
         Assert.Contains("宣。鼎", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("十八", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("一条小鼬鼬", sponsorDialogSrc, StringComparison.Ordinal);
-        Assert.Contains("三位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
-        Assert.DoesNotContain("四位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("五位没留名字的好心人（其中一位已捐赠两次）", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("三位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
     }
 
     private static (int ExitCode, string StdOut, string StdErr) RunPublicSyncScan(string targetPath, bool checkCopyright)

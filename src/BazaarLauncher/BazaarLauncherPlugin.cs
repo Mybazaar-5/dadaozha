@@ -16,7 +16,7 @@ namespace BazaarLauncher;
 ///   - 自动扫描 BepInEx/plugins/BazaarMods/*.dll 与 BepInEx/mods/ 热加载外部第三方 IBazaarClientMod 扩展；
 ///   - OnDestroy 统一回收全部 Harmony 补丁、HTTP 取消令牌与运行时宿主对象，零僵尸补丁泄漏。
 /// </summary>
-[BepInPlugin(Guid, "BazaarLauncher", "17.9")]
+[BepInPlugin(Guid, "BazaarLauncher", "18.0")]
 public sealed class BazaarLauncherPlugin : BaseUnityPlugin
 {
     public const string Guid = "local.thebazaar.bazaarlauncher";
@@ -162,6 +162,8 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         HttpClientHub.ResetForStartup();
         DiagLog.InstallUnityErrorCapture();
         ModEventBus.BindMainThread();
+        StartupR11.Install();
+        R12.Install();
         MainThreadDispatcher.EnsureInstalled();
 
         Host = new ModuleHost();
@@ -215,7 +217,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
             is System.Reflection.AssemblyInformationalVersionAttribute[] attrs && attrs.Length > 0
             ? attrs[0].InformationalVersion.Split('+')[0]
-            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "17.9");
+            : (typeof(BazaarLauncherPlugin).Assembly.GetName().Version?.ToString(3) ?? "18.0");
         Log.LogInfo(
             $"BazaarLauncher {pluginVer} (BazaarModKit) 启动就绪 -> {ServerBase.Value} | 玩家={PlayerIdentity.ResolveName()} | 外部扩展={extCount}");
         Desktop.Handle(0, this);
@@ -283,7 +285,7 @@ public sealed class BazaarLauncherPlugin : BaseUnityPlugin
         AdvisorShowMonsterWinRate = Config.Bind("AdvisorHud", "ShowMonsterWinRate", true,
             "显示野怪三选一战前胜率徽标（支持 + 追加采样、开背包自动淡出与战后冻结回顾）。");
         AdvisorShowEventPreview = Config.Bind("AdvisorHud", "ShowEventPreview", true,
-            "点击/悬停奇遇事件时在右侧显示事件详情预览。");
+            "悬停事件时在右侧显示详情。内容较长时，可在事件头像或详情栏上滚动。");
         AdvisorShowStashDigest = Config.Bind("AdvisorHud", "ShowStashDigest", true,
             "背包关闭时在背包锚点旁显示实时摘要条（装配线拆解/加密货币估值/持有任务/包裹商人提醒）。");
         AdvisorShowCurvePanel = Config.Bind("AdvisorHud", "ShowCurvePanel", true,
