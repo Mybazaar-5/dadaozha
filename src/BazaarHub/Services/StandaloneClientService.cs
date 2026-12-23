@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -37,6 +38,18 @@ public sealed class StandaloneClientOperationResult
     public int RemovedStaleFiles { get; init; }
     public long CopiedBytes { get; init; }
     public StandaloneClientManifest? Manifest { get; init; }
+}
+
+/// <summary>
+/// 本地内置插件包（payload/）同步部署至独立客户端的结果摘要。
+/// </summary>
+public sealed class StandalonePayloadDeployResult
+{
+    public bool Success { get; init; }
+    public string PayloadSourceDirectory { get; init; } = string.Empty;
+    public int DeployedFiles { get; init; }
+    public int SkippedUpToDateFiles { get; init; }
+    public string Message { get; init; } = string.Empty;
 }
 
 /// <summary>
@@ -150,6 +163,295 @@ public sealed class StandaloneClientService
         string b = Path.GetFullPath(pathB).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
         return a.StartsWith(b, StringComparison.OrdinalIgnoreCase)
             || b.StartsWith(a, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 统一判定是否必须强制启用免 Steam 启动（BypassSteam = true）：
+    /// 只要是已剥离 steam_appid.txt 的独立客户端且非「纯净官方原版」模式，必须强制开启免 Steam，
+    /// 彻底杜绝进入 Loading 91% 时弹出「无法通过 Steam 验证身份」。
+    /// </summary>
+    public static bool ShouldForceBypassSteam(bool isIsolatedStandalone, ServerMode mode) =>
+        isIsolatedStandalone && mode != ServerMode.PureOfficial;
+
+    /// <summary>按目录分轨清单与当前模式判定是否必须强制启用免 Steam 启动。</summary>
+    public static bool ShouldForceBypassSteam(string? gameDir, ServerMode mode) =>
+        mode != ServerMode.PureOfficial && TryReadManifest(gameDir, out _);
+
+    /// <summary>
+    /// 按正式整包布局（&lt;pkgRoot&gt;\BazaarHub\ + &lt;pkgRoot&gt;\payload\）、平铺布局与开发仓库布局依次定位本地自带插件包目录。
+    /// </summary>
+    public static string? LocateBundledPayloadDirectory(string? hubBaseDirectory = null)
+    {
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddCandidate(string? dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            try
+            {
+                string full = Path.GetFullPath(dir).TrimEnd('\\', '/');
+                if (seen.Add(full))
+                {
+                    candidates.Add(full);
+                }
+            }
+            catch
+            {
+                // 忽略非法路径
+            }
+        }
+
+        (string hubExeDir, string packageRootDir) = OssOnlineUpdateService.ResolveHubLayoutDirectories(hubBaseDirectory);
+        AddCandidate(Path.Combine(packageRootDir, "payload"));
+        AddCandidate(Path.Combine(hubExeDir, "payload"));
+
+        void AddAncestorCandidates(string? startDir)
+        {
+            if (string.IsNullOrWhiteSpace(startDir)) return;
+            string cur;
+            try { cur = Path.GetFullPath(startDir); }
+            catch { return; }
+
+            for (int depth = 0; depth < 7; depth++)
+            {
+                AddCandidate(Path.Combine(cur, "payload"));
+                AddCandidate(Path.Combine(cur, "dist", "client", "payload"));
+                AddCandidate(Path.Combine(cur, "dist", "TheBazaar-自建服客户端", "payload"));
+
+                string? parent = Directory.GetParent(cur)?.FullName;
+                if (string.IsNullOrWhiteSpace(parent) || string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+
+        AddAncestorCandidates(string.IsNullOrWhiteSpace(hubBaseDirectory) ? AppContext.BaseDirectory : hubBaseDirectory);
+        if (string.IsNullOrWhiteSpace(hubBaseDirectory))
+        {
+            AddAncestorCandidates(Environment.CurrentDirectory);
+        }
+
+        foreach (string cand in candidates)
+        {
+            if (IsValidBundledPayloadDirectory(cand))
+            {
+                return cand;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsValidBundledPayloadDirectory(string payloadDir)
+    {
+        if (string.IsNullOrWhiteSpace(payloadDir) || !Directory.Exists(payloadDir))
+        {
+            return false;
+        }
+
+        bool hasWinhttp = File.Exists(Path.Combine(payloadDir, "winhttp.dll"));
+        bool hasDoorstop = File.Exists(Path.Combine(payloadDir, LauncherConstants.DoorstopConfigFileName));
+        bool hasBepCore = File.Exists(Path.Combine(payloadDir, "BepInEx", "core", "BepInEx.dll"));
+        bool hasLauncher = ResolvePayloadPluginSource(payloadDir, "BazaarLauncher.dll") != null;
+        bool hasModSdk = ResolvePayloadPluginSource(payloadDir, "BazaarModSdk.dll") != null;
+        return hasWinhttp && hasDoorstop && hasBepCore && hasLauncher && hasModSdk;
+    }
+
+    private static string? ResolvePayloadPluginSource(string payloadDir, string dllFileName)
+    {
+        string rootPath = Path.Combine(payloadDir, dllFileName);
+        if (File.Exists(rootPath)) return rootPath;
+        string pluginsPath = Path.Combine(payloadDir, "BepInEx", "plugins", dllFileName);
+        if (File.Exists(pluginsPath)) return pluginsPath;
+        return null;
+    }
+
+    /// <summary>
+    /// 将启动器随附的本地 payload/（winhttp.dll、doorstop_config.ini、BepInEx/core、3 个核心 DLL 及可选数据文件）
+    /// 自动同步部署到独立客户端目录：
+    /// - 首次克隆/导入或检测到插件缺失/旧版时当场自动补齐；
+    /// - 绝不覆盖玩家已有的 local.thebazaar.bazaarlauncher.cfg，且不降级已存在的新版插件 DLL。
+    /// </summary>
+    public StandalonePayloadDeployResult DeployBundledPayloadToGameDirectory(
+        string targetGameDir,
+        string? payloadSourceDirOverride = null,
+        string? hubBaseDirectory = null,
+        Action<string>? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(targetGameDir) || !Directory.Exists(targetGameDir))
+        {
+            return new StandalonePayloadDeployResult
+            {
+                Success = false,
+                Message = "游戏目录不存在，无法部署插件。"
+            };
+        }
+
+        string? payloadDir = !string.IsNullOrWhiteSpace(payloadSourceDirOverride)
+            ? Path.GetFullPath(payloadSourceDirOverride).TrimEnd('\\', '/')
+            : LocateBundledPayloadDirectory(hubBaseDirectory);
+
+        if (string.IsNullOrWhiteSpace(payloadDir) || !IsValidBundledPayloadDirectory(payloadDir))
+        {
+            string msg = "未在启动器目录中找到完整的本地插件包（payload），将在启动游戏时自动补齐。";
+            log?.Invoke($"[警告] {msg}");
+            return new StandalonePayloadDeployResult
+            {
+                Success = false,
+                PayloadSourceDirectory = payloadDir ?? string.Empty,
+                Message = msg
+            };
+        }
+
+        string dstRoot = Path.GetFullPath(targetGameDir).TrimEnd('\\', '/');
+        int deployed = 0;
+        int skipped = 0;
+        var errors = new List<string>();
+
+        static bool IsDebugArtifact(string fileName) =>
+            fileName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)
+            || fileName.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase);
+
+        void SyncFile(string srcPath, string relativeDstPath, bool onlyIfMissing, bool checkNoDowngrade)
+        {
+            if (!File.Exists(srcPath)) return;
+            try
+            {
+                string dstPath = SafePathAndZipGuard.ResolveSafeChildPath(dstRoot, relativeDstPath);
+                bool dstExists = File.Exists(dstPath);
+                if (dstExists)
+                {
+                    if (onlyIfMissing && new FileInfo(dstPath).Length > 0)
+                    {
+                        skipped++;
+                        return;
+                    }
+
+                    string srcSha = UpdateSyncService.ComputeFileSha256(srcPath);
+                    string dstSha = UpdateSyncService.ComputeFileSha256(dstPath);
+                    if (string.Equals(srcSha, dstSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        skipped++;
+                        return;
+                    }
+
+                    if (checkNoDowngrade && IsStrictlyOlderPeVersion(srcPath, dstPath))
+                    {
+                        skipped++;
+                        return;
+                    }
+                }
+
+                AtomicFileWriter.CopyFileAtomic(srcPath, dstPath);
+                deployed++;
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{relativeDstPath}: {ex.Message}");
+                log?.Invoke($"[警告] 部署插件文件 {relativeDstPath} 时跳过：{ex.Message}");
+            }
+        }
+
+        // 1. 根目录引导文件（winhttp.dll / .doorstop_version / doorstop_config.ini）
+        SyncFile(Path.Combine(payloadDir, "winhttp.dll"), "winhttp.dll", onlyIfMissing: false, checkNoDowngrade: false);
+        SyncFile(Path.Combine(payloadDir, ".doorstop_version"), ".doorstop_version", onlyIfMissing: false, checkNoDowngrade: false);
+        SyncFile(
+            Path.Combine(payloadDir, LauncherConstants.DoorstopConfigFileName),
+            LauncherConstants.DoorstopConfigFileName,
+            onlyIfMissing: true,
+            checkNoDowngrade: false);
+
+        // 2. 核心插件（BazaarLauncher.dll / BazaarModSdk.dll → BepInEx\plugins\）
+        string? srcLauncher = ResolvePayloadPluginSource(payloadDir, "BazaarLauncher.dll");
+        if (!string.IsNullOrEmpty(srcLauncher))
+        {
+            SyncFile(srcLauncher, Path.Combine(LauncherConstants.PluginsRelativeDir, "BazaarLauncher.dll"), onlyIfMissing: false, checkNoDowngrade: true);
+        }
+        string? srcModSdk = ResolvePayloadPluginSource(payloadDir, "BazaarModSdk.dll");
+        if (!string.IsNullOrEmpty(srcModSdk))
+        {
+            SyncFile(srcModSdk, Path.Combine(LauncherConstants.PluginsRelativeDir, "BazaarModSdk.dll"), onlyIfMissing: false, checkNoDowngrade: true);
+        }
+
+        // 3. BepInEx\core、BepInEx\patchers（含 BazaarPerfPreloader.dll）与 BepInEx\data
+        foreach (string sub in new[] { "core", "patchers", "data" })
+        {
+            string srcSubDir = Path.Combine(payloadDir, "BepInEx", sub);
+            if (!Directory.Exists(srcSubDir)) continue;
+            foreach (string srcFile in Directory.EnumerateFiles(srcSubDir, "*", SearchOption.AllDirectories))
+            {
+                if (IsDebugArtifact(srcFile)) continue;
+                string rel = Path.GetRelativePath(payloadDir, srcFile);
+                SyncFile(srcFile, rel, onlyIfMissing: false, checkNoDowngrade: sub == "patchers");
+            }
+        }
+
+        // 4. BepInEx\config（仅在缺失时补齐默认配置，绝不覆写玩家已有配置；预设文件 hub-presets.json 保持同步）
+        string srcCfgDir = Path.Combine(payloadDir, "BepInEx", "config");
+        if (Directory.Exists(srcCfgDir))
+        {
+            foreach (string srcFile in Directory.EnumerateFiles(srcCfgDir, "*", SearchOption.AllDirectories))
+            {
+                if (IsDebugArtifact(srcFile)) continue;
+                string rel = Path.GetRelativePath(payloadDir, srcFile);
+                bool isPreset = string.Equals(Path.GetFileName(srcFile), "hub-presets.json", StringComparison.OrdinalIgnoreCase);
+                SyncFile(srcFile, rel, onlyIfMissing: !isPreset, checkNoDowngrade: false);
+            }
+        }
+
+        var inspect = new GameLocatorService().InspectGameDirectory(dstRoot, "独立分轨客户端");
+        bool ok = inspect.IsBepInExReady;
+        string summary = ok
+            ? (deployed > 0
+                ? $"已自动部署启动插件（更新 {deployed} 个文件，跳过已最新 {skipped} 个）。"
+                : $"启动插件已是最新（校验 {skipped} 个文件就绪）。")
+            : $"插件部署未完全就绪（更新 {deployed} 个，异常 {errors.Count} 项）。";
+
+        log?.Invoke(ok ? $"[独立客户端] {summary}" : $"[警告] {summary}");
+        return new StandalonePayloadDeployResult
+        {
+            Success = ok,
+            PayloadSourceDirectory = payloadDir,
+            DeployedFiles = deployed,
+            SkippedUpToDateFiles = skipped,
+            Message = summary
+        };
+    }
+
+    private static bool IsStrictlyOlderPeVersion(string candidatePath, string existingPath)
+    {
+        try
+        {
+            string? candVer = ReadDisplayPeVersion(candidatePath);
+            string? existVer = ReadDisplayPeVersion(existingPath);
+            if (string.IsNullOrWhiteSpace(existVer))
+            {
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(candVer))
+            {
+                return true;
+            }
+            return SemVerComparer.IsLessThan(candVer, existVer);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? ReadDisplayPeVersion(string path)
+    {
+        FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(path);
+        string? raw = !string.IsNullOrWhiteSpace(fvi.ProductVersion) && SemVerComparer.TryParse(fvi.ProductVersion, out _)
+            ? fvi.ProductVersion
+            : (!string.IsNullOrWhiteSpace(fvi.FileVersion) ? fvi.FileVersion : fvi.ProductVersion);
+        string formatted = SemVerComparer.FormatDisplayVersion(raw);
+        return string.IsNullOrWhiteSpace(formatted) ? null : formatted;
     }
 
     /// <summary>

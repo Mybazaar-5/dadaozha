@@ -1483,16 +1483,28 @@ internal static partial class CompatAuditPatch
             bool staleSoMismatch = IsEncounterAssetSoMismatchedWithCurrentEncounter(__instance);
             bool stalePedestalSoOutsidePedestal = !inPedestalCtx && HasCurrentEncounterAssetPedestalFeature(__instance);
 
-            if (noEncounter || inHardNonPres || staleSoMismatch || stalePedestalSoOutsidePedestal)
+            var curPres = __state;
+            bool hasLivePres = IsUnityObjectAlive(curPres);
+            bool hasDirtyEncounterSo = IsUnityObjectAlive(_bmEncounterAssetSoField?.GetValue(__instance));
+            bool isLoading = _bmIsBoardStatePresLoadingProp?.GetValue(__instance) is bool b && b;
+
+            // 21.1 ReconcilePresentationAfterStateSyncAsync 每次正常同步都会进入 LoadBoardStatePresentation()：
+            // 无脏 _encounterAssetDataSO / BoardStatePresentation / IsBoardStatePresentationLoading 的常规同步直接静默放行，不打假告警不扫全场景
+            if (ClientLifecycleDecisionMath.ShouldShortCircuitLoadBoardStatePresentation(
+                    noEncounter: noEncounter,
+                    inHardNonPresentationState: inHardNonPres,
+                    staleSoMismatch: staleSoMismatch,
+                    stalePedestalSoOutsidePedestal: stalePedestalSoOutsidePedestal,
+                    hasDirtyEncounterSo: hasDirtyEncounterSo,
+                    hasLiveBoardStatePresentation: hasLivePres,
+                    isBoardStatePresentationLoading: isLoading))
             {
                 ClearStaleBoardManagerEncounterAssetSo(__instance,
                     $"LoadBoardStatePresentationPrefix(noEnc={noEncounter},nonPres={nonPresState},mismatch={staleSoMismatch},pedOut={stalePedestalSoOutsidePedestal})");
                 InvalidatePresentationLoads(__instance);
 
-                var curPres = __state;
-                bool isLoading = _bmIsBoardStatePresLoadingProp?.GetValue(__instance) is bool b && b;
                 bool forceImmediate = inHardNonPres && IsCombatOrReplayState();
-                if (curPres != null || isLoading)
+                if (hasLivePres || isLoading)
                 {
                     CleanupStalePedestalBoardPresentation(__instance,
                         "LoadBoardStatePresentationPrefix:" + (string.IsNullOrEmpty(nonPresState) ? "StaleOrNoEncounter" : nonPresState),

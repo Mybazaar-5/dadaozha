@@ -22,6 +22,9 @@ internal static partial class CompatAuditPatch
 {
     private static FieldInfo _legendSpawnedRowsField;
     private static FieldInfo _legendRendererTrayField;
+    private static FieldInfo _legendRendererControllerField;
+    private static MethodInfo _cardTooltipGetDisplayModeMethod;
+    private static FieldInfo _cardTooltipDisplayModeField;
     private static FieldInfo _tpcSecondaryCtrlField;
     private static int _legendTooltipDedupedCount;
     private static int _legendSecondaryTrayClearedCount;
@@ -50,6 +53,10 @@ internal static partial class CompatAuditPatch
 
             var legendRendererType = typeof(LegendRenderer);
             _legendRendererTrayField = legendRendererType.GetField("_tray", anyInst);
+            _legendRendererControllerField = legendRendererType.GetField("_controller", anyInst);
+            _cardTooltipGetDisplayModeMethod = typeof(CardTooltipController).GetMethod("GetDisplayMode", anyInst, null, Type.EmptyTypes, null)
+                ?? typeof(BaseTooltipController).GetMethod("GetDisplayMode", anyInst, null, Type.EmptyTypes, null);
+            _cardTooltipDisplayModeField = typeof(BaseTooltipController).GetField("_displayMode", anyInst);
 
             var renderLegendMethod = AccessTools.Method(
                 legendRendererType,
@@ -175,11 +182,14 @@ internal static partial class CompatAuditPatch
         try
         {
             if (__instance == null) return;
-            // 原版在走 primaryTooltipController.LegendTooltipTrayComponent 追加分支时不会触碰自身 _tray，
-            // 需清理自身 _tray 残留可见行，防止非 SecondaryUpgradeTooltip 模式（如锁定野怪看白板卡）露出旧词条。
-            if (primaryTooltipController != null
-                && primaryTooltipController.LegendTooltipTrayComponent != null
-                && keywordLegendEnabled
+            // 21.1 LegendRenderer.RenderLegend 仅当 _controller.GetDisplayMode() == SecondaryUpgradeTooltip 时走主卡托盘分支；
+            // 非升级副卡走自身 _tray 分支，严禁在非 SecondaryUpgradeTooltip 模式下误清副卡自身 _tray。
+            bool isSecondaryUpgradeMode = IsLegendRendererSecondaryUpgradeMode(__instance);
+            if (ClientLifecycleDecisionMath.ShouldClearSecondaryLegendTrayAfterRender(
+                    hasPrimaryTooltipController: primaryTooltipController != null,
+                    hasPrimaryLegendTray: primaryTooltipController?.LegendTooltipTrayComponent != null,
+                    keywordLegendEnabled: keywordLegendEnabled,
+                    isSecondaryUpgradeDisplayMode: isSecondaryUpgradeMode)
                 && _legendRendererTrayField?.GetValue(__instance) is LegendTooltipComponent tray
                 && tray != null)
             {
@@ -192,6 +202,23 @@ internal static partial class CompatAuditPatch
         catch (Exception ex)
         {
             DiagLog.SwallowOnce("CompatAuditPatch.LegendRendererRenderLegendPostfix", ex);
+        }
+    }
+
+    private static bool IsLegendRendererSecondaryUpgradeMode(LegendRenderer renderer)
+    {
+        try
+        {
+            object ctrl = _legendRendererControllerField?.GetValue(renderer);
+            if (ctrl == null) return false;
+            object modeObj = _cardTooltipGetDisplayModeMethod != null
+                ? _cardTooltipGetDisplayModeMethod.Invoke(ctrl, null)
+                : _cardTooltipDisplayModeField?.GetValue(ctrl);
+            return modeObj != null && string.Equals(modeObj.ToString(), "SecondaryUpgradeTooltip", StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
         }
     }
 

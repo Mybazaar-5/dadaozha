@@ -41,6 +41,7 @@ internal static class ClientLifecycleTruth
     private static FieldInfo _tpCardTooltipsBlockedField;
     private static FieldInfo _tpCardTooltipDataModelField;
     private static FieldInfo _tpCardTooltipControllerField;
+    private static FieldInfo _tpMobileTooltipSideSwapTaskField;
     private static FieldInfo _ttcNodeSeqCompField;
     private static FieldInfo _ttcHasShownField;
     private static FieldInfo _ttcCanvasGroupField;
@@ -48,6 +49,8 @@ internal static class ClientLifecycleTruth
     private static FieldInfo _ttcFadeInSeqField;
     private static FieldInfo _ttcFadeOutSeqField;
     private static FieldInfo _ttcMobileScrollRectField;
+    private static PropertyInfo _ttcMobileTooltipShowOffsetProp;
+    private static FieldInfo _ttcMobileTooltipShowOffsetField;
     private static FieldInfo _ttcIsLockedField;
     private static PropertyInfo _ttcCurrentCardProp;
     private static PropertyInfo _ttcCurrentTooltipDataProp;
@@ -560,6 +563,7 @@ internal static class ClientLifecycleTruth
             var tpType = tp.GetType();
             _tpCardTooltipDataModelField ??= tpType.GetField("_cardTooltipDataModel", anyInst);
             _tpCardTooltipControllerField ??= tpType.GetField("_cardTooltipController", anyInst);
+            _tpMobileTooltipSideSwapTaskField ??= tpType.GetField("_mobileTooltipSideSwapTask", anyInst);
         }
         if (ttc != null)
         {
@@ -571,6 +575,8 @@ internal static class ClientLifecycleTruth
             _ttcFadeInSeqField ??= ttcType.GetField("fadeInSequence", anyInst);
             _ttcFadeOutSeqField ??= ttcType.GetField("fadeOutSequence", anyInst);
             _ttcMobileScrollRectField ??= ttcType.GetField("_mobileSecondaryTooltipScrollRect", anyInst);
+            _ttcMobileTooltipShowOffsetProp ??= ttcType.GetProperty("MobileTooltipShowOffset", anyInst);
+            _ttcMobileTooltipShowOffsetField ??= ttcType.GetField("_mobileTooltipShowOffset", anyInst);
             _ttcIsLockedField ??= ttcType.GetField("isLocked", anyInst);
             _ttcCurrentCardProp ??= ttcType.GetProperty("CurrentCard", anyInst);
             _ttcCurrentTooltipDataProp ??= ttcType.GetProperty("CurrentTooltipData", anyInst);
@@ -756,10 +762,41 @@ internal static class ClientLifecycleTruth
             if (ReferenceEquals(cached, ttc) && _ttcCurrentTooltipDataProp?.GetValue(ttc) == null)
             {
                 _tpCardTooltipControllerField?.SetValue(tp, null);
-                _ttcHasShownField?.SetValue(ttc, false);
+                if (!IsDotweenActiveSafe(_ttcFadeInSeqField?.GetValue(ttc)))
+                {
+                    _ttcHasShownField?.SetValue(ttc, false);
+                }
             }
         }
         catch { }
+    }
+
+    private static bool IsMobileTooltipSideSwapInFlight(object tp)
+    {
+        if (tp == null || _tpMobileTooltipSideSwapTaskField == null) return false;
+        try
+        {
+            return _tpMobileTooltipSideSwapTaskField.GetValue(tp) is System.Threading.Tasks.Task swapTask
+                && !swapTask.IsCompleted;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static float ReadMobileTooltipShowOffsetSafe(object ttc)
+    {
+        if (ttc == null) return 0f;
+        try
+        {
+            if (_ttcMobileTooltipShowOffsetProp?.GetValue(ttc) is float pv && !float.IsNaN(pv) && !float.IsInfinity(pv))
+                return pv;
+            if (_ttcMobileTooltipShowOffsetField?.GetValue(ttc) is float fv && !float.IsNaN(fv) && !float.IsInfinity(fv))
+                return fv;
+        }
+        catch { }
+        return 0f;
     }
 
     /// <summary>
@@ -773,9 +810,13 @@ internal static class ClientLifecycleTruth
             var tp = Data.TooltipParentComponent;
             if (!IsUnityAlive(tp)) return;
             EnsureTooltipReconcileHandles(tp, null);
+            // 21.1 左右侧切换 SwapMobileTooltipSideAsync 进行中直接跳过，严禁中途清理或误记自愈
+            if (IsMobileTooltipSideSwapInFlight(tp)) return;
+
             var model = _tpCardTooltipDataModelField?.GetValue(tp) as NodeSequenceDataModel;
             var cachedTtc = _tpCardTooltipControllerField?.GetValue(tp) as Component;
-            if (cachedTtc != null) EnsureTooltipReconcileHandles(tp, cachedTtc);
+            bool hasCachedTtc = IsUnityAlive(cachedTtc);
+            if (hasCachedTtc) EnsureTooltipReconcileHandles(tp, cachedTtc);
 
             var seqProc = Data.SequenceProcessor;
             bool nodeActive = seqProc != null && model != null && seqProc.IsNodeActive(model);
@@ -784,8 +825,24 @@ internal static class ClientLifecycleTruth
             bool compCompleted = hasSpawned && ((_nscIsCompletedProp?.GetValue(spawnedComp) is bool c && c)
                 || (_nscIsCompletedBackingField?.GetValue(spawnedComp) is bool cb && cb));
             bool inPool = (hasSpawned && IsComponentInAssetPoolSafe(spawnedComp))
-                || (IsUnityAlive(cachedTtc) && IsComponentInAssetPoolSafe(cachedTtc));
-            bool isLocked = IsUnityAlive(cachedTtc) && _ttcIsLockedField?.GetValue(cachedTtc) is bool lk && lk;
+                || (hasCachedTtc && IsComponentInAssetPoolSafe(cachedTtc));
+            bool isLocked = hasCachedTtc && _ttcIsLockedField?.GetValue(cachedTtc) is bool lk && lk;
+            bool fadeInActive = hasCachedTtc && IsDotweenActiveSafe(_ttcFadeInSeqField?.GetValue(cachedTtc));
+            bool cachedHasCard = hasCachedTtc && _ttcCurrentCardProp?.GetValue(cachedTtc) != null;
+            bool cachedHasData = hasCachedTtc && _ttcCurrentTooltipDataProp?.GetValue(cachedTtc) != null;
+            bool cachedHasCardOrData = cachedHasCard || cachedHasData;
+
+            // 21.1 BUG-97QX：正常淡出归池（CurrentCard == null && CurrentTooltipData == null）静默清零 _cardTooltipController，
+            // 不记 node_inactive 自愈飞行事件，也不触碰正在淡入的活面板 _hasShown
+            if (hasCachedTtc && !cachedHasCardOrData && !fadeInActive && (!nodeActive || inPool))
+            {
+                _tpCardTooltipControllerField?.SetValue(tp, null);
+                if (!nodeActive)
+                {
+                    return;
+                }
+            }
+
             bool pastGrace = (Time.unscaledTime - _lastTooltipShowAttemptSec) >= 0.65;
 
             var action = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
@@ -794,8 +851,8 @@ internal static class ClientLifecycleTruth
                 isLocked: isLocked,
                 isLegendTrayOnlyMode: false,
                 isFadeOutActive: false,
-                isFadeInActive: false,
-                hasCurrentCardOrData: IsUnityAlive(cachedTtc),
+                isFadeInActive: fadeInActive,
+                hasCurrentCardOrData: cachedHasCardOrData,
                 isNodeActiveInProcessor: nodeActive,
                 hasSpawnedNodeComponent: hasSpawned,
                 isNodeCompleted: compCompleted,
@@ -811,7 +868,7 @@ internal static class ClientLifecycleTruth
             if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.EvictCompletedOrPooledBeforeShow && model != null)
             {
                 _tpCardTooltipControllerField?.SetValue(tp, null);
-                if (IsUnityAlive(cachedTtc)) _ttcHasShownField?.SetValue(cachedTtc, false);
+                if (hasCachedTtc && !fadeInActive) _ttcHasShownField?.SetValue(cachedTtc, false);
                 if (hasSpawned && spawnedComp is INodeSequence nodeSeq)
                 {
                     try { nodeSeq.ReturnToPool(); } catch { }
@@ -822,11 +879,11 @@ internal static class ClientLifecycleTruth
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"[BUG-UL5U][TooltipSync] 展示前驱逐已完结/入池 _cardTooltipDataModel (completed={compCompleted}, inPool={inPool})");
             }
-            else if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow && IsUnityAlive(cachedTtc))
+            else if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow && hasCachedTtc)
             {
                 _tpCardTooltipControllerField?.SetValue(tp, null);
                 try { _ttcClearCurrentCardMethod?.Invoke(cachedTtc, null); } catch { }
-                _ttcHasShownField?.SetValue(cachedTtc, false);
+                if (!fadeInActive) _ttcHasShownField?.SetValue(cachedTtc, false);
                 RecordFlightEvent("TOOLTIP_PRE_SHOW_CLEAR_GHOST", inPool ? "cached_in_pool" : (!nodeActive ? "node_inactive" : "no_spawned_comp"));
                 BazaarLauncherPlugin.Log?.LogWarning(
                     $"[BUG-UL5U][TooltipSync] 清理脱管/入池残留 _cardTooltipController (nodeActive={nodeActive}, inPool={inPool}, spawned={hasSpawned})");
@@ -853,6 +910,7 @@ internal static class ClientLifecycleTruth
             var tp = Data.TooltipParentComponent;
             if (!IsUnityAlive(tp)) return;
             EnsureTooltipReconcileHandles(tp, null);
+            if (IsMobileTooltipSideSwapInFlight(tp)) return;
             var ttc = _tpCardTooltipControllerField?.GetValue(tp) as Component;
             if (!IsUnityAlive(ttc)) return;
             EnsureTooltipReconcileHandles(tp, ttc);
@@ -897,12 +955,16 @@ internal static class ClientLifecycleTruth
             bool isMobileMode = tp.GetCurrentPlatformMode() == TheBazaar.UI.Tooltips.TooltipParentComponent.TooltipPlatformMode.Mobile;
             float scrollW = 0f;
             float scrollX = 0f;
+            bool isLeftAnchoredMobileTooltip = false;
+            float mobileShowOffset = 0f;
             RectTransform scrollRt = null;
             if (isMobileMode && _ttcMobileScrollRectField?.GetValue(ttc) is Component sr && IsUnityAlive(sr) && sr.transform is RectTransform rt)
             {
                 scrollRt = rt;
                 scrollW = rt.rect.width;
                 scrollX = rt.anchoredPosition.x;
+                isLeftAnchoredMobileTooltip = rt.anchorMax.x < 0.5f;
+                mobileShowOffset = ReadMobileTooltipShowOffsetSafe(ttc);
             }
 
             var action = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
@@ -923,7 +985,9 @@ internal static class ClientLifecycleTruth
                 canvasGroupAlpha: alpha,
                 isMobilePlatformMode: isMobileMode,
                 mobileScrollRectWidth: scrollW,
-                mobileScrollRectAnchoredX: scrollX);
+                mobileScrollRectAnchoredX: scrollX,
+                isLeftAnchoredMobileTooltip: isLeftAnchoredMobileTooltip,
+                mobileTooltipShowOffset: mobileShowOffset);
 
             if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None) return;
 
@@ -977,10 +1041,16 @@ internal static class ClientLifecycleTruth
             else if (action == ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect && scrollRt != null)
             {
                 var pos = scrollRt.anchoredPosition;
-                pos.x = -scrollW;
+                pos.x = ClientLifecycleDecisionMath.ComputeMobileTooltipShowXPosition(
+                    scrollW,
+                    isLeftAnchoredMobileTooltip,
+                    mobileShowOffset);
                 scrollRt.anchoredPosition = pos;
                 RecordFlightEvent("TOOLTIP_VISIBILITY_SELF_HEAL", "mobile_scrollrect_offscreen");
-                BazaarLauncherPlugin.Log?.LogWarning("[BUG-UL5U][TooltipVisHeal] 检测到移动端详情容器停在屏外右侧，已归位显示");
+                BazaarLauncherPlugin.Log?.LogWarning(
+                    isLeftAnchoredMobileTooltip
+                        ? "[BUG-UL5U][TooltipVisHeal] 检测到移动端左侧详情容器停在屏外，已归位显示"
+                        : "[BUG-UL5U][TooltipVisHeal] 检测到移动端右侧详情容器停在屏外，已归位显示");
             }
         }
         catch { }

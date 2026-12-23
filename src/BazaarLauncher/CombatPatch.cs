@@ -152,8 +152,10 @@ internal static class CombatPatch
     private static object _cardSizePresentationChangedEventObj;
     private static MethodInfo _cardSizePresentationChangedTriggerMethod;
     private static MethodInfo _sizeSyncLookupGetCardControllerMethod;
+    private static MethodInfo _isObservedFightBehindWatchedPlayerMethod;
     private static FieldInfo _itemCtrlGemControllerField;
     private static FieldInfo _itemCtrlTinyTransitionCardField;
+    private static PropertyInfo _gemGroupCardDataProp;
     private static MethodInfo _gemGroupInitGemsBoolMethod;
     private static MethodInfo _itemCtrlRefreshGemsMethod;
     private static MethodInfo _itemCtrlUpdateMultiCastMethod;
@@ -754,6 +756,7 @@ internal static class CombatPatch
                     label: "CombatSimHandler.SetSpeed");
             }
 
+            _isObservedFightBehindWatchedPlayerMethod = AccessTools.Method(handlerType, "IsObservedFightBehindWatchedPlayer", Type.EmptyTypes);
             var shouldFf = AccessTools.Method(handlerType, "ShouldFastForward");
             if (shouldFf != null)
             {
@@ -1048,10 +1051,30 @@ internal static class CombatPatch
         }
     }
 
+    private static bool IsObservedFightBehindWatchedPlayerSafe()
+    {
+        if (_isObservedFightBehindWatchedPlayerMethod == null) return false;
+        try
+        {
+            return _isObservedFightBehindWatchedPlayerMethod.Invoke(null, null) is bool behind && behind;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static void ShouldFastForwardPostfix(ref bool __result)
     {
         try
         {
+            // 21.1 锦标赛观战追帧：原版 ShouldFastForward() 因观战落后返回 true 时直接尊重，不被本地 1x 记忆倍速覆盖
+            if (global::BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldRespectVanillaFastForwardCatchUp(
+                    __result,
+                    IsObservedFightBehindWatchedPlayerSafe()))
+            {
+                return;
+            }
             if (_speedOverride > 0.1f)
             {
                 __result = _speedOverride > 1.5f;
@@ -3727,12 +3750,18 @@ internal static class CombatPatch
             if (tinyCard is Component comp && (comp.gameObject == null || !comp.gameObject.activeInHierarchy)) return;
 
             var gemCtrl = _itemCtrlGemControllerField?.GetValue(tinyCard);
-            if (gemCtrl != null && !(gemCtrl is UnityEngine.Object guo && guo == null) && _gemGroupInitGemsBoolMethod != null)
+            if (gemCtrl != null && !(gemCtrl is UnityEngine.Object guo && guo == null))
             {
-                _gemGroupInitGemsBoolMethod.Invoke(gemCtrl, new object[] { true });
+                _gemGroupCardDataProp ??= gemCtrl.GetType().GetProperty("CardData", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                bool gemHasCardData = _gemGroupCardDataProp == null || _gemGroupCardDataProp.GetValue(gemCtrl) != null;
+                if (gemHasCardData && _gemGroupInitGemsBoolMethod != null)
+                {
+                    _gemGroupInitGemsBoolMethod.Invoke(gemCtrl, new object[] { true });
+                }
             }
-            else
+            else if (_itemCtrlGemControllerField == null)
             {
+                // 仅在旧字段反射未命中时兜底 RefreshGems；21.1 下 GemController 异步加载尚未就绪（== null）时安全跳过防 NRE
                 _itemCtrlRefreshGemsMethod?.Invoke(tinyCard, null);
             }
 

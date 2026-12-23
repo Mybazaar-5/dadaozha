@@ -15,6 +15,8 @@ public sealed class CollectiblesAndClientAuditTests
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNameCaseInsensitive = true };
 
     private const string KarnokBeastFormId = "a416f947-7a14-7134-cb12-74f1c402bcd6";
+    private const string MissingAssetPyg10bId = "3809c54a-2d55-af74-0943-4dfa8b0c1631";
+    private const string MissingAssetJul08bId = "638754a0-3b58-16f4-6a8e-905815e8800a";
     private const string KarnokAnimatedEvolvingSkinId = "759b61d5-53e8-c5b4-18aa-0f2ff2559f2e";
 
     private static string ResolveRepoRoot()
@@ -53,16 +55,16 @@ public sealed class CollectiblesAndClientAuditTests
             .Where(x => string.Equals(x.Type, "hero_skin", StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        Assert.Equal(184, heroSkins.Count);
+        Assert.Equal(182, heroSkins.Count);
 
         var expectedHeroCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
         {
             ["Dooley"] = 31,
             ["Vanessa"] = 32,
-            ["Pygmalien"] = 34,
+            ["Pygmalien"] = 33,
             ["Stelle"] = 28,
             ["Mak"] = 27,
-            ["Jules"] = 22,
+            ["Jules"] = 21,
             ["Karnok"] = 7,
             ["Hero8"] = 3,
         };
@@ -86,13 +88,19 @@ public sealed class CollectiblesAndClientAuditTests
         Assert.False(TempoNetEndpoints.IsNonEquippableHeroSkin(karAnimated.Id, karAnimated.Type, karAnimated.InternalName));
         Assert.True(TempoNetEndpoints.IsCollectibleValidForLoadoutSlot(karAnimated, "hero_skin", "Karnok"));
 
-        // 巨型异常野兽变身皮肤 Skin_KAR_01_Creature 必须被精准拦截
+        // 巨型异常野兽变身皮肤 Skin_KAR_01_Creature 与 21.1 缺失 Addressables 资源的 2 款残缺皮肤必须被精准拦截
         Assert.DoesNotContain(heroSkins, x =>
             string.Equals(x.Id, KarnokBeastFormId, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(heroSkins, x =>
+            string.Equals(x.Id, MissingAssetPyg10bId, StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(heroSkins, x =>
+            string.Equals(x.Id, MissingAssetJul08bId, StringComparison.OrdinalIgnoreCase));
         Assert.True(TempoNetEndpoints.IsBlockedNonEquippableHeroSkinId(KarnokBeastFormId));
+        Assert.True(TempoNetEndpoints.IsBlockedNonEquippableHeroSkinId(MissingAssetPyg10bId));
+        Assert.True(TempoNetEndpoints.IsBlockedNonEquippableHeroSkinId(MissingAssetJul08bId));
         Assert.True(TempoNetEndpoints.IsNonEquippableHeroSkin(KarnokBeastFormId, "hero_skin", "Skin_KAR_01_Creature"));
 
-        // 全部 168 款白名单皮肤均不得被 IsNonEquippableHeroSkin 误杀，且全部通过槽位与归属校验
+        // 全部 182 款白名单皮肤均不得被 IsNonEquippableHeroSkin 误杀，且全部通过槽位与归属校验
         foreach (var skin in heroSkins)
         {
             Assert.False(
@@ -103,7 +111,7 @@ public sealed class CollectiblesAndClientAuditTests
                 $"白名单合法皮肤未通过配装槽位校验: {skin.Id} ({skin.InternalName})");
         }
 
-        // 核验 GameData.db 中所有非白名单 hero_skin 仅由 1 款黑名单变身皮肤构成（S21 白名单覆盖 1729/1730，零误删）
+        // 核验 GameData.db 中所有非白名单 hero_skin 仅由 3 款精准黑名单皮肤构成（21.1 白名单覆盖 1727/1730，零误删）
         var whitelistIds = new HashSet<string>(
             whitelist.Select(x => AccountStore.NormalizeCollectibleId(x.Id)),
             StringComparer.OrdinalIgnoreCase);
@@ -113,9 +121,13 @@ public sealed class CollectiblesAndClientAuditTests
                         && !whitelistIds.Contains(AccountStore.NormalizeCollectibleId(c.Id)))
             .ToList();
 
-        Assert.Equal(1, excludedDbSkins.Count);
+        Assert.Equal(3, excludedDbSkins.Count);
         Assert.Contains(excludedDbSkins, c =>
             string.Equals(c.Id, KarnokBeastFormId, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(excludedDbSkins, c =>
+            string.Equals(c.Id, MissingAssetPyg10bId, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(excludedDbSkins, c =>
+            string.Equals(c.Id, MissingAssetJul08bId, StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

@@ -755,6 +755,8 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
     private static FieldInfo _pickerVfxRootField;
     private static FieldInfo _pickerPlayableField;
     private static MethodInfo _pickerOnPlayableCompleteMethod;
+    private static MethodInfo _pickerCompleteExitMethod;
+    private static MethodInfo _pickerCancelHideTokenMethod;
     private static Type _fightMenuDialogType;
     private static MethodInfo _fightMenuIsInOptionMethod;
     private static WeakReference<object> _lastFightMenuRef;
@@ -1207,6 +1209,8 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
             _pickerOnPlayableCompleteMethod ??= pdType != null
                 ? _pickerMapType.GetMethod("OnPlayableComplete", anyInst, null, new[] { pdType }, null)
                 : _pickerMapType.GetMethod("OnPlayableComplete", anyInst);
+            _pickerCompleteExitMethod ??= _pickerMapType.GetMethod("CompleteExit", anyInst, null, Type.EmptyTypes, null);
+            _pickerCancelHideTokenMethod ??= _pickerMapType.GetMethod("CancelHideToken", anyInst, null, Type.EmptyTypes, null);
         }
 
         _fightMenuDialogType ??= GameInspector.FindTypeSafe("FightMenuDialog");
@@ -1324,11 +1328,18 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         _chestControllerType ??= GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.ChestController");
         if (_chestControllerType != null && _singleChestTimelineFields == null)
         {
-            _singleChestTimelineFields = new FieldInfo[SingleChestTimelineFieldNames.Length];
+            // 21.1 已删除 ChestController 上 10 个旧开箱 Timeline 字段（仅保留 selectionTimelineDirector / closedTimelineDirector），
+            // 仅收集存活字段并静默跳过已删除字段，绝不打告警
+            var liveFields = new List<FieldInfo>(SingleChestTimelineFieldNames.Length);
             for (int i = 0; i < SingleChestTimelineFieldNames.Length; i++)
             {
-                _singleChestTimelineFields[i] = _chestControllerType.GetField(SingleChestTimelineFieldNames[i], anyInst);
+                var fi = BazaarSdkV2Bridge.FindConditionalField(_chestControllerType, SingleChestTimelineFieldNames[i], anyInst);
+                if (fi != null)
+                {
+                    liveFields.Add(fi);
+                }
             }
+            _singleChestTimelineFields = liveFields.ToArray();
         }
 
         var chestWheelType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.ChestWheelController");
@@ -1740,13 +1751,16 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
         var chestCtrlType = GameInspector.FindTypeSafe("TheBazaar.Feature.Chest.Scene.ChestController");
         if (chestCtrlType != null)
         {
-            var cStart = AccessTools.Method(chestCtrlType, "Start", Type.EmptyTypes);
-            if (cStart != null)
+            // 21.1 ChestController 已删除旧单箱开箱 Timeline/VFX 字段与方法；仅当存在存活开箱时间线时条件挂接 Start，
+            // 同时继续通过 PatchConditionalMethod 静默跳过已删除的 LoadOpenVFX / PlayDisplayDuplicateAsync
+            if (chestType != null || (_singleChestTimelineFields != null && _singleChestTimelineFields.Length > 2))
             {
-                patcher.TryPatchMethod(
-                    cStart,
+                BazaarSdkV2Bridge.PatchConditionalMethod(
+                    patcher,
+                    chestCtrlType,
+                    "Start",
+                    Type.EmptyTypes,
                     postfix: AccessTools.Method(typeof(QoLConvenienceModule), nameof(ChestControllerStartPostfix)),
-                    optional: true,
                     label: "QoL.ChestController.Start");
             }
             BazaarSdkV2Bridge.PatchConditionalMethod(
@@ -2410,7 +2424,40 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                 return;
             }
 
-            if (nowRealtime - stuckSince < thresholdSec) return;
+            // 21.1 原生已具备 CompleteExit() / 10s 超时收口：只要任意退场 Director 正在正常播放，严禁 2.0s 误判假死锁刷 PICKER_DEADLOCK_BROKEN
+            bool has21CompleteExit = _pickerCompleteExitMethod != null || CompatAuditPatch.HasNativeEncounterPickerCompleteExit21();
+            bool anyPlayingDir = false;
+            if (has21CompleteExit)
+            {
+                anyPlayingDir = CompatAuditPatch.HasAnyTrackedPlayingPickerDirector();
+                if (!anyPlayingDir && pickerRefs != null)
+                {
+                    for (int i = 0; i < pickerRefs.Count; i++)
+                    {
+                        if (pickerRefs[i].TryGetTarget(out var inst)
+                            && inst != null
+                            && !(inst is UnityEngine.Object uo && uo == null))
+                        {
+                            var p = _pickerPlayableField?.GetValue(inst);
+                            if (CompatAuditPatch.IsPlayableDirectorPlayingPublic(p))
+                            {
+                                anyPlayingDir = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldTriggerEncounterPickerDeadlockSelfHeal(
+                    hasNativeCompleteExit21: has21CompleteExit,
+                    hasAnyLivePlayingExitDirector: anyPlayingDir,
+                    elapsedSec: nowRealtime - stuckSince,
+                    legacyThresholdSec: thresholdSec,
+                    playingHardCapSec: 8.0))
+            {
+                return;
+            }
 
             // 超过阈值仍未收尾：对全部已追踪 Picker 实例执行安全自愈复位，并联动清理 SequenceProcessor 僵尸节点
             stuckSince = -1f;
@@ -2425,6 +2472,10 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                         pickerRefs.RemoveAt(i);
                         continue;
                     }
+                    if (_pickerCancelHideTokenMethod != null)
+                    {
+                        try { _pickerCancelHideTokenMethod.Invoke(inst, null); } catch { }
+                    }
                     var playable = _pickerPlayableField?.GetValue(inst) as Component;
                     if (playable != null)
                     {
@@ -2433,7 +2484,7 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                             disableLineRenderers: true,
                             deactivateBoundVfx: true);
                         TimeScaleScopeManager.StopDirectorSafe(playable);
-                        if (_pickerOnPlayableCompleteMethod != null)
+                        if (_pickerCompleteExitMethod == null && _pickerOnPlayableCompleteMethod != null)
                         {
                             _pickerOnPlayableCompleteMethod.Invoke(inst, new object[] { playable });
                         }
@@ -2448,6 +2499,10 @@ internal sealed class QoLConvenienceModule : IBuiltInPatchModule
                         {
                             vfxRoot.SetActive(false);
                         }
+                    }
+                    if (_pickerCompleteExitMethod != null)
+                    {
+                        try { _pickerCompleteExitMethod.Invoke(inst, null); } catch { }
                     }
                 }
             }

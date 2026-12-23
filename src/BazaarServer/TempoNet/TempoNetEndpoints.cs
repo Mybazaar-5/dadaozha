@@ -2052,11 +2052,22 @@ public static class TempoNetEndpoints
     /// <summary>问题 #4：仅供战内变身演出、严禁玩家/对手装备的内部英雄形态皮肤黑名单（规范化无横杠小写）。</summary>
     public const string KarnokBeastFormNonEquippableSkinNormId = "a416f9477a147134cb1274f1c402bcd6";
 
-    /// <summary>判定指定藏品 ID 是否属于严禁装备的内部变身皮肤黑名单（保留战斗内 PortraitSwapSystem 变身，仅阻断藏品/配装/宝箱/特惠）。</summary>
+    /// <summary>21.1 catalog.bin 缺失 32 位 GUID SkinAssetDataSO Location 的残缺皮肤黑名单（下发必抛 Addressables InvalidKeyException）。</summary>
+    public const string MissingAssetPyg10bSkinNormId = "3809c54a2d55af7409434dfa8b0c1631";
+    public const string MissingAssetJul08bSkinNormId = "638754a03b5816f46a8e905815e8800a";
+
+    private static readonly HashSet<string> BlockedHeroSkinNormIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        KarnokBeastFormNonEquippableSkinNormId,
+        MissingAssetPyg10bSkinNormId,
+        MissingAssetJul08bSkinNormId,
+    };
+
+    /// <summary>判定指定藏品 ID 是否属于严禁装备/下发的英雄皮肤黑名单（含战内变身形态与 21.1 缺失 Addressables 资源的残缺皮肤）。</summary>
     public static bool IsBlockedNonEquippableHeroSkinId(string? collectibleId)
     {
         string norm = AccountStore.NormalizeCollectibleId(collectibleId);
-        return string.Equals(norm, KarnokBeastFormNonEquippableSkinNormId, StringComparison.OrdinalIgnoreCase);
+        return !string.IsNullOrEmpty(norm) && BlockedHeroSkinNormIds.Contains(norm);
     }
 
     /// <summary>判定藏品条目是否为不可装备的内部变身英雄皮肤（显式黑名单或 hero_skin 且 InternalName 含 _Creature 变身形态标记）。</summary>

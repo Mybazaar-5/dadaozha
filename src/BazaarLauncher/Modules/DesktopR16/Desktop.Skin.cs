@@ -51,13 +51,30 @@ internal sealed partial class Desktop
         return null;
     }
 
+    static Component FirstNonNullComponent8(object candidate)
+    {
+        if (candidate is Component single) return single ? single : null;
+        if (candidate is System.Array arr)
+        {
+            for (int i = 0; i < arr.Length; i++)
+            {
+                if (arr.GetValue(i) is Component c && c)
+                    return c;
+            }
+        }
+        return null;
+    }
+
     void Acquire8(Component c)
     {
         if (!c || head8 && copy8 && frame8 && rule8 || c.GetType().Name != "CardTooltipController") return;
         head8 = Base8(c, "headerText") as TMP_Text;
         frame8 = Base8(c, "backgroundImage") as Image;
         rule8 = Base8(c, "dividerImage") as Image;
-        var passive = Base8(c, "passiveEffectText") as Component;
+        // 21.1 已删除单字段 passiveEffectText，改为 passiveEffectObjects[] / activeEffectObjects[]
+        var passive = FirstNonNullComponent8(Base8(c, "passiveEffectObjects"))
+            ?? FirstNonNullComponent8(Base8(c, "activeEffectObjects"))
+            ?? Base8(c, "passiveEffectText") as Component;
         copy8 = passive ? Base8(passive, "textObject") as TMP_Text : null;
         if (!copy8 && passive) copy8 = passive.GetComponentInChildren<TMP_Text>(true);
         Debug.Log($"[PC-R16] skin {head8?.font?.name} {copy8?.font?.name} frame={frame8?.sprite?.name} {frame8?.type} divider={rule8?.sprite?.name}");

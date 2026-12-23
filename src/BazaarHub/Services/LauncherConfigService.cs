@@ -246,9 +246,17 @@ public sealed class LauncherConfigService
                 break;
         }
 
-        if (mode != ServerMode.PureOfficial && bypassSteam.HasValue)
+        bool forceBypassSteam = StandaloneClientService.ShouldForceBypassSteam(gameDir, mode);
+        if (mode != ServerMode.PureOfficial)
         {
-            doc.SetValue("General", "BypassSteam", bypassSteam.Value ? "true" : "false");
+            if (forceBypassSteam)
+            {
+                doc.SetValue("General", "BypassSteam", "true");
+            }
+            else if (bypassSteam.HasValue)
+            {
+                doc.SetValue("General", "BypassSteam", bypassSteam.Value ? "true" : "false");
+            }
         }
 
         if (unlockEverything.HasValue)

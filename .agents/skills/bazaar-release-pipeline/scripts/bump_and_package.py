@@ -134,6 +134,14 @@ def run_cmd(cmd, cwd: Path, redact_tokens: list[str] | None = None):
         raise RuntimeError(f"命令执行失败 (exit={res.returncode}): {' '.join(shown_parts)}")
 
 
+def run_gamedata_zip_sync_gate(root: Path) -> None:
+    sync_script = root / "tools" / "sync_gamedata_exports.py"
+    if not sync_script.is_file():
+        raise FileNotFoundError(f"缺少数据压缩包同步门禁脚本: {sync_script}")
+    print("[GATE] 同步并校验权威 GameData.db <-> GameData.db.zip 一致性 (sync_gamedata_exports.py --sync-zip --check)...")
+    run_cmd([sys.executable, str(sync_script), "--sync-zip", "--check"], root)
+
+
 def run_architecture_gate(root: Path) -> None:
     doctor = root / "tools" / "compat_doctor.py"
     db = root / "dist" / "data" / "GameData.db"
@@ -413,7 +421,9 @@ def build_private_release_zip(
     return out_zip
 
 
-def package_all(root: Path, steam_dir: Path | None) -> None:
+def package_all(root: Path, steam_dir: Path | None, ensure_gamedata_zip_synced: bool = True) -> None:
+    if ensure_gamedata_zip_synced:
+        run_gamedata_zip_sync_gate(root)
     dist = root / "dist"
     deploy_preset = resolve_deploy_remote_preset()
     deploy_remote_url = resolve_deploy_remote_url()
@@ -751,13 +761,18 @@ def main() -> int:
     root = find_repo_root()
     steam_dir = None if args.no_steam else detect_steam_dir(args.steam_dir)
 
+    gamedata_zip_synced = False
+    if args.package:
+        run_gamedata_zip_sync_gate(root)
+        gamedata_zip_synced = True
+
     if (args.bump or args.package or args.verify) and not args.skip_compat_doctor:
         run_architecture_gate(root)
 
     if args.bump:
         bump_version(root, args.bump)
     if args.package:
-        package_all(root, steam_dir)
+        package_all(root, steam_dir, ensure_gamedata_zip_synced=not gamedata_zip_synced)
     if args.verify:
         verify_all(root, steam_dir)
     if args.build_private_release_zip:

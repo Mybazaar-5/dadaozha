@@ -842,12 +842,27 @@ public static class ClientLifecycleDecisionMath
         ClearPooledGhostAndReshow = 2,
         /// <summary>活节点已过淡入窗口但 CanvasHider/RootCanvas 关闭或 CanvasGroup.alpha &lt; 0.9：立即恢复画布与透明度。</summary>
         RestoreHiddenCanvasOrAlpha = 3,
-        /// <summary>移动端右侧滑入容器在淡入完成后仍停在屏外右侧（anchoredPosition.x &gt; -rectWidth * 0.5）：归位到 -rectWidth。</summary>
+        /// <summary>移动端滑入容器在淡入完成后仍停在屏外（右锚点 anchoredX &gt; -rectWidth * 0.5 或左锚点 anchoredX &lt; +rectWidth * 0.5）：归位到对应侧显示位。</summary>
         SnapOffscreenMobileScrollRect = 4,
     }
 
     /// <summary>
-    /// BUG-UL5U（点击商店物品放大但右侧详情面板完全不可见）纯决策真值表（PC / Android 1:1 语义镜像，零 Unity 依赖）：
+    /// BUG-97QX：双端统一移动端 Tooltip 展开显示位 X 坐标公式（对齐 21.1 <c>MobileTooltipFadeAnimator.GetShowXPosition</c>）：
+    /// - 左锚点（<c>anchorMax.x &lt; 0.5f</c>）：<c>+rectWidth + showOffset</c>（正数）；
+    /// - 右锚点（<c>anchorMax.x &gt;= 0.5f</c>）：<c>-rectWidth - showOffset</c>（负数）。
+    /// </summary>
+    public static float ComputeMobileTooltipShowXPosition(
+        float rectWidth,
+        bool isLeftAnchored,
+        float showOffset = 0f)
+    {
+        float safeWidth = (float.IsNaN(rectWidth) || float.IsInfinity(rectWidth) || rectWidth < 0f) ? 0f : rectWidth;
+        float safeOffset = (float.IsNaN(showOffset) || float.IsInfinity(showOffset)) ? 0f : showOffset;
+        return isLeftAnchored ? (safeWidth + safeOffset) : (-safeWidth - safeOffset);
+    }
+
+    /// <summary>
+    /// BUG-UL5U / BUG-97QX（点击商店物品放大但详情面板不可见 / 左锚点坐标镜像）纯决策真值表（PC / Android 1:1 语义镜像，零 Unity 依赖）：
     /// 统一裁决展示前节点驱逐（Race A）与运行期视觉自愈（Race A 脱管幽灵 + Race B CanvasHider/Alpha/MobileScrollRect 屏外滞留）。
     /// </summary>
     public static PrimaryTooltipVisibilityAction EvaluatePrimaryTooltipVisibilityReconcile(
@@ -868,8 +883,12 @@ public static class ClientLifecycleDecisionMath
         float canvasGroupAlpha,
         bool isMobilePlatformMode,
         float mobileScrollRectWidth,
-        float mobileScrollRectAnchoredX)
+        float mobileScrollRectAnchoredX,
+        bool isLeftAnchoredMobileTooltip = false,
+        float mobileTooltipShowOffset = 0f)
     {
+        _ = mobileTooltipShowOffset;
+
         if (isCardToCardTransitionActive || isLocked || isLegendTrayOnlyMode)
             return PrimaryTooltipVisibilityAction.None;
 
@@ -877,6 +896,8 @@ public static class ClientLifecycleDecisionMath
         {
             if (isNodeActiveInProcessor && hasSpawnedNodeComponent && (isNodeCompleted || isControllerInPool))
                 return PrimaryTooltipVisibilityAction.EvictCompletedOrPooledBeforeShow;
+            if (isFadeInActive && !isNodeCompleted && !isControllerInPool)
+                return PrimaryTooltipVisibilityAction.None;
             if (hasCurrentCardOrData && (!isNodeActiveInProcessor || isControllerInPool || (!hasSpawnedNodeComponent && pastShowGraceWindow)))
                 return PrimaryTooltipVisibilityAction.ClearPooledGhostAndReshow;
             return PrimaryTooltipVisibilityAction.None;
@@ -897,8 +918,14 @@ public static class ClientLifecycleDecisionMath
                 return PrimaryTooltipVisibilityAction.RestoreHiddenCanvasOrAlpha;
             if (isMobilePlatformMode
                 && !float.IsNaN(mobileScrollRectWidth) && !float.IsNaN(mobileScrollRectAnchoredX)
-                && mobileScrollRectWidth > 10f && mobileScrollRectAnchoredX > -mobileScrollRectWidth * 0.5f)
-                return PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect;
+                && mobileScrollRectWidth > 10f)
+            {
+                bool isOffscreen = isLeftAnchoredMobileTooltip
+                    ? (mobileScrollRectAnchoredX < mobileScrollRectWidth * 0.5f)
+                    : (mobileScrollRectAnchoredX > -mobileScrollRectWidth * 0.5f);
+                if (isOffscreen)
+                    return PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect;
+            }
         }
 
         return PrimaryTooltipVisibilityAction.None;
@@ -1099,6 +1126,200 @@ public static class ClientLifecycleDecisionMath
             return false;
         }
         return true;
+    }
+
+    /// <summary>
+    /// BUG-RYJT / BUG-GNLH（21.1 将 <c>ShowAlternate()</c> 迁入 <c>BoardManager.FlipSocketsAndCarpet()</c>）：
+    /// 放行活跃 <c>ReplayState</c> 且 <c>IsBoardFlipped == true</c>（含 <c>IsRecapViewOpen || IsReplaying</c>）以及 20.x Recap 态的合法调用，
+    /// 仅在真正离态/退出或翻回正面后拦截，杜绝 21.1 回放翻桌空棋盘。
+    /// </summary>
+    public static bool ShouldAllowBoardDeckShowAlternate(
+        bool isInReplayState,
+        bool isReplayExitRequested,
+        bool isBoardFlipped,
+        bool isRecapViewOpen,
+        bool isReplaying)
+    {
+        if (!isInReplayState || isReplayExitRequested)
+            return false;
+        return isRecapViewOpen || (isBoardFlipped && isReplaying);
+    }
+
+    /// <summary>
+    /// 21.1 <c>ShowRecapView</c> 并行造卡（<c>_recapCardsBuildTask = BuildRecapCardsAsync()</c> 后立即 <c>FlipBoard()</c>）在途判定真值：
+    /// 1) 优先以 21.1 权威 <paramref name="isRecapBuildTaskInFlight"/> 为准；
+    /// 2) 21.1 下当 <c>IsRecapViewOpen == true</c> 且造卡任务已结束时自动解锁；
+    /// 3) 兼容 20.x（无 <c>_recapCardsBuildTask</c>）沿用 <paramref name="legacyShowRecapInFlight"/> + 超时兜底。
+    /// </summary>
+    public static bool EvaluateRecapViewLoadingInFlight(
+        bool hasRecapBuildTaskField,
+        bool isRecapBuildTaskInFlight,
+        bool legacyShowRecapInFlight,
+        bool isRecapViewOpen,
+        float elapsedSec,
+        float timeoutSec = 4.5f)
+    {
+        if (isRecapBuildTaskInFlight)
+            return true;
+        if (!legacyShowRecapInFlight)
+            return false;
+        if (hasRecapBuildTaskField && isRecapViewOpen)
+            return false;
+        if (!float.IsNaN(elapsedSec) && !float.IsInfinity(elapsedSec) && elapsedSec > timeoutSec)
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// 21.1 <c>VOPlayer</c> 已内置 <c>PlayVOWhenLoaded</c> + <c>SoundManager.LoadVOBankAsync</c>，
+    /// 且 <c>LateCardAudioLoad</c> 静态→实例字段、<c>AddBank</c> 4→3 参；仅在 20.x 特征全部吻合时启用旧同步 VO 拦截。
+    /// </summary>
+    public static bool ShouldEnableLegacy20xVoSyncGuard(
+        bool hasLateCardAudioLoadField,
+        bool isLateCardAudioLoadStatic,
+        bool hasVanillaLoadVoBankAsync,
+        bool hasVanillaPlayVoWhenLoaded,
+        int soundManagerAddBankParamCount)
+    {
+        if (!hasLateCardAudioLoadField || !isLateCardAudioLoadStatic)
+            return false;
+        if (hasVanillaLoadVoBankAsync || hasVanillaPlayVoWhenLoaded)
+            return false;
+        return soundManagerAddBankParamCount == 4;
+    }
+
+    /// <summary>
+    /// 21.1 <c>CardGemGroupBase</c> 原生多排布局让权真值：
+    /// 当预制体已开启 <c>_useMultiRowLayout</c> 且原版已排多排（<c>HasMultipleGemRows</c>）或当前宝石数处于原版覆盖规则范围内时，
+    /// 直接让权，防止覆写原版 <c>ArrangeGemsMultiRow</c> 与 <c>BottomRowZOffset</c>。
+    /// </summary>
+    public static bool ShouldYieldToVanillaMultiRowGemLayout(
+        bool useMultiRowLayout,
+        bool hasMultipleGemRows,
+        bool hasSmallCardRowRules,
+        bool matchesSmallCardRowRule,
+        int slotWidth,
+        int visibleGemCount)
+    {
+        if (!useMultiRowLayout)
+            return false;
+        if (hasMultipleGemRows)
+            return true;
+        if (hasSmallCardRowRules)
+        {
+            if (slotWidth <= 1)
+                return matchesSmallCardRowRule || visibleGemCount <= 3;
+            return false;
+        }
+        if (slotWidth <= 1 && visibleGemCount >= 3)
+            return true;
+        if (slotWidth == 2 && visibleGemCount >= 5)
+            return true;
+        return false;
+    }
+
+    /// <summary>
+    /// #6595 选卡/快捷刷新权威排序比较器：
+    /// 优先按服务端权威 <c>SelectionSet</c> 索引升序排布，仅在双方均不在 <c>SelectionSet</c> 时回退本地 X 坐标与 InstanceId。
+    /// </summary>
+    public static int CompareChoiceEntriesBySelectionSetOrder(
+        int selectionIndexA,
+        int selectionIndexB,
+        float localPosXA,
+        float localPosXB,
+        string? instanceIdA,
+        string? instanceIdB)
+    {
+        bool aInSel = selectionIndexA >= 0;
+        bool bInSel = selectionIndexB >= 0;
+        if (aInSel && bInSel)
+        {
+            int selCmp = selectionIndexA.CompareTo(selectionIndexB);
+            if (selCmp != 0) return selCmp;
+        }
+        else if (aInSel != bInSel)
+        {
+            return aInSel ? -1 : 1;
+        }
+
+        int posCmp = localPosXA.CompareTo(localPosXB);
+        if (posCmp != 0) return posCmp;
+        return string.CompareOrdinal(instanceIdA ?? string.Empty, instanceIdB ?? string.Empty);
+    }
+
+    /// <summary>
+    /// 21.1 <c>LegendRenderer.RenderLegend</c> 副卡图例清理门控：
+    /// 仅当走主卡托盘分支（<c>DisplayMode.SecondaryUpgradeTooltip</c>）时才清空副卡自身 <c>_tray</c>，绝不误清非升级副卡图例。
+    /// </summary>
+    public static bool ShouldClearSecondaryLegendTrayAfterRender(
+        bool hasPrimaryTooltipController,
+        bool hasPrimaryLegendTray,
+        bool keywordLegendEnabled,
+        bool isSecondaryUpgradeDisplayMode)
+    {
+        return hasPrimaryTooltipController
+            && hasPrimaryLegendTray
+            && keywordLegendEnabled
+            && isSecondaryUpgradeDisplayMode;
+    }
+
+    /// <summary>
+    /// 21.1 <c>LoadBoardStatePresentation</c> 常规同步去噪判定：
+    /// 常规 <c>ChoiceState</c>/<c>CombatState</c> 同步且无任何脏 SO / 活呈现 / 加载中时直接静默放行，不打假告警不扫全场景。
+    /// </summary>
+    public static bool ShouldShortCircuitLoadBoardStatePresentation(
+        bool noEncounter,
+        bool inHardNonPresentationState,
+        bool staleSoMismatch,
+        bool stalePedestalSoOutsidePedestal,
+        bool hasDirtyEncounterSo,
+        bool hasLiveBoardStatePresentation,
+        bool isBoardStatePresentationLoading)
+    {
+        if (!(noEncounter || inHardNonPresentationState || staleSoMismatch || stalePedestalSoOutsidePedestal))
+            return false;
+        if (!hasDirtyEncounterSo && !hasLiveBoardStatePresentation && !isBoardStatePresentationLoading
+            && !staleSoMismatch && !stalePedestalSoOutsidePedestal)
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// 21.1 锦标赛观战追帧保护：原版 <c>ShouldFastForward()</c> 因 <c>IsObservedFightBehindWatchedPlayer()</c> 返回 true 时直接尊重。
+    /// </summary>
+    public static bool ShouldRespectVanillaFastForwardCatchUp(
+        bool vanillaResult,
+        bool isObservedFightBehindWatchedPlayer)
+    {
+        return vanillaResult && isObservedFightBehindWatchedPlayer;
+    }
+
+    /// <summary>
+    /// 21.1 <c>EncounterPickerMapController</c> 看门狗退场防误杀真值表（PC / Android 对称）：
+    /// 21.1 原生已补齐 <c>CompleteExit()</c> / <c>CancelHideToken()</c> / 10s 超时收口；
+    /// 当存在正常播放中的退场 Director（<paramref name="hasAnyLivePlayingExitDirector"/> == true）时，
+    /// 严禁在旧 1.5s/2.0s 窗口误判假死锁刷 <c>PICKER_DEADLOCK_BROKEN</c>，仅在真正停播卡死或超过 8s 安全硬上限时自愈。
+    /// </summary>
+    public static bool ShouldTriggerEncounterPickerDeadlockSelfHeal(
+        bool hasNativeCompleteExit21,
+        bool hasAnyLivePlayingExitDirector,
+        double elapsedSec,
+        double legacyThresholdSec,
+        double playingHardCapSec = 8.0)
+    {
+        if (double.IsNaN(elapsedSec) || double.IsInfinity(elapsedSec) || elapsedSec < 0.0)
+            return false;
+        double baseThreshold = (double.IsNaN(legacyThresholdSec) || double.IsInfinity(legacyThresholdSec) || legacyThresholdSec <= 0.0)
+            ? 1.5
+            : legacyThresholdSec;
+        if (hasNativeCompleteExit21 && hasAnyLivePlayingExitDirector)
+        {
+            double cap = (double.IsNaN(playingHardCapSec) || double.IsInfinity(playingHardCapSec) || playingHardCapSec < baseThreshold)
+                ? Math.Max(baseThreshold, 8.0)
+                : playingHardCapSec;
+            return elapsedSec >= cap;
+        }
+        return elapsedSec >= baseThreshold;
     }
 #nullable restore
 }

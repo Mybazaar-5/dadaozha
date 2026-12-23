@@ -24,6 +24,7 @@ import os
 import pathlib
 import sqlite3
 import sys
+import zipfile
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -217,6 +218,43 @@ def validate_exported_payload(target: str, payload: Any) -> list[str]:
     return errors
 
 
+def compute_file_sha256(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_zip_member_sha256(zip_path: pathlib.Path, member_name: str = "GameData.db") -> tuple[str | None, int]:
+    if not zip_path.is_file():
+        return None, 0
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            info = zf.getinfo(member_name)
+            h = hashlib.sha256()
+            with zf.open(info, "r") as mf:
+                for chunk in iter(lambda: mf.read(1024 * 1024), b""):
+                    h.update(chunk)
+            return h.hexdigest(), info.file_size
+    except Exception:
+        return None, 0
+
+
+def sync_gamedata_zip(db_path: pathlib.Path, zip_path: pathlib.Path) -> tuple[str, int, int]:
+    """将权威 GameData.db 原子压缩至 GameData.db.zip（固定 ZIP 时间戳确保确定性输出）。"""
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = zip_path.with_suffix(zip_path.suffix + ".tmp")
+    raw = db_path.read_bytes()
+    db_sha = hashlib.sha256(raw).hexdigest()
+    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zi = zipfile.ZipInfo("GameData.db", date_time=(2026, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zf.writestr(zi, raw)
+    os.replace(tmp_path, zip_path)
+    return db_sha, len(raw), zip_path.stat().st_size
+
+
 def atomic_write_bytes(path: pathlib.Path, content: bytes) -> None:
     """先写临时文件再原子替换目标文件，防止半写入破坏数据。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -309,7 +347,12 @@ def main() -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="只读校验模式：默认直接校验权威 GameData.db 不变量；配合 --legacy-export 时比对既有 JSON 与 DB 一致性",
+        help="只读校验模式：默认校验权威 GameData.db 不变量及 GameData.db.zip 字节级一致性；配合 --legacy-export 时比对既有 JSON",
+    )
+    parser.add_argument(
+        "--sync-zip",
+        action="store_true",
+        help="将权威 GameData.db 原子压缩同步至 out-dir/GameData.db.zip（含 dataset-worker 副本），消除裸 DB 与 zip 漂移",
     )
     parser.add_argument(
         "--legacy-export",
@@ -325,11 +368,26 @@ def main() -> int:
         print(f"[错误] {exc}", file=sys.stderr)
         return 2
 
+    if args.sync_zip:
+        out_zip = args.out_dir / "GameData.db.zip"
+        db_sha, db_len, zip_len = sync_gamedata_zip(db_path, out_zip)
+        print(
+            f"[sync_gamedata_exports] 已同步 {out_zip}: inner GameData.db={db_len:,} B "
+            f"(sha256={db_sha[:16]}), zip={zip_len:,} B"
+        )
+        worker_zip = REPO_ROOT / "dist" / "dataset-worker-win-x64" / "data" / "GameData.db.zip"
+        if worker_zip.parent.is_dir() and worker_zip.resolve() != out_zip.resolve():
+            sync_gamedata_zip(db_path, worker_zip)
+            print(f"[sync_gamedata_exports] 已同步伴生副本 {worker_zip}")
+        if not args.check and not args.legacy_export:
+            return 0
+
     if not args.check and not args.legacy_export:
         print(
             "[sync_gamedata_exports] 已拒绝写入：项目已收敛至单一权威信源 dist/data/GameData.db，"
             "不再在 dist/data/ 中保留或刷新历史扁平 *.json（cards/monsters/levelups/gamemodes 等 7 份文件）。\n"
-            "  - 如需校验 GameData.db 数据不变量，请运行：python tools/sync_gamedata_exports.py --check\n"
+            "  - 如需校验 GameData.db 数据不变量与 GameData.db.zip 一致性，请运行：python tools/sync_gamedata_exports.py --check\n"
+            "  - 如需同步重建 GameData.db.zip，请运行：python tools/sync_gamedata_exports.py --sync-zip --check\n"
             "  - 如确需为离线分析/兼容脚本临时导出历史 JSON，请显式传入 --legacy-export（建议配合 --out-dir 指定临时目录）。",
             file=sys.stderr,
         )
@@ -389,6 +447,42 @@ def main() -> int:
             )
     finally:
         conn.close()
+
+    if args.check:
+        db_sha = compute_file_sha256(db_path)
+        db_size = db_path.stat().st_size
+
+        zip_targets: list[tuple[str, pathlib.Path, bool]] = [
+            ("主目录", args.out_dir / "GameData.db.zip", not args.legacy_export or args.out_dir.resolve() == db_path.parent.resolve()),
+        ]
+        worker_zip = REPO_ROOT / "dist" / "dataset-worker-win-x64" / "data" / "GameData.db.zip"
+        if worker_zip.parent.is_dir() and worker_zip.resolve() != (args.out_dir / "GameData.db.zip").resolve():
+            zip_targets.append(("dataset-worker 伴生副本", worker_zip, True))
+
+        for label, zip_target, required in zip_targets:
+            if not zip_target.is_file():
+                if required:
+                    has_failure = True
+                    print(
+                        f"  [缺失] {label} {zip_target} 不存在！"
+                        f"请立即运行：python tools/sync_gamedata_exports.py --sync-zip --check",
+                        file=sys.stderr,
+                    )
+                continue
+            zip_inner_sha, zip_inner_size = compute_zip_member_sha256(zip_target, "GameData.db")
+            if zip_inner_sha != db_sha:
+                has_failure = True
+                print(
+                    f"  [漂移] {label} {zip_target} 内含 GameData.db (sha={str(zip_inner_sha)[:16]}, size={zip_inner_size:,} B) "
+                    f"与权威 {db_path.name} (sha={db_sha[:16]}, size={db_size:,} B) 不一致！"
+                    f"请立即运行：python tools/sync_gamedata_exports.py --sync-zip --check",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"  [ZIP一致] {label} {zip_target.name} 内含 GameData.db 与权威库完全一致 "
+                    f"(sha={db_sha[:16]}, size={zip_inner_size:,} B)"
+                )
 
     if not args.check and not args.no_manifest and written_etags:
         updated = update_manifest_etags(args.out_dir, written_etags)

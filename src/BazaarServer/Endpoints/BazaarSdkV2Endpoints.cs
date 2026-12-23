@@ -33,10 +33,12 @@ public static class BazaarSdkV2Endpoints
     private const int DefaultChallengeTtlSeconds = 300;
     private const int MaxBodyBytes = 64 * 1024;
 
-    /// <summary>与 TempoNetEndpoints / Unlocker 一致的非可穿戴战斗变身皮肤黑名单（如 Karnok Beast Form）。</summary>
+    /// <summary>与 TempoNetEndpoints / Unlocker 一致的不可装备/缺失 21.1 Addressables 资源的英雄皮肤黑名单（防止旧客户端或回退表下发）。</summary>
     private static readonly HashSet<string> NonEquippableHeroSkinIds = new(StringComparer.OrdinalIgnoreCase)
     {
-        "a416f9477a147134cb1274f1c402bcd6",
+        "a416f9477a147134cb1274f1c402bcd6", // Skin_KAR_01_Creature (战内变身形态)
+        "3809c54a2d55af7409434dfa8b0c1631", // Skin_PYG_10b (21.1 catalog.bin 缺失 SkinAssetDataSO Location)
+        "638754a03b5816f46a8e905815e8800a", // Skin_JUL_08b (21.1 catalog.bin 缺失 SkinAssetDataSO Location)
     };
 
     private static readonly string[] AllSdkHeroWires =
@@ -133,6 +135,8 @@ public static class BazaarSdkV2Endpoints
         public HashSet<string> CompletedTutorials = new(AllDefaultTutorials, StringComparer.OrdinalIgnoreCase);
         public DateTimeOffset? ScheduledDeletionAt;
         public string? PendingRunId;
+        public string? BoundActualRunId;
+        public string? BoundSdkRunId;
         public string? PendingRunHeroWire;
         public string? PendingRunModeWire;
         public DateTimeOffset PendingRunCreatedAt;
@@ -418,19 +422,28 @@ public static class BazaarSdkV2Endpoints
                 }
             });
 
-            string runId = ResolveExistingActiveRunId(acc, sessions, db) ?? Guid.NewGuid().ToString("N");
             var st = GetState(acc.AccountId);
-            lock (st.Sync)
+            string? actualActiveRunId = ResolveExistingActiveRunId(acc, sessions, db);
+            string runId;
+            if (!string.IsNullOrWhiteSpace(actualActiveRunId))
             {
-                st.PendingRunId = runId;
-                st.PendingRunHeroWire = NormalizeHeroWire(heroWire);
-                st.PendingRunModeWire = NormalizeRunModeWire(modeWire);
-                st.PendingRunCreatedAt = DateTimeOffset.UtcNow;
+                runId = ResolveExposedRunId(st, actualActiveRunId) ?? actualActiveRunId;
+            }
+            else
+            {
+                runId = Guid.NewGuid().ToString("N");
+                lock (st.Sync)
+                {
+                    st.PendingRunId = runId;
+                    st.BoundActualRunId = null;
+                    st.BoundSdkRunId = null;
+                    st.PendingRunHeroWire = NormalizeHeroWire(heroWire);
+                    st.PendingRunModeWire = NormalizeRunModeWire(modeWire);
+                    st.PendingRunCreatedAt = DateTimeOffset.UtcNow;
+                }
             }
 
-            string tokenForRun = !string.IsNullOrWhiteSpace(rawBearerToken)
-                ? rawBearerToken
-                : accounts.IssuePersistentTokens(acc, clientKind: "game", deviceId: "").AccessToken;
+            var (tokenForRun, tokenTtlSeconds) = ResolveOrRefreshRunAccessToken(ctx, acc, accounts, rawBearerToken);
 
             logger?.LogInformation("[BazaarSdkV2] POST /runs -> user={User}, hero={Hero}, mode={Mode}, runId={RunId}",
                 acc.Username, heroWire, modeWire, runId);
@@ -439,7 +452,7 @@ public static class BazaarSdkV2Endpoints
             {
                 runId,
                 accessToken = tokenForRun,
-                accessTokenExpiresInSeconds = DefaultAccessTokenTtlSeconds,
+                accessTokenExpiresInSeconds = tokenTtlSeconds,
             }, JsonOpts, statusCode: StatusCodes.Status201Created);
         });
 
@@ -448,13 +461,13 @@ public static class BazaarSdkV2Endpoints
             var acc = ResolveBearerAccount(ctx, accounts, out string rawBearerToken);
             if (acc == null) return Results.StatusCode(StatusCodes.Status401Unauthorized);
 
+            var st = GetState(acc.AccountId);
+            string? exposedActiveRunId = ResolveExposedRunId(st, ResolveExistingActiveRunId(acc, sessions, db));
             string effectiveRunId = string.IsNullOrWhiteSpace(runId)
-                ? (ResolveExistingActiveRunId(acc, sessions, db) ?? Guid.NewGuid().ToString("N"))
+                ? (exposedActiveRunId ?? Guid.NewGuid().ToString("N"))
                 : runId.Trim();
 
-            string tokenForRun = !string.IsNullOrWhiteSpace(rawBearerToken)
-                ? rawBearerToken
-                : accounts.IssuePersistentTokens(acc, clientKind: "game", deviceId: "").AccessToken;
+            var (tokenForRun, tokenTtlSeconds) = ResolveOrRefreshRunAccessToken(ctx, acc, accounts, rawBearerToken);
 
             logger?.LogInformation("[BazaarSdkV2] POST /runs/{RunId}/sessions -> user={User}", effectiveRunId, acc.Username);
 
@@ -462,7 +475,7 @@ public static class BazaarSdkV2Endpoints
             {
                 runId = effectiveRunId,
                 accessToken = tokenForRun,
-                accessTokenExpiresInSeconds = DefaultAccessTokenTtlSeconds,
+                accessTokenExpiresInSeconds = tokenTtlSeconds,
             }, JsonOpts, statusCode: StatusCodes.Status201Created);
         });
 
@@ -529,11 +542,21 @@ public static class BazaarSdkV2Endpoints
                 }
 
                 var st = GetState(acc.AccountId);
+                string? boundActualToClose = null;
                 lock (st.Sync)
                 {
+                    if (!string.IsNullOrWhiteSpace(st.BoundActualRunId))
+                        boundActualToClose = st.BoundActualRunId;
                     st.PendingRunId = null;
+                    st.BoundActualRunId = null;
+                    st.BoundSdkRunId = null;
                     st.PendingRunHeroWire = null;
                     st.PendingRunModeWire = null;
+                }
+                if (!string.IsNullOrWhiteSpace(boundActualToClose))
+                {
+                    try { db.MarkRunEnded(boundActualToClose, ERunState.EndRunDefeat, "conceded"); } catch { }
+                    GameServerEndpoints.DetachRunRidCache(boundActualToClose);
                 }
             }
             finally
@@ -1045,7 +1068,7 @@ public static class BazaarSdkV2Endpoints
         DateTimeOffset? scheduledDeletion;
         lock (st.Sync)
         {
-            acceptedTerms = st.AcceptedTermsVersion;
+            acceptedTerms = Math.Max(st.AcceptedTermsVersion, CurrentTermsVersion);
             activeTitle = st.ActiveTitleId;
             tutorials = st.CompletedTutorials.ToArray();
             scheduledDeletion = st.ScheduledDeletionAt;
@@ -1173,6 +1196,7 @@ public static class BazaarSdkV2Endpoints
 
     private static object[] BuildActiveRunsArray(AccountStore.Account acc, SessionStore sessions, Persistence db)
     {
+        var st = GetState(acc.AccountId);
         var memSession = sessions.GetByAccount(acc.AccountId.ToString("N"));
         if (memSession != null)
         {
@@ -1183,11 +1207,12 @@ public static class BazaarSdkV2Endpoints
                 if (!summary.IsTerminal)
                 {
                     DateTimeOffset now = DateTimeOffset.UtcNow;
+                    string exposedId = ResolveExposedRunId(st, summary.RunId) ?? summary.RunId;
                     return
                     [
                         new
                         {
-                            id = summary.RunId,
+                            id = exposedId,
                             hero = ClientHeroToSdkHeroWire(summary.Hero),
                             mode = PlayModeToSdkRunModeWire(summary.PlayMode),
                             createdAt = now,
@@ -1205,11 +1230,12 @@ public static class BazaarSdkV2Endpoints
         if (row != null)
         {
             DateTimeOffset now = DateTimeOffset.UtcNow;
+            string exposedId = ResolveExposedRunId(st, row.RunId) ?? row.RunId;
             return
             [
                 new
                 {
-                    id = row.RunId,
+                    id = exposedId,
                     hero = ClientHeroToSdkHeroWire(row.Hero),
                     mode = PlayModeToSdkRunModeWire(row.PlayMode),
                     createdAt = now,
@@ -1221,6 +1247,7 @@ public static class BazaarSdkV2Endpoints
             ];
         }
 
+        _ = ResolveExposedRunId(st, null);
         return Array.Empty<object>();
     }
 
@@ -1276,7 +1303,13 @@ public static class BazaarSdkV2Endpoints
             if (el.TryGetInt16(out short sid) && cat.CollectibleByShortId.TryGetValue(sid, out var item))
                 return item.NormalizedGuid;
             if (el.ValueKind == JsonValueKind.String)
-                return el.GetString() ?? string.Empty;
+            {
+                string raw = el.GetString() ?? string.Empty;
+                string clean = raw.Replace("-", "").Trim().ToLowerInvariant();
+                if (NonEquippableHeroSkinIds.Contains(clean))
+                    return string.Empty;
+                return raw;
+            }
             return null;
         }
 
@@ -1517,6 +1550,63 @@ public static class BazaarSdkV2Endpoints
             ? trimmed["Bearer ".Length..].Trim()
             : trimmed;
         return accounts.FindByAccessToken(trimmed);
+    }
+
+    /// <summary>
+    /// 维护 POST /runs 预先下发给客户端的 SDK RunId 与 GameServerEndpoints 实际开局 RunId（run_xxx）的稳定映射：
+    /// 确保 21.1 NetworkManager.RenewRunSessionAsync() 先经 POST /sessions 刷新 Player.CurrentRun 时，
+    /// currentRun.Id 与客户端持有的 _runId 严格一致，绝不误判 RunSessionFinished 踢回主菜单。
+    /// </summary>
+    private static string? ResolveExposedRunId(AccountV2RuntimeState st, string? actualRunId)
+    {
+        lock (st.Sync)
+        {
+            if (string.IsNullOrWhiteSpace(actualRunId))
+            {
+                if (!string.IsNullOrWhiteSpace(st.BoundActualRunId))
+                {
+                    st.BoundActualRunId = null;
+                    st.BoundSdkRunId = null;
+                    st.PendingRunId = null;
+                }
+                return null;
+            }
+
+            if (string.Equals(st.BoundActualRunId, actualRunId, StringComparison.Ordinal))
+            {
+                return !string.IsNullOrWhiteSpace(st.BoundSdkRunId) ? st.BoundSdkRunId : actualRunId;
+            }
+
+            if (!string.IsNullOrWhiteSpace(st.PendingRunId) && string.IsNullOrWhiteSpace(st.BoundActualRunId))
+            {
+                st.BoundActualRunId = actualRunId;
+                st.BoundSdkRunId = st.PendingRunId;
+                return st.BoundSdkRunId;
+            }
+
+            st.BoundActualRunId = null;
+            st.BoundSdkRunId = null;
+            st.PendingRunId = null;
+            return actualRunId;
+        }
+    }
+
+    private static (string AccessToken, int ExpiresInSeconds) ResolveOrRefreshRunAccessToken(
+        HttpContext ctx,
+        AccountStore.Account acc,
+        AccountStore accounts,
+        string rawBearerToken)
+    {
+        int remainingSec = (int)(acc.AccessExpiresAt - DateTime.UtcNow).TotalSeconds;
+        if (!string.IsNullOrWhiteSpace(rawBearerToken) && remainingSec >= 300)
+        {
+            return (rawBearerToken, remainingSec);
+        }
+
+        string deviceId = NormalizeDeviceId(ctx.Request.Headers["X-Device-Id"].ToString());
+        var issued = accounts.IssuePersistentTokens(acc, clientKind: "game", deviceId: deviceId);
+        int ttl = Math.Max(300, (int)(issued.AccessExpiresAt - DateTime.UtcNow).TotalSeconds);
+        return (issued.AccessToken, ttl > 0 ? ttl : DefaultAccessTokenTtlSeconds);
     }
 
     private static string? ResolveExistingActiveRunId(AccountStore.Account acc, SessionStore sessions, Persistence db)

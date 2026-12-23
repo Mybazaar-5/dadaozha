@@ -2878,14 +2878,6 @@ internal static partial class CompatAuditPatch
                         optional: true,
                         label: "Compat.GameSim.RunConfigurationCache.Update");
                 }
-                // 旧版正式服存在 RunConfigurationCache.UpdateFromHttpClient；S21 PTR 已移除该方法，走跨版本条件补丁
-                Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
-                    patcher,
-                    runCfgCacheType,
-                    "UpdateFromHttpClient",
-                    parameterTypes: null,
-                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(OnRunConfigUpdateFromHttpClientPostfix)),
-                    label: "Compat.GameSim.RunConfigurationCache.UpdateFromHttpClient");
             }
 
             var winCounterType = AccessTools.TypeByName("TheBazaar.UI.Tournaments.TournamentWinCounterController");
@@ -2897,20 +2889,49 @@ internal static partial class CompatAuditPatch
                     optional: true,
                     label: "Compat.GameSim.TournamentWinCounterController.RefreshScore");
             }
-
-            var eorType = AccessTools.TypeByName("TheBazaar.UI.EndOfRun.EndOfRunRatingController");
-            var cfgRewards = eorType == null ? null : AccessTools.Method(eorType, "ConfigureRewards");
-            if (cfgRewards != null)
-            {
-                patcher.TryPatchMethod(cfgRewards,
-                    prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(ConfigureRewardsPrefix)),
-                    optional: true,
-                    label: "Compat.GameSim.EndOfRunRatingController.ConfigureRewards");
-            }
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.ResumeAndEndOfRun: " + ex.Message);
+        }
+    }
+
+    private static bool TryResolveResumeRunSummary(out int victories, out int defeats, out string modeName)
+    {
+        // 21.1 优先读取 AccountSessionCoordinator.Player.CurrentRun（Victories / Defeats / Mode），
+        // 防止空 ClientCache.RunConfig 将续局胜负覆写为 0-0 或隐藏续局条
+        if (Modules.BazaarSdkV2Bridge.TryReadCurrentRunSummary(out victories, out defeats, out modeName))
+        {
+            return true;
+        }
+
+        victories = 0;
+        defeats = 0;
+        modeName = string.Empty;
+        try
+        {
+            var cfgType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
+            var runCfg = cfgType?.GetField("RunConfig", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+            var runCfgVal = runCfg?.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfg);
+            if (runCfgVal == null) return false;
+
+            const BindingFlags pubInst = BindingFlags.Public | BindingFlags.Instance;
+            var vt = runCfgVal.GetType();
+            object vicObj = vt.GetField("NumberOfVictories", pubInst)?.GetValue(runCfgVal)
+                         ?? vt.GetProperty("NumberOfVictories", pubInst)?.GetValue(runCfgVal);
+            object defObj = vt.GetField("NumberOfDefeats", pubInst)?.GetValue(runCfgVal)
+                         ?? vt.GetProperty("NumberOfDefeats", pubInst)?.GetValue(runCfgVal);
+            object runTypeObj = vt.GetProperty("RunType", pubInst)?.GetValue(runCfgVal)
+                             ?? vt.GetField("RunType", pubInst)?.GetValue(runCfgVal);
+
+            victories = vicObj != null ? Math.Max(0, Convert.ToInt32(vicObj)) : 0;
+            defeats = defObj != null ? Math.Max(0, Convert.ToInt32(defObj)) : 0;
+            modeName = runTypeObj?.ToString() ?? string.Empty;
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -2928,7 +2949,8 @@ internal static partial class CompatAuditPatch
 
             if (prestigeBar != null) prestigeBar.gameObject.SetActive(false);
 
-            bool hasActiveRun = GameInspector.ReadHasActiveRunFlag();
+            bool hasSummary = TryResolveResumeRunSummary(out int victories, out int defeats, out string modeName);
+            bool hasActiveRun = hasSummary || GameInspector.ReadHasActiveRunFlag();
             if (!hasActiveRun)
             {
                 if (victoryBar != null) victoryBar.gameObject.SetActive(false);
@@ -2937,19 +2959,15 @@ internal static partial class CompatAuditPatch
                 return false;
             }
 
-            var cfgType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
-            var runCfg = cfgType?.GetField("RunConfig", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-            var runCfgVal = runCfg?.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfg);
-            if (runCfgVal == null)
+            if (!hasSummary)
             {
-                // B038：RunConfig 尚未就绪时先隐藏胜场条与奖杯图，绝不暴露预制体默认 0-0 占位文案
+                // B038：RunConfig / CurrentRun 尚未就绪时先隐藏胜场条与奖杯图，绝不暴露预制体默认 0-0 占位文案
                 if (victoryBar != null) victoryBar.gameObject.SetActive(false);
                 HideTrophyImage(trophyImg);
                 return false;
             }
-            var runType = runCfgVal?.GetType().GetProperty("RunType", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfgVal)
-                          ?? runCfgVal?.GetType().GetField("RunType", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfgVal);
-            bool isRanked = runType != null && string.Equals(runType.ToString(), "Ranked", StringComparison.OrdinalIgnoreCase);
+
+            bool isRanked = string.Equals(modeName, "Ranked", StringComparison.OrdinalIgnoreCase);
 
             var spritesField = t.GetField(isRanked ? "_trophySpritesRanked" : "_trophySpritesUnranked",
                 BindingFlags.NonPublic | BindingFlags.Instance);
@@ -2958,16 +2976,13 @@ internal static partial class CompatAuditPatch
             {
                 // 即使缺少奖杯精灵图，也先隐藏白色默认方块并安全初始化胜场进度条（避免 0-0 + 白块残留，Bug #9）
                 HideTrophyImage(trophyImg);
-                if (victoryBar != null && runCfgVal != null)
+                if (victoryBar != null)
                 {
-                    var vicObj = runCfgVal.GetType().GetField("NumberOfVictories", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfgVal)
-                                 ?? runCfgVal.GetType().GetProperty("NumberOfVictories", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfgVal);
-                    uint victories = vicObj is int vi ? (uint)Math.Max(0, vi) : 0u;
                     var vInit = victoryBar.GetType().GetMethod("Init", BindingFlags.Public | BindingFlags.Instance);
-                    vInit?.Invoke(victoryBar, new object[] { 10u, victories });
+                    vInit?.Invoke(victoryBar, new object[] { 10u, (uint)Math.Max(0, victories) });
                     victoryBar.gameObject.SetActive(true);
                 }
-                SyncResumeWinLossPlaceholderTexts(__instance, runCfgVal);
+                SyncResumeWinLossPlaceholderTexts(__instance, victories, defeats);
                 return false;
             }
         }
@@ -2980,18 +2995,15 @@ internal static partial class CompatAuditPatch
 
     /// <summary>
     /// #2649：主菜单「继续」上方预制体自带默认 "0-0" 胜负占位文本，但原版 ResumeVisualController.Init 仅刷新了 10 格胜场条；
-    /// 此处同步把 "0-0"（或任意 "{胜}-{负}" 占位文本）刷新为 RunConfig 权威 "{NumberOfVictories}-{NumberOfDefeats}"。
+    /// 21.1 优先按 AccountSessionCoordinator.Player.CurrentRun（回退 20.x RunConfig）同步刷新 "{Victories}-{Defeats}"。
     /// </summary>
     private static void ResumeVisualInitPostfix(object __instance)
     {
         try
         {
-            if (__instance == null || !GameInspector.ReadHasActiveRunFlag()) return;
-            var cfgType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
-            var runCfg = cfgType?.GetField("RunConfig", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-            var runCfgVal = runCfg?.GetType().GetProperty("Value", BindingFlags.Public | BindingFlags.Instance)?.GetValue(runCfg);
-            if (runCfgVal == null) return;
-            SyncResumeWinLossPlaceholderTexts(__instance, runCfgVal);
+            if (__instance == null) return;
+            if (!TryResolveResumeRunSummary(out int victories, out int defeats, out _)) return;
+            SyncResumeWinLossPlaceholderTexts(__instance, victories, defeats);
         }
         catch (Exception diagEx)
         {
@@ -2999,20 +3011,12 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static void SyncResumeWinLossPlaceholderTexts(object resumeCtrl, object runCfgVal)
+    private static void SyncResumeWinLossPlaceholderTexts(object resumeCtrl, int victories, int defeats)
     {
-        if (resumeCtrl is not Component comp || comp == null || runCfgVal == null) return;
+        if (resumeCtrl is not Component comp || comp == null) return;
         try
         {
-            const BindingFlags pubInst = BindingFlags.Public | BindingFlags.Instance;
-            var vt = runCfgVal.GetType();
-            object vicObj = vt.GetField("NumberOfVictories", pubInst)?.GetValue(runCfgVal)
-                         ?? vt.GetProperty("NumberOfVictories", pubInst)?.GetValue(runCfgVal);
-            object defObj = vt.GetField("NumberOfDefeats", pubInst)?.GetValue(runCfgVal)
-                         ?? vt.GetProperty("NumberOfDefeats", pubInst)?.GetValue(runCfgVal);
-            int victories = vicObj != null ? Math.Max(0, Convert.ToInt32(vicObj)) : 0;
-            int defeats = defObj != null ? Math.Max(0, Convert.ToInt32(defObj)) : 0;
-            string formatted = $"{victories}-{defeats}";
+            string formatted = $"{Math.Max(0, victories)}-{Math.Max(0, defeats)}";
 
             var texts = comp.GetComponentsInChildren<TMPro.TMP_Text>(includeInactive: true);
             if (texts == null || texts.Length == 0) return;
@@ -3138,61 +3142,6 @@ internal static partial class CompatAuditPatch
     }
 
     /// <summary>
-    /// #2649：原版 RunConfigurationCache.UpdateFromHttpClient(ActiveRunSummaryDto) 仅写回 Prestige 与 Defeats，
-    /// 遗漏了 activeRun.Victories → Value.NumberOfVictories（导致主菜单通过 /runs/active/summary 刷新时胜场停留 0）；
-    /// 此处将 Victories 补齐写回结构体 Value 后再统一刷新主菜单恢复视图。
-    /// </summary>
-    private static void OnRunConfigUpdateFromHttpClientPostfix(object __instance, object activeRun)
-    {
-        try
-        {
-            if (__instance != null && activeRun != null)
-            {
-                const BindingFlags pubInst = BindingFlags.Public | BindingFlags.Instance;
-                var dtoType = activeRun.GetType();
-                object vicObj = dtoType.GetProperty("Victories", pubInst)?.GetValue(activeRun);
-                object defObj = dtoType.GetProperty("Defeats", pubInst)?.GetValue(activeRun);
-                var valProp = __instance.GetType().GetProperty("Value", pubInst);
-                object boxed = valProp?.GetValue(__instance);
-                if (boxed != null && valProp.CanWrite)
-                {
-                    var vt = boxed.GetType();
-                    bool changed = false;
-                    if (vicObj != null)
-                    {
-                        var vicField = vt.GetField("NumberOfVictories", pubInst);
-                        int nextVic = Math.Max(0, Convert.ToInt32(vicObj));
-                        if (vicField != null && (!Equals(vicField.GetValue(boxed), nextVic)))
-                        {
-                            vicField.SetValue(boxed, nextVic);
-                            changed = true;
-                        }
-                    }
-                    if (defObj != null)
-                    {
-                        var defField = vt.GetField("NumberOfDefeats", pubInst);
-                        int nextDef = Math.Max(0, Convert.ToInt32(defObj));
-                        if (defField != null && (!Equals(defField.GetValue(boxed), nextDef)))
-                        {
-                            defField.SetValue(boxed, nextDef);
-                            changed = true;
-                        }
-                    }
-                    if (changed)
-                    {
-                        valProp.SetValue(__instance, boxed);
-                    }
-                }
-            }
-            RefreshActiveMainMenuUiFromData();
-        }
-        catch (Exception diagEx)
-        {
-            global::BazaarLauncher.Core.DiagLog.SwallowOnce("CompatAuditPatch.OnRunConfigUpdateFromHttpClientPostfix", diagEx);
-        }
-    }
-
-    /// <summary>
     /// 当主大厅正在显示时（如放弃对局、deleteactivesave 或 RunConfig 刷新后），同步切换恢复条与三模式入口可见性。
     /// </summary>
     internal static void RefreshActiveMainMenuUiFromData()
@@ -3247,7 +3196,6 @@ internal static partial class CompatAuditPatch
 
         if (refreshText)
         {
-            viewType.GetMethod("UpdatePlaymodeSelection", anyInst)?.Invoke(view, null);
             viewType.GetMethod("UpdatePlayButtonText", anyInst)?.Invoke(view, null);
         }
     }
@@ -3257,28 +3205,6 @@ internal static partial class CompatAuditPatch
         if (__exception != null)
             BazaarLauncherPlugin.Log?.LogWarning("UI controller exception guarded: " + __exception.Message);
         return null;
-    }
-
-    private static bool ConfigureRewardsPrefix(object __instance, out int chestRewardCount)
-    {
-        chestRewardCount = 0;
-        try
-        {
-            EnsureTrackRewardsInitialized();
-            var cacheType = GameInspector.FindTypeSafe("TheBazaar.ClientCache");
-            var tr = cacheType?.GetField("TrackRewards", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
-            bool hasData = tr?.GetType().GetProperty("HasData", BindingFlags.Public | BindingFlags.Instance)?.GetValue(tr) is bool b && b;
-            if (!hasData)
-            {
-                return false;
-            }
-        }
-        catch (Exception ex)
-        {
-            BazaarLauncherPlugin.Log?.LogWarning("ConfigureRewardsPrefix: " + ex.Message);
-            return false;
-        }
-        return true;
     }
 
     internal static void EnsureTrackRewardsInitialized()

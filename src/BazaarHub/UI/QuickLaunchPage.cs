@@ -101,6 +101,7 @@ public sealed class QuickLaunchPage : UserControl
     private bool _standaloneRunning;
     private bool _suppressSavedServerSelection;
     private bool _rememberedSelfHostedBypassSteam = true;
+    private bool _isIsolatedStandalone;
     private bool _suppressBypassSteamRemember;
     private bool _suppressAutoSyncCloudEvent;
 
@@ -1256,12 +1257,51 @@ public sealed class QuickLaunchPage : UserControl
             _suppressAutoSyncCloudEvent = false;
         }
     }
-    public bool BypassSteam => _chkBypassSteam.Checked;
-    public bool RememberedSelfHostedBypassSteam => _selectedMode == ServerMode.PureOfficial ? _rememberedSelfHostedBypassSteam : _chkBypassSteam.Checked;
+    public bool BypassSteam =>
+        StandaloneClientService.ShouldForceBypassSteam(_isIsolatedStandalone, _selectedMode)
+            ? true
+            : _chkBypassSteam.Checked;
+    public bool RememberedSelfHostedBypassSteam =>
+        (_selectedMode == ServerMode.PureOfficial || _isIsolatedStandalone)
+            ? _rememberedSelfHostedBypassSteam
+            : _chkBypassSteam.Checked;
     public bool UnlockEverything => _chkUnlockAll.Checked;
+
+    private void UpdateBypassSteamControlState()
+    {
+        _suppressBypassSteamRemember = true;
+        try
+        {
+            if (_selectedMode == ServerMode.PureOfficial)
+            {
+                _chkBypassSteam.Checked = false;
+                _chkBypassSteam.Enabled = false;
+                _cloudSaveToolTip.SetToolTip(_chkBypassSteam, "纯净官方原版模式会通过 Steam 启动游戏。");
+            }
+            else if (_isIsolatedStandalone)
+            {
+                _chkBypassSteam.Checked = true;
+                _chkBypassSteam.Enabled = false;
+                _cloudSaveToolTip.SetToolTip(_chkBypassSteam, "独立客户端已自动开启免 Steam 启动，无需运行 Steam 即可直接进入游戏。");
+            }
+            else
+            {
+                _chkBypassSteam.Enabled = true;
+                _chkBypassSteam.Checked = _rememberedSelfHostedBypassSteam;
+                _cloudSaveToolTip.SetToolTip(_chkBypassSteam, "开启后无需运行 Steam 客户端即可直接启动游戏。");
+            }
+        }
+        finally
+        {
+            _suppressBypassSteamRemember = false;
+        }
+    }
 
     public void SetGameInstallInfo(GameInstallInfo? info)
     {
+        _isIsolatedStandalone = info?.IsIsolatedStandalone == true;
+        UpdateBypassSteamControlState();
+
         if (info == null || string.IsNullOrWhiteSpace(info.GameDirectory))
         {
             _txtGameDir.Text = string.Empty;
@@ -1333,21 +1373,18 @@ public sealed class QuickLaunchPage : UserControl
         _txtPlayerName.Text = name;
 
         ServerMode inferredMode = snapshot.InferServerMode();
-        _rememberedSelfHostedBypassSteam = inferredMode == ServerMode.PureOfficial
+        _rememberedSelfHostedBypassSteam = (inferredMode == ServerMode.PureOfficial || _isIsolatedStandalone)
             ? prefs.RememberedSelfHostedBypassSteam
             : snapshot.BypassSteam;
 
         _chkAutoSync.Checked = prefs.AutoSyncBeforeLaunch;
         SetAutoSyncCloudSaveChecked(prefs.AutoSyncCloudSave);
         _chkAcceptServerMods.Checked = snapshot.AcceptServerMods;
-        _suppressBypassSteamRemember = true;
-        _chkBypassSteam.Enabled = true;
-        _chkBypassSteam.Checked = _rememberedSelfHostedBypassSteam;
-        _suppressBypassSteamRemember = false;
         _chkUnlockAll.Checked = snapshot.UnlockEverything;
 
         UpdateSavedServerDropdown(prefs.SavedCustomServers, _txtCustomUrl.Text);
         SelectServerMode(inferredMode, notify: false);
+        UpdateBypassSteamControlState();
     }
 
     public void UpdateSavedServerDropdown(IEnumerable<string>? servers, string? currentUrl)
@@ -1419,28 +1456,14 @@ public sealed class QuickLaunchPage : UserControl
             mode = ServerMode.LocalStandalone;
         }
 
-        // 切入纯净官方原版时记忆自建服 BypassSteam 偏好，强制置 false 并置灰锁定；
-        // 切回任意自建服模式时自动解锁并恢复原偏好。
-        if (mode == ServerMode.PureOfficial)
+        // 切入纯净官方原版或独立客户端时记忆普通模式 BypassSteam 偏好，统一交由 UpdateBypassSteamControlState 同步开关状态
+        if (mode == ServerMode.PureOfficial && _chkBypassSteam.Enabled)
         {
-            if (_chkBypassSteam.Enabled)
-            {
-                _rememberedSelfHostedBypassSteam = _chkBypassSteam.Checked;
-            }
-            _suppressBypassSteamRemember = true;
-            _chkBypassSteam.Checked = false;
-            _chkBypassSteam.Enabled = false;
-            _suppressBypassSteamRemember = false;
-        }
-        else if (!_chkBypassSteam.Enabled)
-        {
-            _suppressBypassSteamRemember = true;
-            _chkBypassSteam.Enabled = true;
-            _chkBypassSteam.Checked = _rememberedSelfHostedBypassSteam;
-            _suppressBypassSteamRemember = false;
+            _rememberedSelfHostedBypassSteam = _chkBypassSteam.Checked;
         }
 
         _selectedMode = mode;
+        UpdateBypassSteamControlState();
         if (_cardPresetRemote != null)
         {
             _cardPresetRemote.Selected = mode == ServerMode.PresetRemote;

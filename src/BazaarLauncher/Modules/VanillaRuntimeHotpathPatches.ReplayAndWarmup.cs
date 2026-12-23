@@ -32,6 +32,8 @@ public static partial class VanillaRuntimeHotpathPatches
     private static AccessTools.FieldRef<BoardManager, BoardDeckVisualController> s_bmOpponentBoardDeckField;
     private static AccessTools.FieldRef<BoardManager, BoardDeckVisualController> s_bmPlayerBoardDeckField;
     private static AccessTools.FieldRef<BoardManager, Animator> s_bmStorageBoardAnimatorField;
+    private static FieldInfo s_bmRecapCardsBuildTaskField;
+    private static FieldInfo s_bmRecapBuildVersionField;
     private static MethodInfo s_bmSetBoardSocketEffectsVisibleMi;
     private static PropertyInfo s_replayIsReplayingProp;
     private static AccessTools.FieldRef<ReplayState, bool> s_replayExitRequestedField;
@@ -104,6 +106,7 @@ public static partial class VanillaRuntimeHotpathPatches
     private static bool s_sctTmpCharsWarmed;
 
     // VOPlayer / CardAudio / SoundManager 异步 VO Bank 预载缓存（斩断战斗中同步 WaitForCompletion）
+    private static bool s_legacyVoSyncGuardEnabled;
     private static FieldInfo s_voLateCardAudioLoadField;
     private static FieldInfo s_voLateCardAudioCardField;
     private static FieldInfo s_voIsSilentEncounterField;
@@ -180,6 +183,8 @@ public static partial class VanillaRuntimeHotpathPatches
         s_bmOpponentBoardDeckField = TryBindFieldRef<BoardManager, BoardDeckVisualController>("opponentBoardDeck");
         s_bmPlayerBoardDeckField = TryBindFieldRef<BoardManager, BoardDeckVisualController>("playerBoardDeck");
         s_bmStorageBoardAnimatorField = TryBindFieldRef<BoardManager, Animator>("storageBoardAnimator");
+        s_bmRecapCardsBuildTaskField = typeof(BoardManager).GetField("_recapCardsBuildTask", anyInst);
+        s_bmRecapBuildVersionField = typeof(BoardManager).GetField("_recapBuildVersion", anyInst);
         s_bmSetBoardSocketEffectsVisibleMi = AccessTools.Method(typeof(BoardManager), "SetBoardSocketEffectsVisible", new[] { typeof(bool), typeof(bool) });
         s_replayIsReplayingProp = typeof(ReplayState).GetProperty(nameof(ReplayState.IsReplaying), anyInst);
         s_replayExitRequestedField = TryBindFieldRef<ReplayState, bool>("_exitRequested");
@@ -370,16 +375,52 @@ public static partial class VanillaRuntimeHotpathPatches
         }
     }
 
+    private static bool IsRecapCardsBuildTaskInFlight(BoardManager bm)
+    {
+        if (bm == null || s_bmRecapCardsBuildTaskField == null) return false;
+        try
+        {
+            return s_bmRecapCardsBuildTaskField.GetValue(bm) is Task t && !t.IsCompleted;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void BumpVanillaRecapBuildVersion(BoardManager bm)
+    {
+        if (bm == null || s_bmRecapBuildVersionField == null) return;
+        try
+        {
+            if (s_bmRecapBuildVersionField.GetValue(bm) is int cur)
+            {
+                s_bmRecapBuildVersionField.SetValue(bm, cur + 1);
+            }
+        }
+        catch { }
+    }
+
     internal static bool IsRecapViewLoading()
     {
-        if (!s_showRecapInFlight) return false;
-        if (s_showRecapStartedAt > 0f && (Time.realtimeSinceStartup - s_showRecapStartedAt) > 4.5f)
+        BoardManager bm = Singleton<BoardManager>.Instance;
+        bool hasBuildTaskField = s_bmRecapCardsBuildTaskField != null;
+        bool buildTaskInFlight = IsRecapCardsBuildTaskInFlight(bm);
+        float elapsed = s_showRecapStartedAt > 0f ? (Time.realtimeSinceStartup - s_showRecapStartedAt) : 0f;
+        bool loading = global::BazaarLauncher.Core.ClientLifecycleDecisionMath.EvaluateRecapViewLoadingInFlight(
+            hasRecapBuildTaskField: hasBuildTaskField,
+            isRecapBuildTaskInFlight: buildTaskInFlight,
+            legacyShowRecapInFlight: s_showRecapInFlight,
+            isRecapViewOpen: bm != null && bm.IsRecapViewOpen,
+            elapsedSec: elapsed,
+            timeoutSec: 4.5f);
+
+        if (!loading && s_showRecapInFlight)
         {
             s_showRecapInFlight = false;
             s_showRecapStartedAt = -1f;
-            return false;
         }
-        return true;
+        return loading;
     }
 
     private static bool IsReplayActiveOrSpawning()
@@ -449,6 +490,9 @@ public static partial class VanillaRuntimeHotpathPatches
             s_showRecapInFlight = false;
             s_showRecapStartedAt = -1f;
 
+            // 21.1：同步递增 BoardManager._recapBuildVersion++，立即作废在途异步 BuildRecapCardsAsync() 造卡
+            BumpVanillaRecapBuildVersion(bm);
+
             // B007：立即递增协程代次，斩断所有仍在 yield 的僵尸 ShowRecapDeck / HideRecapDeck（修复原版 StopCoroutine(new Enumerator()) 无效的 Unity Bug）
             System.Threading.Interlocked.Increment(ref s_recapDeckGen);
             if (!Data.IsStorageOpen)
@@ -482,9 +526,9 @@ public static partial class VanillaRuntimeHotpathPatches
                 {
                     try { s_bmIsBoardFlippedProp.SetValue(bm, false); } catch { }
                 }
+                // 21.1 BUG-RYJT/BUG-GNLH：FlipSocketsAndCarpet() 严格收进 if (wasFlipped) 内部，严禁在 !wasFlipped 时无条件翻桌！
+                try { bm.FlipSocketsAndCarpet(); } catch { }
             }
-
-            try { bm.FlipSocketsAndCarpet(); } catch { }
 
             if (recapList != null && recapList.Count > 0)
             {
@@ -884,11 +928,18 @@ public static partial class VanillaRuntimeHotpathPatches
 
     private static void FlipBoardReleaseRecapLockPostfix(BoardManager __instance)
     {
-        if (s_showRecapInFlight && __instance != null && __instance.IsRecapViewOpen)
+        if (!s_showRecapInFlight || __instance == null || !__instance.IsRecapViewOpen)
         {
-            s_showRecapInFlight = false;
-            s_showRecapStartedAt = -1f;
+            return;
         }
+        // 21.1 拆分并行 _recapCardsBuildTask = BuildRecapCardsAsync() 后立即调用 FlipBoard()：
+        // 若造卡任务仍在途，绝不在 FlipBoard Postfix 过早清空 s_showRecapInFlight
+        if (IsRecapCardsBuildTaskInFlight(__instance))
+        {
+            return;
+        }
+        s_showRecapInFlight = false;
+        s_showRecapStartedAt = -1f;
     }
 
     private static bool ShowRecapDeckGuardPrefix(BoardManager __instance, ref IEnumerator __result)
@@ -1000,11 +1051,17 @@ public static partial class VanillaRuntimeHotpathPatches
         try
         {
             BoardManager bm = Singleton<BoardManager>.Instance;
-            if (bm == null || !bm.IsRecapViewOpen || IsReplayExitingOrInactive())
-            {
-                return false;
-            }
-            return true;
+            if (bm == null) return false;
+            ReplayState rs = AppState.CurrentState as ReplayState;
+            bool isInReplayState = rs != null;
+            bool isReplayExitRequested = isInReplayState && s_replayExitRequestedField != null && s_replayExitRequestedField(rs);
+            bool isReplaying = isInReplayState && rs.IsReplaying;
+            return global::BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldAllowBoardDeckShowAlternate(
+                isInReplayState: isInReplayState,
+                isReplayExitRequested: isReplayExitRequested,
+                isBoardFlipped: bm.IsBoardFlipped,
+                isRecapViewOpen: bm.IsRecapViewOpen,
+                isReplaying: isReplaying);
         }
         catch (Exception ex)
         {
@@ -1280,7 +1337,6 @@ public static partial class VanillaRuntimeHotpathPatches
     private static void InstallFirstHitVfxAndAudioWarmupPatches()
     {
         const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-        const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
 
         // 1. 绑定 VFXManager.InstantiateVFX(string) + 监听战前空窗期入口与 Events.PrePoolEmitters
         s_vfxMgrAssetLoaderField = typeof(VFXManager).GetField("_assetLoader", anyInst);
@@ -1341,9 +1397,10 @@ public static partial class VanillaRuntimeHotpathPatches
             postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(ScrollingTextPrewarmPoolsPostfix)),
             label: "Warmup.P0_3.ScrollingTextController.PrewarmPoolsAsync.WarmTmpAndMat");
 
-        // 3. VOPlayer / CardAudioHandler 异步预载遭遇 VO Bank（斩断战斗中同步 WaitForCompletion）
-        s_voLateCardAudioLoadField = typeof(VOPlayer).GetField("LateCardAudioLoad", anyStatic);
-        s_voLateCardAudioCardField = typeof(VOPlayer).GetField("LateCardAudioBazaarCard", anyStatic);
+        // 3. VOPlayer / CardAudioHandler 异步预载遭遇 VO Bank（仅 20.x 启用；21.1 已原生内置 PlayVOWhenLoaded + SoundManager.LoadVOBankAsync）
+        const BindingFlags anyMember = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+        s_voLateCardAudioLoadField = typeof(VOPlayer).GetField("LateCardAudioLoad", anyMember);
+        s_voLateCardAudioCardField = typeof(VOPlayer).GetField("LateCardAudioBazaarCard", anyMember);
         s_voIsSilentEncounterField = typeof(VOPlayer).GetField("IsSilentEncounter", anyInst);
         s_voNonTutorialEnabledField = typeof(VOPlayer).GetField("NonTutorialVOEnabled", anyInst);
         s_voGetPlaybackStateMi = AccessTools.Method(typeof(VOPlayer), "GetVOPlaybackState", Type.EmptyTypes);
@@ -1362,9 +1419,11 @@ public static partial class VanillaRuntimeHotpathPatches
         s_smBanksVoMetaField = typeof(SoundManager).GetField("BanksVOMetadata", anyInst);
         s_smQuittingField = typeof(SoundManager).GetField("_quitting", anyInst);
         s_smAddBankMi = AccessTools.Method(typeof(SoundManager), "AddBank");
+        int addBankParamCount = 0;
         if (s_smAddBankMi != null)
         {
             ParameterInfo[] addParams = s_smAddBankMi.GetParameters();
+            addBankParamCount = addParams.Length;
             if (addParams.Length > 0 && addParams[0].ParameterType.IsEnum)
             {
                 s_fmodBankEnumType = addParams[0].ParameterType;
@@ -1372,13 +1431,25 @@ public static partial class VanillaRuntimeHotpathPatches
             }
         }
 
-        MethodInfo latePrepMi = AccessTools.Method(typeof(VOPlayer), "LateCardAudioPrep", new[] { typeof(ITCard) });
-        if (latePrepMi != null)
+        bool hasVanillaLoadVoBankAsync = AccessTools.Method(typeof(SoundManager), "LoadVOBankAsync") != null;
+        bool hasVanillaPlayVoWhenLoaded = AccessTools.Method(typeof(VOPlayer), "PlayVOWhenLoaded") != null;
+        s_legacyVoSyncGuardEnabled = global::BazaarLauncher.Core.ClientLifecycleDecisionMath.ShouldEnableLegacy20xVoSyncGuard(
+            hasLateCardAudioLoadField: s_voLateCardAudioLoadField != null,
+            isLateCardAudioLoadStatic: s_voLateCardAudioLoadField != null && s_voLateCardAudioLoadField.IsStatic,
+            hasVanillaLoadVoBankAsync: hasVanillaLoadVoBankAsync,
+            hasVanillaPlayVoWhenLoaded: hasVanillaPlayVoWhenLoaded,
+            soundManagerAddBankParamCount: addBankParamCount);
+
+        if (s_legacyVoSyncGuardEnabled)
         {
-            PatchMethodSafe(
-                latePrepMi,
-                postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoPlayerLatePrepAsyncPreloadPostfix)),
-                label: "Warmup.P0_3.VOPlayer.LateCardAudioPrep.AsyncBankPreload");
+            MethodInfo latePrepMi = AccessTools.Method(typeof(VOPlayer), "LateCardAudioPrep", new[] { typeof(ITCard) });
+            if (latePrepMi != null)
+            {
+                PatchMethodSafe(
+                    latePrepMi,
+                    postfix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(VoPlayerLatePrepAsyncPreloadPostfix)),
+                    label: "Warmup.P0_3.VOPlayer.LateCardAudioPrep.AsyncBankPreload");
+            }
         }
     }
 
@@ -1985,8 +2056,10 @@ public static partial class VanillaRuntimeHotpathPatches
     {
         try
         {
-            if (isHero || s_voLateCardAudioLoadField == null) return false;
-            if (s_voLateCardAudioLoadField.GetValue(null) is not bool lateLoad || !lateLoad) return false;
+            if (!s_legacyVoSyncGuardEnabled || isHero || s_voLateCardAudioLoadField == null) return false;
+            object lateTarget = s_voLateCardAudioLoadField.IsStatic ? null : player;
+            if (!s_voLateCardAudioLoadField.IsStatic && lateTarget == null) return false;
+            if (s_voLateCardAudioLoadField.GetValue(lateTarget) is not bool lateLoad || !lateLoad) return false;
 
             // 与原版 VOPlayer.PlayVO 入口早退条件对齐：静音遭遇/关闭 VO/教程播音/回放态直接放行原版早退，不误动 LateCardAudioLoad
             if (player != null)
@@ -2186,7 +2259,7 @@ public static partial class VanillaRuntimeHotpathPatches
 
     private static Task<bool> LoadSingleVoBankAsync(SoundManager sm, string bankName, bool isMetadata)
     {
-        if (sm == null || string.IsNullOrEmpty(bankName) || s_smAddBankMi == null || s_fmodBankTypeVoValue == null)
+        if (!s_legacyVoSyncGuardEnabled || sm == null || string.IsNullOrEmpty(bankName) || s_smAddBankMi == null || s_fmodBankTypeVoValue == null)
         {
             return Task.FromResult(false);
         }

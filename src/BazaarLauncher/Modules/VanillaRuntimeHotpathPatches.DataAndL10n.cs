@@ -92,6 +92,8 @@ public static partial class VanillaRuntimeHotpathPatches
     private static AccessTools.FieldRef<JsonGameDataManager, string> s_jsonDbPathField;
     private static AccessTools.FieldRef<JsonGameDataManager, int> s_jsonTotalCardCountField;
     private static AccessTools.FieldRef<JsonGameDataManager, Dictionary<Guid, ITCard>> s_jsonCardsDictField;
+    private static MethodInfo s_jsonCloseCardConnectionMi;
+    private static bool s_jsonCloseCardConnectionResolved;
     private static readonly ConditionalWeakTable<JsonGameDataManager, CardDbState> s_cardDbStates = new();
     private static readonly List<WeakReference<CardDbState>> s_trackedCardDbStates = new();
     private static readonly object s_trackedCardDbLock = new();
@@ -193,10 +195,21 @@ public static partial class VanillaRuntimeHotpathPatches
                 label: "Data.JsonGameDataManager.Create.Warmup");
         }
 
-        PatchMethodSafe(
-            AccessTools.Method(typeof(DataDownloader), "UnzipFile", new[] { typeof(string) }),
-            prefix: AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(DataDownloaderUnzipFilePrefix)),
-            label: "Data.DataDownloader.UnzipFile.Safe");
+        s_jsonCloseCardConnectionMi = AccessTools.Method(typeof(JsonGameDataManager), "CloseCardConnection", Type.EmptyTypes);
+        s_jsonCloseCardConnectionResolved = true;
+
+        MethodInfo unzipFileMi = AccessTools.Method(typeof(DataDownloader), "UnzipFile", new[] { typeof(string) });
+        if (unzipFileMi != null)
+        {
+            // 21.1 将 DataDownloader.UnzipFile(string) 返回值由 void 改为 bool，按真实 ReturnType 挂双签名 Prefix
+            MethodInfo unzipPrefixMi = unzipFileMi.ReturnType == typeof(bool)
+                ? AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(DataDownloaderUnzipFileBoolPrefix))
+                : AccessTools.Method(typeof(VanillaRuntimeHotpathPatches), nameof(DataDownloaderUnzipFilePrefix));
+            PatchMethodSafe(
+                unzipFileMi,
+                prefix: unzipPrefixMi,
+                label: "Data.DataDownloader.UnzipFile.Safe");
+        }
 
         // 3. TaskUtils.WaitUntil / WaitUntilSilent 帧级轮询（同时消除 UpdateBoard/PlayRevealAnimations 100ms 延迟，且不触碰状态机锁）
         PatchMethodSafe(
@@ -568,6 +581,9 @@ public static partial class VanillaRuntimeHotpathPatches
                 return false;
             }
 
+            // 21.1 JsonGameDataManager 持有长连接 _cardConnection，覆写前先在写锁内安全关闭防止 Windows 文件占用锁
+            TryCloseVanillaJsonCardConnection();
+
             const int maxAttempts = 4;
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
@@ -905,6 +921,23 @@ public static partial class VanillaRuntimeHotpathPatches
     private static uint ReadUInt32LE(byte[] buf, int offset)
         => (uint)(buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16) | (buf[offset + 3] << 24));
 
+    private static void TryCloseVanillaJsonCardConnection()
+    {
+        try
+        {
+            if (!s_jsonCloseCardConnectionResolved)
+            {
+                s_jsonCloseCardConnectionResolved = true;
+                s_jsonCloseCardConnectionMi = AccessTools.Method(typeof(JsonGameDataManager), "CloseCardConnection", Type.EmptyTypes);
+            }
+            s_jsonCloseCardConnectionMi?.Invoke(null, null);
+        }
+        catch
+        {
+            // 20.x 不存在 CloseCardConnection 或调用失败时安全忽略
+        }
+    }
+
     private static bool DataDownloaderUnzipFilePrefix(string zipPath)
     {
         try
@@ -915,6 +948,34 @@ public static partial class VanillaRuntimeHotpathPatches
         catch (Exception ex)
         {
             LogHookErrorThrottled(nameof(DataDownloaderUnzipFilePrefix), ex);
+            return true;
+        }
+    }
+
+    private static bool DataDownloaderUnzipFileBoolPrefix(string zipPath, ref bool __result)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(zipPath) || !File.Exists(zipPath))
+            {
+                __result = false;
+                return false;
+            }
+            string directoryName = Path.GetDirectoryName(zipPath);
+            if (string.IsNullOrEmpty(directoryName))
+            {
+                __result = false;
+                return false;
+            }
+
+            // SafeUnzipArchiveWithLock 未抛异常即表示目标已最新或解压覆写成功，均应返回 true 给 21.1 DownloadAsync
+            SafeUnzipArchiveWithLock(zipPath);
+            __result = true;
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LogHookErrorThrottled(nameof(DataDownloaderUnzipFileBoolPrefix), ex);
             return true;
         }
     }

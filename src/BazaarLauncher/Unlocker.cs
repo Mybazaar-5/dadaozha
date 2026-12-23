@@ -61,6 +61,7 @@ internal static class Unlocker
     private static MethodInfo _cmLoadItemAsyncMethod;
     private static MethodInfo _cmGetCollectibleItemIdMethod;
     private static MethodInfo _cmLegacyGetHeroLoadoutMethod;
+    private static bool _cmLegacyGetHeroLoadoutProbed;
     private static MethodInfo _cmPtrEquippedLoadoutItemMethod;
     private static object _cmPtrEquippedHeroSkinsEnumVal;
     private static FieldInfo _saleItemAssetDataField;
@@ -282,11 +283,13 @@ internal static class Unlocker
         _cmDisplayItemsField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_displayItems");
         _cmDisplayHeroesField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_displayHeroes");
         _cmCollectionItemIdsField = Modules.BazaarSdkV2Bridge.FindConditionalField(cmType, "_collectionItemIds");
-        _cmCompleteCollectionItemMethod = AccessTools.Method(cmType, "CompleteCollectionItem", new[] { typeof(string) });
-        _cmRebuildEquippedMethod = AccessTools.Method(cmType, "RebuildEquippedCards");
-        _cmLoadItemAsyncMethod = AccessTools.Method(cmType, "LoadCollectionItemAsync", new[] { typeof(string), typeof(CancellationToken) });
-        _cmGetCollectibleItemIdMethod = AccessTools.Method(cmType, "GetCollectibleItemId", new[] { typeof(string) });
-        _cmLegacyGetHeroLoadoutMethod = AccessTools.Method(cmType, "GetHeroLoadout", new[] { typeof(EHero) });
+        const BindingFlags cmAnyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        _cmCompleteCollectionItemMethod = cmType.GetMethod("CompleteCollectionItem", cmAnyInst, null, new[] { typeof(string) }, null);
+        _cmRebuildEquippedMethod = cmType.GetMethod("RebuildEquippedCards", cmAnyInst, null, Type.EmptyTypes, null);
+        _cmLoadItemAsyncMethod = cmType.GetMethod("LoadCollectionItemAsync", cmAnyInst, null, new[] { typeof(string), typeof(CancellationToken) }, null);
+        _cmGetCollectibleItemIdMethod = cmType.GetMethod("GetCollectibleItemId", cmAnyInst, null, new[] { typeof(string) }, null);
+        _cmLegacyGetHeroLoadoutMethod = cmType.GetMethod("GetHeroLoadout", cmAnyInst, null, new[] { typeof(EHero) }, null);
+        _cmLegacyGetHeroLoadoutProbed = true;
         EnsurePtrEquippedLoadoutItemResolved(cmType);
         // 原版 BazaarSaleItem.AssetData 为结构体字段（非 Property），保留 Property 兼容回退
         _saleItemAssetDataField = AccessTools.Field(typeof(BazaarSaleItem), "AssetData");
@@ -415,7 +418,22 @@ internal static class Unlocker
                 "GetHeroSkinByAssetId",
                 new[] { typeof(EHero), typeof(string) },
                 prefix: AccessTools.Method(typeof(Unlocker), nameof(GetHeroSkinByAssetIdPrefix)),
+                optional: true,
                 label: "CollectionManager.GetHeroSkinByAssetId(EHero, string)"))
+        {
+            count++;
+        }
+
+        // 21.1 新增 CollectionManager.GetHeroSkin(EHero, Collectible)：与 GetEquippedHeroSkin 同样统一走防释放后使用与非可穿戴皮肤兜底
+        var sdkCollectibleType = GameInspector.FindTypeSafe("Bazaar.Collectible");
+        if (sdkCollectibleType != null
+            && Modules.BazaarSdkV2Bridge.PatchConditionalMethod(
+                patcher,
+                cmType,
+                "GetHeroSkin",
+                new[] { typeof(EHero), sdkCollectibleType },
+                prefix: AccessTools.Method(typeof(Unlocker), nameof(GetHeroSkinByCollectiblePrefix)),
+                label: "CollectionManager.GetHeroSkin(EHero, Collectible)"))
         {
             count++;
         }
@@ -590,6 +608,65 @@ internal static class Unlocker
         }
         __result = SafeGetHeroSkinByAssetIdAsync(__instance, __0, __1);
         return false;
+    }
+
+    private static bool GetHeroSkinByCollectiblePrefix(
+        CollectionManager __instance,
+        EHero __0,
+        object __1,
+        ref Task<SkinAssetDataSO> __result)
+    {
+        if (IsDeadUnityObj(__instance))
+        {
+            __result = Task.FromResult<SkinAssetDataSO>(null);
+            return false;
+        }
+        __result = SafeGetHeroSkinByCollectibleAsync(__instance, __0, __1);
+        return false;
+    }
+
+    private static async Task<SkinAssetDataSO> SafeGetHeroSkinByCollectibleAsync(
+        CollectionManager cm,
+        EHero hero,
+        object collectible)
+    {
+        try
+        {
+            if (IsDeadUnityObj(cm)) return null;
+            if (collectible == null)
+            {
+                return SafeGetDefaultHeroSkin(cm, hero);
+            }
+
+            object typeObj = GameInspector.GetMember(collectible, "Type");
+            if (typeObj != null && !string.Equals(typeObj.ToString(), "HeroSkin", StringComparison.OrdinalIgnoreCase))
+            {
+                return SafeGetDefaultHeroSkin(cm, hero);
+            }
+
+            object srcIdObj = GameInspector.GetMember(collectible, "SourceId");
+            string assetId = srcIdObj is Guid g && g != Guid.Empty
+                ? g.ToString("N")
+                : FixGuidNamingSafe(srcIdObj?.ToString());
+            if (string.IsNullOrWhiteSpace(assetId) || IsNonEquippableHeroSkinId(assetId))
+            {
+                if (!string.IsNullOrWhiteSpace(assetId))
+                {
+                    LogHeroSkinFallbackOnce(
+                        $"blocked_collectible:{hero}:{assetId}",
+                        $"[Unlocker] GetHeroSkin({hero}, {assetId}) 拦截非可穿戴变身皮肤，已回退默认皮肤");
+                }
+                return SafeGetDefaultHeroSkin(cm, hero);
+            }
+
+            SkinAssetDataSO loaded = await SafeLoadHeroSkinAssetAsync(cm, hero, assetId, preferCollectionHandles: true);
+            return loaded != null ? loaded : SafeGetDefaultHeroSkin(cm, hero);
+        }
+        catch (Exception ex)
+        {
+            LogHeroSkinFallbackOnce($"collectible:{hero}", $"[Unlocker] GetHeroSkin({hero}, collectible) 异常已回退默认皮肤: {ex.Message}");
+            return SafeGetDefaultHeroSkin(cm, hero);
+        }
     }
 
     internal static bool IsNonEquippableHeroSkinId(string rawId)
@@ -877,7 +954,17 @@ internal static class Unlocker
         if (IsDeadUnityObj(cm)) return null;
 
         // 1) 旧版正式服 (v1.0.13269)：CollectionManager.GetHeroLoadout(EHero) -> BazaarHeroLoadout.heroSkinId
-        _cmLegacyGetHeroLoadoutMethod ??= AccessTools.Method(typeof(CollectionManager), "GetHeroLoadout", new[] { typeof(EHero) });
+        //    单次静默反射探测并缓存结果，杜绝 21.1 下 AccessTools.Method 反复刷屏 Could not find method 告警
+        if (!_cmLegacyGetHeroLoadoutProbed)
+        {
+            _cmLegacyGetHeroLoadoutProbed = true;
+            _cmLegacyGetHeroLoadoutMethod = typeof(CollectionManager).GetMethod(
+                "GetHeroLoadout",
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                new[] { typeof(EHero) },
+                null);
+        }
         if (_cmLegacyGetHeroLoadoutMethod != null)
         {
             try

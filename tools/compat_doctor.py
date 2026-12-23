@@ -427,7 +427,7 @@ def run_stage2_asset_audit(
     # 关键硬编码 Addressables Key 存活核验
     critical_keys = {k: catalog_has_key(raw, data_start, extracted, k) for k in CRITICAL_ADDRESSABLES_KEYS}
 
-    # 藏品白名单校验
+    # 藏品白名单校验（21.1 硬门禁：强制核验 id.replace('-', '').lower() 32 位 GUID Location 存在于 catalog.bin）
     wl_coll_ids: set[str] = set()
     if valid_collectibles_path and valid_collectibles_path.is_file():
         coll_json = json.loads(valid_collectibles_path.read_text(encoding="utf-8"))
@@ -437,14 +437,22 @@ def run_stage2_asset_audit(
             wl_coll_ids = set(coll_json.get("valid_ids", []))
 
     blocked_non_equippable_collectibles = {"a416f947-7a14-7134-cb12-74f1c402bcd6"}
+    live_valid_collectibles: set[str] = {
+        cid for cid in db_collectibles
+        if catalog_has_key(raw, data_start, extracted, cid.replace("-", "").lower())
+    }
+    coll_broken_in_wl = sorted(
+        cid for cid in wl_coll_ids
+        if not catalog_has_key(raw, data_start, extracted, cid.replace("-", "").lower())
+    )
     coll_in_db_not_wl = sorted(
-        cid for cid in (set(db_collectibles.keys()) - wl_coll_ids)
+        cid for cid in (live_valid_collectibles - wl_coll_ids)
         if cid.lower() not in blocked_non_equippable_collectibles
     )
     coll_stale_in_wl = sorted(wl_coll_ids - set(db_collectibles.keys()))
 
     status = "GREEN"
-    if not all(critical_keys.values()) or invalid_in_wl:
+    if not all(critical_keys.values()) or invalid_in_wl or coll_broken_in_wl:
         status = "RED"
     elif new_valid_not_in_wl or stale_wl_ids_missing_in_db or coll_stale_in_wl or coll_in_db_not_wl:
         status = "YELLOW"
@@ -471,7 +479,10 @@ def run_stage2_asset_audit(
         },
         "collectibles": {
             "dbTotal": len(db_collectibles),
+            "liveValid": len(live_valid_collectibles),
             "whitelistTotal": len(wl_coll_ids),
+            "whitelistBrokenInCatalogCount": len(coll_broken_in_wl),
+            "whitelistBrokenInCatalogSample": coll_broken_in_wl[:15],
             "dbNotInWhitelistCount": len(coll_in_db_not_wl),
             "dbNotInWhitelistSample": coll_in_db_not_wl[:10],
             "staleWhitelistNotInDbCount": len(coll_stale_in_wl),
@@ -3656,12 +3667,113 @@ def run_layer3_hook_parity_gate(
     return checks_passed, violations, summary
 
 
+def _sha256_file_hex(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sha256_zip_member_hex(zip_path: pathlib.Path, member_name: str = "GameData.db") -> tuple[str | None, int, str | None]:
+    if not zip_path.is_file():
+        return None, 0, "file_missing"
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            info = zf.getinfo(member_name)
+            h = hashlib.sha256()
+            with zf.open(info, "r") as mf:
+                for chunk in iter(lambda: mf.read(1024 * 1024), b""):
+                    h.update(chunk)
+            return h.hexdigest(), info.file_size, None
+    except KeyError:
+        return None, 0, f"missing_member:{member_name}"
+    except Exception as ex:
+        return None, 0, f"zip_error:{ex}"
+
+
+def verify_gamedata_zip_consistency(
+    db_path: pathlib.Path,
+    repo_root: pathlib.Path,
+) -> tuple[list[str], list[str], dict[str, Any]]:
+    """
+    强制核验权威 GameData.db <-> dist/data/GameData.db.zip <-> dist/dataset-worker-win-x64/data/GameData.db.zip
+    三端字节级 SHA-256 一致性（缺失、损坏或内层 GameData.db 哈希不一致直接判 FAIL）。
+    """
+    passed: list[str] = []
+    violations: list[str] = []
+
+    if not db_path.is_file() or db_path.stat().st_size == 0:
+        violations.append(f"[GameDataZipSync] 缺少权威数据库文件: {db_path}")
+        return passed, violations, {"ok": False, "dbPath": str(db_path), "archives": []}
+
+    db_sha = _sha256_file_hex(db_path)
+    db_size = db_path.stat().st_size
+
+    archive_targets: list[tuple[str, pathlib.Path]] = [
+        ("dist/data/GameData.db.zip", repo_root / "dist" / "data" / "GameData.db.zip"),
+        ("dist/dataset-worker-win-x64/data/GameData.db.zip", repo_root / "dist" / "dataset-worker-win-x64" / "data" / "GameData.db.zip"),
+    ]
+    # 若显式通过 --db 指定了仓库外的数据库路径，额外核对同目录伴生 GameData.db.zip
+    if db_path.parent.resolve() != (repo_root / "dist" / "data").resolve():
+        sibling_zip = db_path.parent / "GameData.db.zip"
+        if sibling_zip.is_file():
+            archive_targets.insert(0, (str(sibling_zip), sibling_zip))
+
+    archive_rows: list[dict[str, Any]] = []
+    for label, zpath in archive_targets:
+        inner_sha, inner_size, err = _sha256_zip_member_hex(zpath, "GameData.db")
+        matched = (err is None) and (inner_sha == db_sha)
+        archive_rows.append({
+            "label": label,
+            "path": str(zpath),
+            "exists": zpath.is_file(),
+            "innerSha256": inner_sha,
+            "innerSizeBytes": inner_size,
+            "matched": matched,
+            "error": err,
+        })
+        if not matched:
+            if err == "file_missing":
+                violations.append(
+                    f"[GameDataZipSync] 缺失 {label}（权威 DB sha={db_sha[:16]}），"
+                    f"请运行: python tools/sync_gamedata_exports.py --sync-zip --check"
+                )
+            elif err:
+                violations.append(
+                    f"[GameDataZipSync] {label} 读取失败 ({err})，"
+                    f"请运行: python tools/sync_gamedata_exports.py --sync-zip --check"
+                )
+            else:
+                violations.append(
+                    f"[GameDataZipSync] {label} 内层 GameData.db (sha={str(inner_sha)[:16]}, {inner_size:,} B) "
+                    f"与权威 {db_path.name} (sha={db_sha[:16]}, {db_size:,} B) 不一致！"
+                    f"请运行: python tools/sync_gamedata_exports.py --sync-zip --check"
+                )
+
+    if not violations:
+        passed.append(
+            f"GameData.db <-> dist/data/GameData.db.zip <-> dist/dataset-worker-win-x64/data/GameData.db.zip "
+            f"三端 SHA-256 强制一致 (sha={db_sha[:16]}, {db_size:,} B)"
+        )
+
+    summary = {
+        "ok": len(violations) == 0,
+        "dbPath": str(db_path),
+        "dbSha256": db_sha,
+        "dbSizeBytes": db_size,
+        "archives": archive_rows,
+    }
+    return passed, violations, summary
+
+
 def run_stage5_architecture_audit(
     repo_root: pathlib.Path,
     launcher_dir: pathlib.Path,
     android_repo: pathlib.Path,
     managed_dir: pathlib.Path | None,
     cecil_dll: pathlib.Path | None,
+    db_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     violations: list[str] = []
     checks_passed: list[str] = []
@@ -4026,6 +4138,12 @@ def run_stage5_architecture_audit(
     checks_passed.extend(preset_passed)
     violations.extend(preset_vios)
 
+    # 9. v18.2 权威 GameData.db <-> dist/data/GameData.db.zip <-> dataset-worker/GameData.db.zip 强制 SHA-256 一致性硬门禁
+    effective_db = db_path if db_path is not None else (repo_root / "dist" / "data" / "GameData.db")
+    zip_passed, zip_vios, zip_sync_summary = verify_gamedata_zip_consistency(effective_db, repo_root)
+    checks_passed.extend(zip_passed)
+    violations.extend(zip_vios)
+
     status = "RED" if violations else "GREEN"
     return {
         "status": status,
@@ -4036,6 +4154,7 @@ def run_stage5_architecture_audit(
         "androidIl2CppReflection": il2cpp_reflection_summary,
         "androidArm64Prologue": arm64_prologue_summary,
         "crossEndPresetSsot": preset_ssot_summary,
+        "gamedataZipSync": zip_sync_summary,
         "layer3HookParity": parity_summary,
         "checksPassed": checks_passed,
         "violations": violations,
@@ -4072,6 +4191,11 @@ def compute_health_score(s1: dict[str, Any], s2: dict[str, Any], s3: dict[str, A
             pen = min(20, broken_wl * 2)
             score -= pen
             deductions.append(f"Stage 2: 白名单中有 {broken_wl} 张卡在 catalog.bin 失效 (-{pen})")
+        broken_coll = (s2.get("collectibles") or {}).get("whitelistBrokenInCatalogCount", 0)
+        if broken_coll > 0:
+            pen = min(20, broken_coll * 5)
+            score -= pen
+            deductions.append(f"Stage 2: 藏品白名单中有 {broken_coll} 项缺失 32 位 GUID Location 资产 (-{pen})")
         stale_wl = (s2.get("cards") or {}).get("staleWhitelistNotInDbCount", 0)
         if stale_wl > 0:
             score -= 3
@@ -4122,10 +4246,13 @@ def compute_health_score(s1: dict[str, Any], s2: dict[str, Any], s3: dict[str, A
         score -= pen
         deductions.append(f"Stage 5: 存在 {len(s5['violations'])} 项统一架构/Android 契约违规 (-{pen})")
 
+    has_broken_coll = ((s2.get("collectibles") or {}).get("whitelistBrokenInCatalogCount", 0) > 0)
+    has_zip_sync_err = bool(s5 and s5.get("gamedataZipSync") and not s5["gamedataZipSync"].get("ok", True))
+
     score = max(0, min(100, score))
-    if score >= 90 and not (s4.get("summary") or {}).get("messagePackDriftCount") and not (s5 or {}).get("violations"):
+    if score >= 90 and not has_broken_coll and not has_zip_sync_err and not (s4.get("summary") or {}).get("messagePackDriftCount") and not (s5 or {}).get("violations"):
         grade, badge = "GREEN", "🟢 绿灯（健康可发包）"
-    elif score >= 70 and not (s4.get("summary") or {}).get("messagePackDriftCount"):
+    elif score >= 70 and not has_broken_coll and not has_zip_sync_err and not (s4.get("summary") or {}).get("messagePackDriftCount"):
         grade, badge = "YELLOW", "🟡 黄灯（可用，建议处理告警项）"
     else:
         grade, badge = "RED", "🔴 红灯（存在阻断级兼容风险）"
@@ -4164,7 +4291,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         + (
             "已跳过（未定位 catalog.bin）"
             if s2.get("skipped")
-            else f"有效卡 {s2['cards']['liveValid']}，白名单失效 {s2['cards']['whitelistBrokenInCatalogCount']}，旧卡残留 {s2['cards']['staleWhitelistNotInDbCount']}，新增可用未入库 {s2['cards']['newValidNotInWhitelistCount']}"
+            else f"有效卡 {s2['cards']['liveValid']}，卡白名单失效 {s2['cards']['whitelistBrokenInCatalogCount']}，藏品 GUID32 失效 {s2['collectibles'].get('whitelistBrokenInCatalogCount', 0)}，旧卡残留 {s2['cards']['staleWhitelistNotInDbCount']}，新增可用未入库 {s2['cards']['newValidNotInWhitelistCount']}"
         )
         + " |",
         f"| **Stage 3** | 全链路汉化缺口扫描 | `{s3['status']}` | 叠加外挂词典后：P0 活跃可见剩余 **{s3['afterOverlay']['remainingP0Active']}**（覆盖率 {s3['afterOverlay']['activeCoveragePct']}%），白名单剩余 **{s3['afterOverlay']['remainingP1Whitelist']}**，全库总覆盖率 **{s3['afterOverlay']['totalCoveragePct']}%** |",
@@ -4239,7 +4366,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"  - 白名单内资产在 catalog.bin 失效：**{c2['whitelistBrokenInCatalogCount']}** 张",
             f"  - 白名单内含 DB 已移除旧卡：**{c2['staleWhitelistNotInDbCount']}** 张",
             f"  - DB 新增有效卡尚未入白名单：**{c2['newValidNotInWhitelistCount']}** 张",
-            f"- **藏品白名单核验**：DB 共 {col2['dbTotal']} 项 vs `valid_collectible_ids.json` 共 {col2['whitelistTotal']} 项（DB 未入白名单 {col2['dbNotInWhitelistCount']}，白名单陈旧 {col2['staleWhitelistNotInDbCount']}）",
+            f"- **藏品白名单核验（GUID32 强门禁）**：DB 共 {col2['dbTotal']} 项（catalog 有效 {col2.get('liveValid', col2['dbTotal'])} 项）vs `valid_collectible_ids.json` 共 {col2['whitelistTotal']} 项（**白名单 GUID32 失效 {col2.get('whitelistBrokenInCatalogCount', 0)}**，有效未入白名单 {col2['dbNotInWhitelistCount']}，白名单陈旧 {col2['staleWhitelistNotInDbCount']}）",
             "",
         ])
 
@@ -4344,6 +4471,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append(
             f"- **跨端档位预设真源零漂移铁闸**：PC 核验=`{ps.get('pcChecked', False)}`，Android 核验=`{ps.get('androidChecked', False)}`，"
             f"漂移项 **{ps.get('driftCount', 0)}**"
+        )
+    zs = s5.get("gamedataZipSync") or {}
+    if zs:
+        lines.append(
+            f"- **GameData.db ↔ GameData.db.zip 三端 SHA-256 铁闸**：状态=`{'PASS' if zs.get('ok') else 'FAIL'}`，"
+            f"权威库 `sha={str(zs.get('dbSha256') or '')[:16]}`（已检 {len(zs.get('archives') or [])} 份压缩包）"
         )
     for cp in s5.get("checksPassed", []):
         lines.append(f"- ✅ {cp}")
@@ -4464,7 +4597,7 @@ def main() -> int:
     else:
         print(f"  [Stage 4] Harmony 钩子核验: status={s4['status']} ({s4.get('reason') or s4.get('error')})")
 
-    s5 = run_stage5_architecture_audit(REPO_ROOT, args.launcher_dir, args.android_repo, managed_dir, cecil_dll)
+    s5 = run_stage5_architecture_audit(REPO_ROOT, args.launcher_dir, args.android_repo, managed_dir, cecil_dll, db_path=db_path)
     print(
         f"  [Stage 5] 双端架构与 Android Hook 核验完成: status={s5['status']}, "
         f"Android存活={s5['androidAliveHooks']}/{s5['androidGameHooks']}, 契约违规={len(s5['violations'])}"

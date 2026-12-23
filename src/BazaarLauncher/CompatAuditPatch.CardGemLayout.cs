@@ -40,6 +40,11 @@ internal static partial class CompatAuditPatch
 
     private static FieldInfo _gemBaseHlgField;
     private static FieldInfo _gemBaseVisibleDictField;
+    private static FieldInfo _gemBaseUseMultiRowField;
+    private static FieldInfo _gemBaseSmallCardRowRulesField;
+    private static FieldInfo _gemSmallRowRuleGemCountField;
+    private static PropertyInfo _gemBaseHasMultipleRowsProp;
+    private static PropertyInfo _gemBaseBottomRowZOffsetProp;
     private static FieldInfo _gemCtrlArrayField;
     private static FieldInfo _gemSpriteArrayField;
     private static MethodInfo _gemCtrlSetGemSizeMethod;
@@ -64,6 +69,11 @@ internal static partial class CompatAuditPatch
 
             _gemBaseHlgField = gemBaseType.GetField("_horizontalLayoutGroup", anyInst);
             _gemBaseVisibleDictField = gemBaseType.GetField("visibleCardGems", anyInst);
+            _gemBaseUseMultiRowField = gemBaseType.GetField("_useMultiRowLayout", anyInst);
+            _gemBaseSmallCardRowRulesField = gemBaseType.GetField("_smallCardRowRules", anyInst);
+            _gemSmallRowRuleGemCountField = _gemBaseSmallCardRowRulesField?.FieldType.GetElementType()?.GetField("GemCount", anyInst);
+            _gemBaseHasMultipleRowsProp = gemBaseType.GetProperty("HasMultipleGemRows", anyInst);
+            _gemBaseBottomRowZOffsetProp = gemBaseType.GetProperty("BottomRowZOffset", anyInst);
             _gemCtrlArrayField = gemCtrlGroupType.GetField("GemControllers", anyInst);
             _gemSpriteArrayField = gemSpriteGroupType.GetField("_spriteGemControllers", anyInst)
                 ?? gemSpriteGroupType.GetField("GemControllers", anyInst);
@@ -77,7 +87,8 @@ internal static partial class CompatAuditPatch
             var itemCtrlType = GameInspector.FindTypeSafe("ItemController");
             _itemCtrlVisualsFieldForGem = itemCtrlType?.GetField("visualsController", anyInst);
 
-            // 1. 基类 CardGemGroupBase.InitializeGems(bool)：覆盖 2D 预览 CardGemSpriteGroupController 等未重写子类
+            // 21.1 唯一挂点收敛：仅挂接基类 CardGemGroupBase.InitializeGems(bool) 与 UpdateGem(ECardAttributeType, bool)，
+            // 统一覆盖 3D CardGemGroupController 与 2D CardGemSpriteGroupController（删除 20.x 子类重复查找与排除分支）
             var baseInitMi = AccessTools.Method(gemBaseType, nameof(CardGemGroupBase.InitializeGems), new[] { typeof(bool) });
             if (baseInitMi != null)
             {
@@ -88,32 +99,20 @@ internal static partial class CompatAuditPatch
                     label: "BugN06.CardGemGroupBase.InitializeGems");
             }
 
-            // 2. 3D 卡面 CardGemGroupController.InitializeGems(bool)：在 base.InitializeGems + UpdateGemSizes 之后权威收敛
-            var ctrlInitMi = AccessTools.Method(gemCtrlGroupType, nameof(CardGemGroupController.InitializeGems), new[] { typeof(bool) });
-            if (ctrlInitMi != null)
-            {
-                patcher.TryPatchMethod(
-                    ctrlInitMi,
-                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(CardGemGroupControllerInitializeGemsPostfix)),
-                    optional: true,
-                    label: "BugN06.CardGemGroupController.InitializeGems");
-            }
-
-            // 3. 3D 卡面 CardGemGroupController.UpdateGem(ECardAttributeType, bool)：覆盖战中动态增减宝石与战后 ClearTemporaryAttributes 回退
-            var ctrlUpdateGemMi = AccessTools.Method(
-                gemCtrlGroupType,
-                nameof(CardGemGroupController.UpdateGem),
+            var baseUpdateGemMi = AccessTools.Method(
+                gemBaseType,
+                nameof(CardGemGroupBase.UpdateGem),
                 new[] { typeof(ECardAttributeType), typeof(bool) });
-            if (ctrlUpdateGemMi != null)
+            if (baseUpdateGemMi != null)
             {
                 patcher.TryPatchMethod(
-                    ctrlUpdateGemMi,
-                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(CardGemGroupControllerUpdateGemPostfix)),
+                    baseUpdateGemMi,
+                    postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(CardGemGroupBaseUpdateGemPostfix)),
                     optional: true,
-                    label: "BugN06.CardGemGroupController.UpdateGem");
+                    label: "BugN06.CardGemGroupBase.UpdateGem");
             }
 
-            // 4. 3D 卡面 CardGemGroupController.ProcessEffects()：覆盖战后临时属性全清（4 -> 0 枚宝石）时即时恢复 HLG
+            // 3D 卡面 CardGemGroupController.ProcessEffects()：覆盖战后临时属性全清（4 -> 0 枚宝石）时即时恢复 HLG
             var ctrlProcessEffectsMi = AccessTools.Method(gemCtrlGroupType, nameof(CardGemGroupController.ProcessEffects), Type.EmptyTypes);
             if (ctrlProcessEffectsMi != null)
             {
@@ -132,21 +131,11 @@ internal static partial class CompatAuditPatch
 
     private static void CardGemGroupBaseInitializeGemsPostfix(CardGemGroupBase __instance)
     {
-        if (__instance == null || __instance is CardGemGroupController)
-        {
-            // CardGemGroupController 会在自身 InitializeGems Postfix（UpdateGemSizes 之后）收口，此处避免重复排布
-            return;
-        }
-        TryApplyOrRestoreCardGemLayout(__instance, isUpdateGemFastPath: false);
-    }
-
-    private static void CardGemGroupControllerInitializeGemsPostfix(CardGemGroupController __instance)
-    {
         if (__instance == null) return;
         TryApplyOrRestoreCardGemLayout(__instance, isUpdateGemFastPath: false);
     }
 
-    private static void CardGemGroupControllerUpdateGemPostfix(CardGemGroupController __instance)
+    private static void CardGemGroupBaseUpdateGemPostfix(CardGemGroupBase __instance)
     {
         if (__instance == null) return;
         TryApplyOrRestoreCardGemLayout(__instance, isUpdateGemFastPath: true);
@@ -185,6 +174,20 @@ internal static partial class CompatAuditPatch
             bool hasState = _gemGroupLayoutStates.TryGetValue(groupId, out var state);
 
             int slotWidth = ResolveCardSlotWidthForGemGroup(group);
+
+            // 21.1 原生 _useMultiRowLayout 让权：原版已开启原生多排布局且宝石数在原版覆盖范围内时直接让权，
+            // 绝不覆写原版 ArrangeGemsMultiRow / BottomRowZOffset
+            if (ShouldYieldToVanillaMultiRowGemLayoutRuntime(group, slotWidth, visibleCount))
+            {
+                if (hasState)
+                {
+                    state.IsMultiRowApplied = false;
+                    state.LastSlotWidth = slotWidth;
+                    state.LastVisibleCount = visibleCount;
+                }
+                return;
+            }
+
             bool needTwoRows = CardGemLayoutMath.ShouldUseTwoRowLayout(slotWidth, visibleCount);
 
             if (isUpdateGemFastPath)
@@ -584,6 +587,57 @@ internal static partial class CompatAuditPatch
                     rawH = le.preferredHeight;
                 }
             }
+        }
+    }
+
+    private static bool ShouldYieldToVanillaMultiRowGemLayoutRuntime(CardGemGroupBase group, int slotWidth, int visibleCount)
+    {
+        if (group == null || _gemBaseUseMultiRowField == null) return false;
+        try
+        {
+            if (_gemBaseUseMultiRowField.GetValue(group) is not bool useMultiRow || !useMultiRow)
+                return false;
+
+            bool hasMultipleRows = false;
+            if (_gemBaseHasMultipleRowsProp?.GetValue(group) is bool hm)
+            {
+                hasMultipleRows = hm;
+            }
+            else if (_gemBaseBottomRowZOffsetProp?.GetValue(group) is float zOff)
+            {
+                hasMultipleRows = zOff < 0f;
+            }
+
+            bool hasSmallRules = false;
+            bool matchesSmallRule = false;
+            if (_gemBaseSmallCardRowRulesField?.GetValue(group) is Array rulesArr && rulesArr.Length > 0)
+            {
+                hasSmallRules = true;
+                if (slotWidth <= 1 && _gemSmallRowRuleGemCountField != null)
+                {
+                    for (int i = 0; i < rulesArr.Length; i++)
+                    {
+                        object ruleObj = rulesArr.GetValue(i);
+                        if (ruleObj != null && _gemSmallRowRuleGemCountField.GetValue(ruleObj) is int rc && rc == visibleCount)
+                        {
+                            matchesSmallRule = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            return ClientLifecycleDecisionMath.ShouldYieldToVanillaMultiRowGemLayout(
+                useMultiRowLayout: true,
+                hasMultipleGemRows: hasMultipleRows,
+                hasSmallCardRowRules: hasSmallRules,
+                matchesSmallCardRowRule: matchesSmallRule,
+                slotWidth: slotWidth,
+                visibleGemCount: visibleCount);
+        }
+        catch
+        {
+            return false;
         }
     }
 

@@ -27,7 +27,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 29 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 30 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -77,6 +77,7 @@ public static class SelfTestRunner
             await RunCase("27. [B241] 4K 200%/250% 高 DPI 侧边栏/首页云存档卡片/CloudSaveDialog 防裁切度量与水平空间契约", () => TestHighDpiCloudSaveAndQuickLaunchMetricsAsync());
             await RunCase("28. [#5264-#5283] Mod 与换肤页 4 处排版根治契约（GoldToggleChip 防吃字 / SectionHeaderBar & 底部按钮横排 / DarkScrollPanel & 高 DPI 度量）", () => TestUpdateSyncPageLayoutAndHighDpiContractAsync());
             await RunCase("29. [21.x 独立分轨] StandaloneClientService 一键隔离克隆 + 增量同步跳过未变 + 淘汰旧文件保留配置 + 独立基础包(.zip)导入", () => TestStandaloneClientDecouplingAndZipImportAsync(sandboxRoot));
+            await RunCase("30. [#6561-#6568] 独立分轨客户端自动部署本地 payload/ 就绪 + 全路径强制 BypassSteam=true 与 QuickLaunchPage 锁定契约", () => TestStandaloneAutoPayloadAndForceBypassSteamAsync(sandboxRoot));
         }
         finally
         {
@@ -1117,11 +1118,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"18.1","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"18.2","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"18.1"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"18.2"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1162,10 +1163,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "18.1", $"HubVersion 应动态读取根级 Directory.Build.props 为 18.1，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "18.2", $"HubVersion 应动态读取根级 Directory.Build.props 为 18.2，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("18.1+a972971") == "18.1", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("18.1.2") == "18.1.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("18.2+a972971") == "18.2", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("18.2.2") == "18.2.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1551,7 +1552,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"18.1","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"18.2","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -2000,7 +2001,7 @@ redirect_output_log = false
 
         string largeZip = Path.Combine(caseRoot, "large_10mb.bazaarsave.zip");
         SaveBackupOperationResult largeExp = SaveBackupService.ExportOfflineStandaloneBackup(
-            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "18.1");
+            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "18.2");
         Assert(largeExp.Success && File.Exists(largeZip), $">10 MB 离线导出必须成功（不受 8 MB 限制），实际：{largeExp.Message}");
         Assert(new FileInfo(largeZip).Length > 9L * 1024 * 1024, "验证测试大包压缩后真实超过 9 MB");
 
@@ -2138,7 +2139,7 @@ redirect_output_log = false
             schemaVersion = 1,
             version = "99.0",
             releaseNotesZh = "测试在线热更新：新增功能与修复问题。",
-            minHubVersion = "18.1",
+            minHubVersion = "18.2",
             pc = new
             {
                 fullPackage = new { url = "/public/releases/stable/full.zip", sha256 = deltaDllSha, sizeBytes = 1024L },
@@ -2368,7 +2369,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "18.1");
+                currentVersionOverride: "18.2");
             Assert(checkOk.Success && checkOk.IsConfigured && checkOk.SignatureVerified && checkOk.HasUpdate,
                 $"在线更新检查应通过验签并发现新版：{checkOk.Message}");
             Assert(checkOk.ChangedFiles.Count == 1 && checkOk.ChangedFiles[0].RelativePath == "BepInEx/plugins/BazaarLauncher.dll",
@@ -2392,7 +2393,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "18.1");
+                currentVersionOverride: "18.2");
             Assert(!checkTampered.Success && !checkTampered.SignatureVerified,
                 "服务端下发被篡改的 latest.json 时必须验签拒收");
 
@@ -2438,8 +2439,8 @@ redirect_output_log = false
         Directory.CreateDirectory(caseRoot);
 
         // 1. 验证 BuildAtomicHubSwapCmdScript 对含中文与空格路径的跨版换壳与 .bak 回滚保护
-        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v18.1\BazaarHub.exe";
-        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v18.1\_update_staging\BazaarHub.new.exe";
+        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v18.2\BazaarHub.exe";
+        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v18.2\_update_staging\BazaarHub.new.exe";
         string swapScript = OssOnlineUpdateService.BuildAtomicHubSwapCmdScript(42424, chineseStagedExe, chineseLiveExe);
 
         Assert(swapScript.StartsWith("@echo off", StringComparison.Ordinal), "换壳脚本首行必须为 @echo off");
@@ -3091,7 +3092,7 @@ redirect_output_log = false
     private static async Task TestOssSubdirHubLayoutAndPayloadRoutingAsync(string sandboxRoot)
     {
         string caseRoot = Path.Combine(sandboxRoot, "case26_oss_subdir_hub_layout");
-        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.1");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.2");
         string hubSubDir = Path.Combine(pkgRoot, "BazaarHub");
         string gameDir = Path.Combine(caseRoot, "TheBazaarGame");
 
@@ -3157,7 +3158,7 @@ redirect_output_log = false
         var manifestObj = new
         {
             schemaVersion = 1,
-            version = "18.1",
+            version = "18.2",
             publishedAtUtc = "2026-12-16T08:00:00Z",
             releaseNotesZh = "测试整包目录路由与离线载荷更新",
             minHubVersion = "17.0",
@@ -3214,7 +3215,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "18.1");
+                currentVersionOverride: "18.2");
 
             Assert(check.Success && check.SignatureVerified && check.ChangedFiles.Count == 8,
                 $"整包布局更新检查应命中全部 8 项，实际 success={check.Success}, count={check.ChangedFiles.Count}, msg={check.Message}");
@@ -3271,7 +3272,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "18.1");
+                currentVersionOverride: "18.2");
             Assert(recheck.Success && recheck.SkippedUpToDateCount == 7 && recheck.ChangedFiles.Count == 1 && recheck.ChangedFiles[0].RelativePath == "BazaarHub.exe",
                 $"二次复检应命中 7 项最新跳过并仅余 BazaarHub.exe，实际 skip={recheck.SkippedUpToDateCount}, changed={recheck.ChangedFiles.Count}");
         });
@@ -3569,6 +3570,224 @@ redirect_output_log = false
             && !File.Exists(Path.Combine(zipTarget, "steam_appid.txt"))
             && StandaloneClientService.TryReadManifest(zipTarget, out var mz) && mz?.SourceKind == "base_pack_zip",
             $"基础资源包导入校验失败: {zipRes.Message}");
+    }
+
+    private static async Task TestStandaloneAutoPayloadAndForceBypassSteamAsync(string sandboxRoot)
+    {
+        string caseRoot = Path.Combine(sandboxRoot, "case30_standalone_payload_bypass");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.2");
+        string fakeHubDir = Path.Combine(pkgRoot, "BazaarHub");
+        string fakePayloadDir = Path.Combine(pkgRoot, "payload");
+        string fakeSteamDir = Path.Combine(caseRoot, "SteamLibrary", "steamapps", "common", "The Bazaar");
+        string clonedStandaloneDir = Path.Combine(pkgRoot, "GameClient");
+        string zipImportedStandaloneDir = Path.Combine(pkgRoot, "ZipClient");
+
+        // 1. 构造模拟正式整包布局：<pkgRoot>\BazaarHub + <pkgRoot>\payload（含完整引导与核心 DLL + 应跳过的调试 .xml）
+        Directory.CreateDirectory(fakeHubDir);
+        Directory.CreateDirectory(Path.Combine(fakePayloadDir, "BepInEx", "core"));
+        Directory.CreateDirectory(Path.Combine(fakePayloadDir, "BepInEx", "patchers"));
+        Directory.CreateDirectory(Path.Combine(fakePayloadDir, "BepInEx", "config"));
+        File.WriteAllText(Path.Combine(fakePayloadDir, "winhttp.dll"), "PAYLOAD_WINHTTP", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakePayloadDir, ".doorstop_version"), "PAYLOAD_DOORSTOP_VERSION", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakePayloadDir, "doorstop_config.ini"), "[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Preloader.dll\n", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakePayloadDir, "BazaarLauncher.dll"), "PAYLOAD_LAUNCHER_DLL", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakePayloadDir, "BazaarModSdk.dll"), "PAYLOAD_MODSDK_DLL", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakePayloadDir, "BepInEx", "core", "BepInEx.dll"), "PAYLOAD_BEPINEX_CORE", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakePayloadDir, "BepInEx", "core", "BepInEx.xml"), "DEBUG_XML_SHOULD_SKIP", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakePayloadDir, "BepInEx", "patchers", "BazaarPerfPreloader.dll"), "PAYLOAD_PRELOADER_DLL", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakePayloadDir, "BepInEx", "config", "local.thebazaar.bazaarlauncher.cfg"), "[General]\nEnabled = true\nBypassSteam = true\nPlayerName = DefaultFromPayload\n", Utf8NoBom);
+
+        string? locatedPayload = StandaloneClientService.LocateBundledPayloadDirectory(fakeHubDir);
+        Assert(string.Equals(locatedPayload, Path.GetFullPath(fakePayloadDir), StringComparison.OrdinalIgnoreCase),
+            $"应从整包根目录定位 payload/，期望={fakePayloadDir}，实际={locatedPayload}");
+
+        // 2. 构造假 Steam 源并克隆独立客户端（克隆阶段故意剥离旧 BepInEx 与 steam_appid.txt）
+        Directory.CreateDirectory(Path.Combine(fakeSteamDir, "TheBazaar_Data", "Managed"));
+        File.WriteAllText(Path.Combine(fakeSteamDir, "TheBazaar.exe"), "STEAM_EXE", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakeSteamDir, "steam_appid.txt"), "1617400", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakeSteamDir, "TheBazaar_Data", "Managed", "Assembly-CSharp.dll"), "STEAM_ASM", Utf8NoBom);
+
+        var standaloneSvc = new StandaloneClientService();
+        var locator = new GameLocatorService();
+        var cfgSvc = new LauncherConfigService();
+
+        var cloneRes = await standaloneSvc.CloneOrSyncFromOfficialAsync(fakeSteamDir, clonedStandaloneDir);
+        Assert(cloneRes.Success, $"克隆失败：{cloneRes.Message}");
+        GameInstallInfo beforeDeploy = locator.InspectGameDirectory(clonedStandaloneDir, "独立分轨客户端");
+        Assert(beforeDeploy.IsIsolatedStandalone && !beforeDeploy.IsBepInExReady,
+            "刚克隆未部署 payload 前应尚未就绪（作为对比基线）");
+
+        // 3. 自动部署本地 payload/ 后，独立目录应立即变绿就绪（IsBepInExReady == true）且过滤调试 .xml
+        StandalonePayloadDeployResult deployRes = standaloneSvc.DeployBundledPayloadToGameDirectory(
+            clonedStandaloneDir,
+            hubBaseDirectory: fakeHubDir);
+        Assert(deployRes.Success && deployRes.DeployedFiles >= 7,
+            $"独立客户端自动部署 payload 失败：success={deployRes.Success}, deployed={deployRes.DeployedFiles}, msg={deployRes.Message}");
+
+        GameInstallInfo afterDeploy = locator.InspectGameDirectory(clonedStandaloneDir, "独立分轨客户端");
+        Assert(afterDeploy.IsValidGameInstall && afterDeploy.IsIsolatedStandalone && afterDeploy.IsBepInExReady,
+            $"部署 payload 后独立客户端应立即就绪：{afterDeploy.BuildSummaryText()}");
+        Assert(File.Exists(Path.Combine(clonedStandaloneDir, "BepInEx", "patchers", "BazaarPerfPreloader.dll")),
+            "应同步部署 BazaarPerfPreloader.dll");
+        Assert(!File.Exists(Path.Combine(clonedStandaloneDir, "BepInEx", "core", "BepInEx.xml")),
+            "不应部署调试 .xml 文件");
+
+        // 4. 独立客户端在非 PureOfficial 模式下，即使调用方显式传入 bypassSteam: false，落盘后 BypassSteam 必须强制为 true
+        LauncherConfigSnapshot snapLocalForced = cfgSvc.ApplyServerAndPlayerSettings(
+            clonedStandaloneDir,
+            ServerMode.LocalStandalone,
+            customServerUrl: null,
+            playerName: "StandaloneAce",
+            bypassSteam: false,
+            unlockEverything: true,
+            acceptServerMods: true,
+            preset: HubPresetConfig.Empty);
+        Assert(snapLocalForced.Enabled && snapLocalForced.BypassSteam,
+            "独立客户端在本地单机模式下即使传入 bypassSteam=false 也必须强制落盘 BypassSteam=true");
+        Assert(LauncherConfigService.ReadDoorstopEnabled(clonedStandaloneDir) == true,
+            "独立客户端自建服模式 doorstop_config.ini 必须为 enabled=true");
+
+        LauncherConfigSnapshot snapCustomForced = cfgSvc.ApplyServerAndPlayerSettings(
+            clonedStandaloneDir,
+            ServerMode.CustomServer,
+            customServerUrl: "http://127.0.0.1:9099",
+            playerName: "StandaloneAce",
+            bypassSteam: false,
+            unlockEverything: true,
+            acceptServerMods: true,
+            preset: HubPresetConfig.Empty);
+        Assert(snapCustomForced.Enabled && snapCustomForced.BypassSteam,
+            "独立客户端在自定义服模式下即使传入 bypassSteam=false 也必须强制落盘 BypassSteam=true");
+
+        // 5. 再次部署 payload 绝不可覆写玩家既有配置
+        StandalonePayloadDeployResult redeployRes = standaloneSvc.DeployBundledPayloadToGameDirectory(
+            clonedStandaloneDir,
+            hubBaseDirectory: fakeHubDir);
+        Assert(redeployRes.Success && redeployRes.DeployedFiles == 0,
+            $"二次幂等部署预期 deployed=0，实际 {redeployRes.DeployedFiles}");
+        LauncherConfigSnapshot afterRedeploySnap = cfgSvc.ReadSnapshot(clonedStandaloneDir, HubPresetConfig.Empty);
+        Assert(string.Equals(afterRedeploySnap.EffectivePlayerName, "StandaloneAce", StringComparison.Ordinal)
+            && string.Equals(afterRedeploySnap.ServerBase, "http://127.0.0.1:9099", StringComparison.OrdinalIgnoreCase),
+            $"二次部署 payload 不得覆写玩家已有昵称或服务器地址：name={afterRedeploySnap.EffectivePlayerName}, base={afterRedeploySnap.ServerBase}");
+
+        // 6. 切到 PureOfficial 仍正常关闭插件与 BypassSteam，再切回自建服立即强制恢复 BypassSteam=true
+        LauncherConfigSnapshot snapOfficial = cfgSvc.ApplyServerAndPlayerSettings(
+            clonedStandaloneDir,
+            ServerMode.PureOfficial,
+            customServerUrl: null,
+            playerName: "StandaloneAce",
+            bypassSteam: true,
+            preset: HubPresetConfig.Empty);
+        Assert(!snapOfficial.Enabled && !snapOfficial.BypassSteam,
+            "纯净官服模式仍应落盘 Enabled=false 与 BypassSteam=false");
+
+        LauncherConfigSnapshot snapBack = cfgSvc.ApplyServerAndPlayerSettings(
+            clonedStandaloneDir,
+            ServerMode.LocalStandalone,
+            customServerUrl: null,
+            playerName: "StandaloneAce",
+            bypassSteam: false,
+            preset: HubPresetConfig.Empty);
+        Assert(snapBack.Enabled && snapBack.BypassSteam && LauncherConfigService.ReadDoorstopEnabled(clonedStandaloneDir) == true,
+            "独立客户端从官服切回自建服必须强制恢复 BypassSteam=true 与 doorstop enabled=true");
+
+        // 7. 独立基础包 (.zip) 导入后自动部署 payload + 强制 BypassSteam=true 闭环验证
+        string zipPath = Path.Combine(caseRoot, "standalone_base.zip");
+        using (var za = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            void AddZipEntry(string name, string content)
+            {
+                var entry = za.CreateEntry(name);
+                using var sw = new StreamWriter(entry.Open(), Utf8NoBom);
+                sw.Write(content);
+            }
+            AddZipEntry("The Bazaar/TheBazaar.exe", "ZIP_EXE");
+            AddZipEntry("The Bazaar/steam_appid.txt", "1617400");
+            AddZipEntry("The Bazaar/TheBazaar_Data/Managed/Assembly-CSharp.dll", "ZIP_ASM");
+        }
+        var zipImportRes = await standaloneSvc.ImportFromBasePackZipAsync(zipPath, zipImportedStandaloneDir);
+        Assert(zipImportRes.Success, $"基础包导入失败：{zipImportRes.Message}");
+        StandalonePayloadDeployResult zipDeployRes = standaloneSvc.DeployBundledPayloadToGameDirectory(
+            zipImportedStandaloneDir,
+            hubBaseDirectory: fakeHubDir);
+        Assert(zipDeployRes.Success, $"基础包导入后自动部署 payload 失败：{zipDeployRes.Message}");
+        GameInstallInfo zipReadyInfo = locator.InspectGameDirectory(zipImportedStandaloneDir, "独立分轨客户端");
+        Assert(zipReadyInfo.IsIsolatedStandalone && zipReadyInfo.IsBepInExReady,
+            $"基础包导入后应立即插件就绪：{zipReadyInfo.BuildSummaryText()}");
+        LauncherConfigSnapshot zipSnap = cfgSvc.ApplyServerAndPlayerSettings(
+            zipImportedStandaloneDir,
+            ServerMode.LocalStandalone,
+            customServerUrl: null,
+            playerName: "ZipPlayer",
+            bypassSteam: false,
+            preset: HubPresetConfig.Empty);
+        Assert(zipSnap.Enabled && zipSnap.BypassSteam,
+            "基础包导入的独立客户端落盘后 BypassSteam 必须强制为 true");
+
+        // 8. 无头 STA 验证 QuickLaunchPage 在独立客户端与普通 Steam 目录切换时的 BypassSteam 锁定与解锁行为
+        Exception? staErr = null;
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                using var page = new QuickLaunchPage();
+                page.SetGameInstallInfo(afterDeploy);
+                page.ApplySnapshotToInputs(
+                    new LauncherConfigSnapshot { Enabled = true, ServerBase = LauncherConstants.LocalStandaloneUrl, BypassSteam = false },
+                    new HubPreferences { SelectedMode = ServerMode.LocalStandalone, RememberedSelfHostedBypassSteam = false });
+
+                Assert(page.BypassSteam,
+                    "QuickLaunchPage 指向独立客户端且处于自建服模式时，即使快照 BypassSteam=false，BypassSteam 属性也必须返回 true");
+
+                GoldToggleChip? bypassChip = FindControlRecursive<GoldToggleChip>(page, c => c.Text.Contains("Steam", StringComparison.Ordinal));
+                Assert(bypassChip != null && bypassChip.Checked && !bypassChip.Enabled,
+                    "独立客户端自建服模式下，免 Steam 开关必须处于已勾选且锁定状态，防止玩家误关引发 91% 弹窗");
+
+                // 切到纯净官服应切为 false
+                page.SelectServerMode(ServerMode.PureOfficial, notify: false);
+                Assert(!page.BypassSteam && !bypassChip!.Checked && !bypassChip.Enabled,
+                    "独立客户端切至纯净官方原版时，BypassSteam 应切为 false");
+
+                // 切回本地单机应立即恢复强制勾选锁定
+                page.SelectServerMode(ServerMode.LocalStandalone, notify: false);
+                Assert(page.BypassSteam && bypassChip!.Checked && !bypassChip.Enabled,
+                    "独立客户端切回自建服模式时，BypassSteam 应重新强制勾选锁定");
+
+                // 切回普通 Steam 目录应解除锁定并恢复用户记忆值
+                GameInstallInfo steamInfo = locator.InspectGameDirectory(fakeSteamDir, "Steam");
+                page.SetGameInstallInfo(steamInfo);
+                Assert(bypassChip!.Enabled && !bypassChip.Checked,
+                    "切回普通 Steam 目录后，免 Steam 开关应解除锁定并恢复原记忆值");
+            }
+            catch (Exception ex)
+            {
+                staErr = ex;
+            }
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        staThread.Join();
+        if (staErr != null)
+        {
+            throw staErr;
+        }
+    }
+
+    private static T? FindControlRecursive<T>(Control root, Func<T, bool> predicate) where T : Control
+    {
+        foreach (Control child in root.Controls)
+        {
+            if (child is T typed && predicate(typed))
+            {
+                return typed;
+            }
+            T? nested = FindControlRecursive(child, predicate);
+            if (nested != null)
+            {
+                return nested;
+            }
+        }
+        return null;
     }
 
     private static void Assert(bool condition, string message)

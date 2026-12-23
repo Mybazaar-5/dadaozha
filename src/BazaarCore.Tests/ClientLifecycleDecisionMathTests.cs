@@ -697,6 +697,109 @@ public sealed class ClientLifecycleDecisionMathTests
     }
 
     [Theory]
+    // BUG-97QX：21.1 左锚点 Tooltip（anchorMax.x < 0.5）显示位为 +rect.width + showOffset，隐藏位 <= 0
+    // isLeft, width, anchoredX, showOffset -> expectedAction, expectedSnapX
+    [InlineData(true, 420f, 420f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None, 420f)]
+    [InlineData(true, 420f, 444f, 24f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None, 444f)]
+    [InlineData(true, 420f, 210f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None, 420f)]
+    [InlineData(true, 420f, 209.9f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect, 420f)]
+    [InlineData(true, 420f, 0f, 24f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect, 444f)]
+    [InlineData(true, 420f, -120f, 16f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect, 436f)]
+    // 右锚点 Tooltip（anchorMax.x >= 0.5）显示位为 -rect.width - showOffset，隐藏位 >= 0
+    [InlineData(false, 420f, -420f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None, -420f)]
+    [InlineData(false, 420f, -444f, 24f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None, -444f)]
+    [InlineData(false, 420f, -210f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None, -420f)]
+    [InlineData(false, 420f, -209.9f, 0f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect, -420f)]
+    [InlineData(false, 420f, 0f, 24f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect, -444f)]
+    [InlineData(false, 420f, 120f, 16f, ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.SnapOffscreenMobileScrollRect, -436f)]
+    public void PrimaryTooltipVisibilityReconcile_Bug97Qx_LeftAndRightAnchoredMirrorMath(
+        bool isLeftAnchored,
+        float rectWidth,
+        float anchoredX,
+        float showOffset,
+        ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction expectedAction,
+        float expectedSnapX)
+    {
+        var actual = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
+            isBeforeShowEntry: false,
+            isCardToCardTransitionActive: false,
+            isLocked: false,
+            isLegendTrayOnlyMode: false,
+            isFadeOutActive: false,
+            isFadeInActive: false,
+            hasCurrentCardOrData: true,
+            isNodeActiveInProcessor: true,
+            hasSpawnedNodeComponent: true,
+            isNodeCompleted: false,
+            isControllerInPool: false,
+            pastShowGraceWindow: true,
+            isCanvasHiderVisible: true,
+            isRootCanvasEnabled: true,
+            canvasGroupAlpha: 1f,
+            isMobilePlatformMode: true,
+            mobileScrollRectWidth: rectWidth,
+            mobileScrollRectAnchoredX: anchoredX,
+            isLeftAnchoredMobileTooltip: isLeftAnchored,
+            mobileTooltipShowOffset: showOffset);
+
+        Assert.Equal(expectedAction, actual);
+        Assert.Equal(
+            expectedSnapX,
+            ClientLifecycleDecisionMath.ComputeMobileTooltipShowXPosition(rectWidth, isLeftAnchored, showOffset),
+            precision: 3);
+    }
+
+    [Fact]
+    public void PrimaryTooltipVisibilityReconcile_BeforeShow_ProtectsFadingInPanelAndIdleClearedPool()
+    {
+        // 正在淡入的活面板绝不触发 ClearPooledGhostAndReshow
+        var fadingInAction = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
+            isBeforeShowEntry: true,
+            isCardToCardTransitionActive: false,
+            isLocked: false,
+            isLegendTrayOnlyMode: false,
+            isFadeOutActive: false,
+            isFadeInActive: true,
+            hasCurrentCardOrData: true,
+            isNodeActiveInProcessor: false,
+            hasSpawnedNodeComponent: true,
+            isNodeCompleted: false,
+            isControllerInPool: false,
+            pastShowGraceWindow: true,
+            isCanvasHiderVisible: true,
+            isRootCanvasEnabled: true,
+            canvasGroupAlpha: 0.4f,
+            isMobilePlatformMode: true,
+            mobileScrollRectWidth: 420f,
+            mobileScrollRectAnchoredX: 0f,
+            isLeftAnchoredMobileTooltip: true,
+            mobileTooltipShowOffset: 0f);
+        Assert.Equal(ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None, fadingInAction);
+
+        // 正常淡出归池后（CurrentCard == null && CurrentTooltipData == null）不触发 ClearPooledGhostAndReshow
+        var idleAction = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
+            isBeforeShowEntry: true,
+            isCardToCardTransitionActive: false,
+            isLocked: false,
+            isLegendTrayOnlyMode: false,
+            isFadeOutActive: false,
+            isFadeInActive: false,
+            hasCurrentCardOrData: false,
+            isNodeActiveInProcessor: false,
+            hasSpawnedNodeComponent: false,
+            isNodeCompleted: false,
+            isControllerInPool: true,
+            pastShowGraceWindow: true,
+            isCanvasHiderVisible: true,
+            isRootCanvasEnabled: true,
+            canvasGroupAlpha: 1f,
+            isMobilePlatformMode: false,
+            mobileScrollRectWidth: 0f,
+            mobileScrollRectAnchoredX: 0f);
+        Assert.Equal(ClientLifecycleDecisionMath.PrimaryTooltipVisibilityAction.None, idleAction);
+    }
+
+    [Theory]
     // isSamePrimary, hasCard, fadeInActive, hasData, nodeActive, nodeCompleted -> expectedBlock
     [InlineData(false, true, true, true, true, false, false)]   // SecondaryCardTooltipController 或 HideCardTooltipController 已置空缓存 -> 绝不拦截
     [InlineData(false, false, false, true, true, false, false)] // HideCanvas 路径（未调 ClearCurrentCard 但 _cardTooltipController 已置空）-> 绝不拦截
@@ -1021,6 +1124,8 @@ public sealed class ClientLifecycleDecisionMathTests
         foreach (var c in suites.GetProperty("primary_tooltip_visibility_reconcile").EnumerateArray())
         {
             var inp = c.GetProperty("input");
+            bool isLeftAnchored = inp.TryGetProperty("isLeftAnchoredMobileTooltip", out var leftProp) && leftProp.GetBoolean();
+            float showOffset = inp.TryGetProperty("mobileTooltipShowOffset", out var offProp) ? (float)offProp.GetDouble() : 0f;
             var actual = ClientLifecycleDecisionMath.EvaluatePrimaryTooltipVisibilityReconcile(
                 inp.GetProperty("isBeforeShowEntry").GetBoolean(),
                 inp.GetProperty("isCardToCardTransitionActive").GetBoolean(),
@@ -1039,7 +1144,9 @@ public sealed class ClientLifecycleDecisionMathTests
                 (float)inp.GetProperty("canvasGroupAlpha").GetDouble(),
                 inp.GetProperty("isMobilePlatformMode").GetBoolean(),
                 (float)inp.GetProperty("mobileScrollRectWidth").GetDouble(),
-                (float)inp.GetProperty("mobileScrollRectAnchoredX").GetDouble());
+                (float)inp.GetProperty("mobileScrollRectAnchoredX").GetDouble(),
+                isLeftAnchored,
+                showOffset);
             Assert.Equal(c.GetProperty("expected").GetString(), actual.ToString());
             executedCases++;
         }
@@ -1117,7 +1224,7 @@ public sealed class ClientLifecycleDecisionMathTests
             executedCases++;
         }
 
-        Assert.True(executedCases >= 83, $"双端共享真值用例矩阵应至少执行 83 组核心用例，实际={executedCases}");
+        Assert.True(executedCases >= 88, $"双端共享真值用例矩阵应至少执行 88 组核心用例（含 BUG-97QX 左右锚点镜像），实际={executedCases}");
     }
 
     [Theory]

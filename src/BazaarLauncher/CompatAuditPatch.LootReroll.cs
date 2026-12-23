@@ -89,7 +89,9 @@ internal static partial class CompatAuditPatch
             if (rerollBtnType != null)
             {
                 _lrRerollUpdateViewMethod = AccessTools.Method(rerollBtnType, "UpdateView");
-                _lrRerollPrepareCostTextMethod = AccessTools.Method(rerollBtnType, "PrepareCostTextAsync");
+                // 21.1 将 PrepareCostTextAsync 改名为 PrepareCostText，优先查新名并回退旧名
+                _lrRerollPrepareCostTextMethod = AccessTools.Method(rerollBtnType, "PrepareCostText")
+                    ?? AccessTools.Method(rerollBtnType, "PrepareCostTextAsync");
                 _lrRerollCostTextField = AccessTools.Field(rerollBtnType, "costTextContainer");
                 _lrRerollIsEnabledProp = rerollBtnType.GetProperty("IsEnabled", BindingFlags.Public | BindingFlags.Instance);
             }

@@ -116,6 +116,10 @@ internal static class BazaarSdkV2Bridge
     private static PropertyInfo _coordAccountIdProp;
     private static PropertyInfo _playerSignedInProp;
     private static PropertyInfo _playerUsernameProp;
+    private static PropertyInfo _playerCurrentRunProp;
+    private static PropertyInfo _runVictoriesProp;
+    private static PropertyInfo _runDefeatsProp;
+    private static PropertyInfo _runModeProp;
 
     private static PropertyInfo _uwrUrlProp;
     private static MethodInfo _uwrSetHeaderMethod;
@@ -451,6 +455,59 @@ internal static class BazaarSdkV2Bridge
         }
     }
 
+    /// <summary>
+    /// 21.1 读取 <c>AccountSessionCoordinator.Player.CurrentRun</c> 的权威续局胜负与模式，
+    /// 防止空 <c>ClientCache.RunConfig</c> 把主菜单续局胜负覆写成 <c>0-0</c> 或隐藏续局条。
+    /// </summary>
+    internal static bool TryReadCurrentRunSummary(out int victories, out int defeats, out string modeName)
+    {
+        victories = 0;
+        defeats = 0;
+        modeName = string.Empty;
+
+        if (!IsSdkV2Present) return false;
+
+        try
+        {
+            object coordinator = _lastCoordinatorRef?.Target;
+            if (coordinator == null)
+            {
+                coordinator = TryResolveCoordinatorFromServices();
+                if (coordinator != null)
+                {
+                    _lastCoordinatorRef = new WeakReference(coordinator);
+                }
+            }
+            if (coordinator == null) return false;
+
+            EnsureCoordinatorMemberCache(coordinator.GetType());
+            object player = _coordPlayerProp?.GetValue(coordinator);
+            if (player == null) return false;
+
+            object currentRun = _playerCurrentRunProp?.GetValue(player);
+            if (currentRun == null) return false;
+
+            var runType = currentRun.GetType();
+            const BindingFlags inst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _runVictoriesProp ??= runType.GetProperty("Victories", inst);
+            _runDefeatsProp ??= runType.GetProperty("Defeats", inst);
+            _runModeProp ??= runType.GetProperty("Mode", inst);
+
+            object vicObj = _runVictoriesProp?.GetValue(currentRun);
+            object defObj = _runDefeatsProp?.GetValue(currentRun);
+            object modeObj = _runModeProp?.GetValue(currentRun);
+
+            victories = vicObj != null ? Math.Max(0, Convert.ToInt32(vicObj)) : 0;
+            defeats = defObj != null ? Math.Max(0, Convert.ToInt32(defObj)) : 0;
+            modeName = modeObj?.ToString() ?? string.Empty;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private static object TryResolveCoordinatorFromServices()
     {
         try
@@ -488,6 +545,7 @@ internal static class BazaarSdkV2Bridge
         {
             _playerSignedInProp = playerType.GetProperty("SignedIn", inst);
             _playerUsernameProp = playerType.GetProperty("Username", inst);
+            _playerCurrentRunProp = playerType.GetProperty("CurrentRun", inst);
         }
     }
 

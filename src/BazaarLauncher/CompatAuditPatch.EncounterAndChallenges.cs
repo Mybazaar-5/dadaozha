@@ -30,6 +30,12 @@ internal static partial class CompatAuditPatch
     // ── 12. EncounterController 子事件 / EncounterStep 立绘与 Tooltip 补全 (#19) ──
     private static Func<object, ICard> _tipDataGetCardInstanceDelegate;
     private static Func<object, ITCard> _tipDataGetCardTemplateDelegate;
+    private static bool _tooltipPassiveSegmentMetaResolved;
+    private static bool _tooltipPassiveUsesSegmentList;
+    private static Type _tooltipSegmentListType;
+    private static ConstructorInfo _tooltipSegmentCtor;
+    private static MethodInfo _tooltipPoolsGetSegmentsMethod;
+    private static MethodInfo _tooltipPoolsReturnSegmentsMethod;
 
     private static void PatchEncounterController(SafeHarmonyPatcher patcher)
     {
@@ -1444,12 +1450,111 @@ internal static partial class CompatAuditPatch
                 return;
 
             var questData = _tooltipCtrlQuestDataField?.GetValue(controller);
-            _tooltipCtrlRenderPassiveMethod.Invoke(controller, new[] { fallbackDesc, questData });
+            InvokeRenderPassiveEffectTextBlockCompat(controller, fallbackDesc, questData);
             RecordCompatHackHit("H-6", ref _encounterTooltipFallbackCount, "EncounterTooltipFallback");
         }
         catch (Exception ex)
         {
             BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch.CardTooltipRenderPassiveEffectsPostfix: " + ex.Message);
+        }
+    }
+
+    private static void EnsureTooltipPassiveSegmentMeta()
+    {
+        if (_tooltipPassiveSegmentMetaResolved || _tooltipCtrlRenderPassiveMethod == null) return;
+        _tooltipPassiveSegmentMetaResolved = true;
+        try
+        {
+            var ps = _tooltipCtrlRenderPassiveMethod.GetParameters();
+            if (ps.Length == 0) return;
+
+            Type p0 = ps[0].ParameterType;
+            if (p0 == typeof(string))
+            {
+                _tooltipPassiveUsesSegmentList = false;
+                return;
+            }
+
+            Type elemType = p0.IsByRef ? p0.GetElementType() : p0;
+            if (elemType != null && elemType.IsGenericType && elemType.GetGenericTypeDefinition() == typeof(List<>))
+            {
+                Type segType = elemType.GetGenericArguments()[0];
+                _tooltipSegmentListType = elemType;
+                _tooltipSegmentCtor = segType
+                    .GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                    .FirstOrDefault(c =>
+                    {
+                        var cps = c.GetParameters();
+                        return cps.Length >= 4 && cps[0].ParameterType == typeof(string);
+                    });
+
+                var poolsType = GameInspector.FindTypeSafe("TheBazaar.Utilities.TooltipPools");
+                if (poolsType != null)
+                {
+                    _tooltipPoolsGetSegmentsMethod = AccessTools.Method(poolsType, "GetTooltipSegments", Type.EmptyTypes);
+                    _tooltipPoolsReturnSegmentsMethod = AccessTools.Method(poolsType, "ReturnTooltipSegments", new[] { elemType });
+                }
+
+                _tooltipPassiveUsesSegmentList = _tooltipSegmentCtor != null;
+            }
+        }
+        catch
+        {
+            _tooltipPassiveUsesSegmentList = false;
+        }
+    }
+
+    private static void InvokeRenderPassiveEffectTextBlockCompat(object controller, string fallbackDesc, object questData)
+    {
+        if (controller == null || _tooltipCtrlRenderPassiveMethod == null || string.IsNullOrWhiteSpace(fallbackDesc))
+            return;
+
+        EnsureTooltipPassiveSegmentMeta();
+        if (!_tooltipPassiveUsesSegmentList)
+        {
+            // 20.x 原签名：RenderPassiveEffectTextBlock(string, List<CardQuestGroupData>)
+            _tooltipCtrlRenderPassiveMethod.Invoke(controller, new[] { fallbackDesc, questData });
+            return;
+        }
+
+        // 21.1 新签名：RenderPassiveEffectTextBlock(in List<TooltipSegment>, List<CardQuestGroupData>)
+        object segmentsObj = null;
+        bool rentedFromPool = false;
+        try
+        {
+            if (_tooltipPoolsGetSegmentsMethod != null)
+            {
+                segmentsObj = _tooltipPoolsGetSegmentsMethod.Invoke(null, null);
+                rentedFromPool = segmentsObj != null;
+            }
+            segmentsObj ??= Activator.CreateInstance(_tooltipSegmentListType);
+
+            if (segmentsObj is IList segList && _tooltipSegmentCtor != null)
+            {
+                var ctorParams = _tooltipSegmentCtor.GetParameters();
+                var ctorArgs = new object[ctorParams.Length];
+                ctorArgs[0] = fallbackDesc;
+                if (ctorParams.Length > 1) ctorArgs[1] = null; // ECardAttributeType? attribute
+                if (ctorParams.Length > 2) ctorArgs[2] = null; // float? value
+                if (ctorParams.Length > 3) ctorArgs[3] = -1;   // int attributeCharacterIndex
+                for (int i = 4; i < ctorParams.Length; i++)
+                {
+                    ctorArgs[i] = ctorParams[i].HasDefaultValue
+                        ? ctorParams[i].DefaultValue
+                        : (ctorParams[i].ParameterType.IsValueType ? Activator.CreateInstance(ctorParams[i].ParameterType) : null);
+                }
+
+                object seg = _tooltipSegmentCtor.Invoke(ctorArgs);
+                segList.Add(seg);
+                _tooltipCtrlRenderPassiveMethod.Invoke(controller, new[] { segmentsObj, questData });
+            }
+        }
+        finally
+        {
+            if (rentedFromPool && segmentsObj != null && _tooltipPoolsReturnSegmentsMethod != null)
+            {
+                try { _tooltipPoolsReturnSegmentsMethod.Invoke(null, new[] { segmentsObj }); } catch { }
+            }
         }
     }
 }

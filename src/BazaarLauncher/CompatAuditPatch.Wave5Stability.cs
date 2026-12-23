@@ -276,7 +276,9 @@ internal static partial class CompatAuditPatch
             {
                 _w5BaseAnimCardsForRevealField = baseBoardAnimType.GetField("_cardsForReveal", BindingFlags.NonPublic | BindingFlags.Instance);
                 var waitDealMethod = AccessTools.Method(baseBoardAnimType, "WaitForCardDealVFX");
-                if (waitDealMethod != null && cardCtrlType != null)
+                // 21.1 将 WaitForCardDealVFX 返回值改为 Task<List<CardController>> 且原生已拷贝快照并依赖原始 controllers 引用做 IsStillRevealing 检测；
+                // 仅在 20.x（ReturnType == typeof(Task)）挂接旧 Prefix，杜绝 21.1 InvalidCastException 与 IsStillRevealing 失配
+                if (waitDealMethod != null && waitDealMethod.ReturnType == typeof(Task) && cardCtrlType != null)
                 {
                     var ps = waitDealMethod.GetParameters();
                     var expectedListType = typeof(List<>).MakeGenericType(cardCtrlType);
@@ -1827,6 +1829,48 @@ internal static partial class CompatAuditPatch
     /// 问题 #13 根治核心：使用与世界 Z 完全解耦的确定性本地坐标公式重排 Choice 选卡卡槽。
     /// 彻底根治原版 BoardManager.LayoutChoicesChoice 将 world.z - 1f 写入 local.z 与零宽碰撞体导致的 (+1.26, -1.00) 漂移错位。
     /// </summary>
+    private static Dictionary<string, int> BuildAuthoritativeSelectionSetOrderMap()
+    {
+        try
+        {
+            IEnumerable sel = Data.CurrentState?.SelectionSet;
+            if (sel == null)
+            {
+                object curState = GameInspector.GetDataCurrentState();
+                if (curState != null)
+                    sel = GameInspector.GetMember(curState, "SelectionSet") as IEnumerable;
+            }
+            if (sel == null)
+            {
+                object runObj = GameInspector.GetDataRun();
+                if (runObj != null)
+                    sel = GameInspector.GetMember(runObj, "SelectionSet") as IEnumerable;
+            }
+            if (sel == null) return null;
+
+            Dictionary<string, int> order = null;
+            int idx = 0;
+            foreach (object item in sel)
+            {
+                string id = item?.ToString();
+                if (!string.IsNullOrEmpty(id))
+                {
+                    order ??= new Dictionary<string, int>(8, StringComparer.OrdinalIgnoreCase);
+                    if (!order.ContainsKey(id))
+                    {
+                        order[id] = idx;
+                    }
+                }
+                idx++;
+            }
+            return order;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static bool NormalizeChoiceSocketsDeterministic(BoardManager bm, IEnumerable cardsOrNull, string reason)
     {
         if (_w5NormalizingChoiceSockets || !IsUnityObjectAlive(bm)) return false;
@@ -1894,14 +1938,21 @@ internal static partial class CompatAuditPatch
                     entries.Add((cardData, ctrl, socket, col));
                 }
 
-                // 自愈扫描路径按当前本地 X 稳定升序（同坐标按 InstanceId 兜底），维持原有左右顺序
+                // #6595 双端对齐：优先按服务端权威 SelectionSet 顺序排布，仅对未命中 SelectionSet 的项回退本地 X 坐标与 InstanceId
+                Dictionary<string, int> selectionOrder = BuildAuthoritativeSelectionSetOrderMap();
                 entries.Sort((a, b) =>
                 {
-                    int cmp = a.Socket.localPosition.x.CompareTo(b.Socket.localPosition.x);
-                    if (cmp != 0) return cmp;
                     string idA = a.Ctrl.CardData != null ? a.Ctrl.CardData.InstanceId.ToString() : string.Empty;
                     string idB = b.Ctrl.CardData != null ? b.Ctrl.CardData.InstanceId.ToString() : string.Empty;
-                    return string.CompareOrdinal(idA, idB);
+                    int idxA = (selectionOrder != null && !string.IsNullOrEmpty(idA) && selectionOrder.TryGetValue(idA, out int sa)) ? sa : -1;
+                    int idxB = (selectionOrder != null && !string.IsNullOrEmpty(idB) && selectionOrder.TryGetValue(idB, out int sb)) ? sb : -1;
+                    return ClientLifecycleDecisionMath.CompareChoiceEntriesBySelectionSetOrder(
+                        idxA,
+                        idxB,
+                        a.Socket.localPosition.x,
+                        b.Socket.localPosition.x,
+                        idA,
+                        idB);
                 });
             }
 
@@ -2713,27 +2764,33 @@ internal static partial class CompatAuditPatch
             var clearBoardType = GameInspector.FindTypeSafe("TheBazaar.SequenceFramework.VisualSequences.ClearBoardTriggerComponent");
             if (clearBoardType != null)
             {
-                var showMethod = AccessTools.Method(clearBoardType, "Show", Type.EmptyTypes);
-                if (showMethod != null)
+                // 21.1 已原生引入 ExecuteShowWithLifecycleAsync + _showCts + try/catch 生命周期管理，
+                // 跳过旧 Wave5 HandleNewDayTransition / Show.MoveNext NRE 补丁消除启动告警
+                bool has21LifecycleShow = AccessTools.Method(clearBoardType, "ExecuteShowWithLifecycleAsync", Type.EmptyTypes) != null;
+                if (!has21LifecycleShow)
                 {
-                    patcher.TryPatchMethod(
-                        showMethod,
-                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ClearBoardShowPrefix)),
-                        optional: true,
-                        label: "Wave5.P2_08.ClearBoardTriggerComponent.Show");
-                }
+                    var showMethod = AccessTools.Method(clearBoardType, "Show", Type.EmptyTypes);
+                    if (showMethod != null)
+                    {
+                        patcher.TryPatchMethod(
+                            showMethod,
+                            prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5ClearBoardShowPrefix)),
+                            optional: true,
+                            label: "Wave5.P2_08.ClearBoardTriggerComponent.Show");
+                    }
 
-                PatchAsyncVoidStateMachineUnloadFinalizer(patcher, clearBoardType, "Show", "Wave5.P2_08.ClearBoardTriggerComponent.Show.MoveNext");
+                    PatchAsyncVoidStateMachineUnloadFinalizer(patcher, clearBoardType, "Show", "Wave5.P2_08.ClearBoardTriggerComponent.Show.MoveNext");
 
-                var newDayMethod = AccessTools.Method(clearBoardType, "HandleNewDayTransition", Type.EmptyTypes);
-                if (newDayMethod != null)
-                {
-                    patcher.TryPatchMethod(
-                        newDayMethod,
-                        prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5RequireAliveAndRunTaskPrefix)),
-                        finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5TaskUnloadNreFinalizer)),
-                        optional: true,
-                        label: "Wave5.P2_08.ClearBoardTriggerComponent.HandleNewDayTransition");
+                    var newDayMethod = AccessTools.Method(clearBoardType, "HandleNewDayTransition", Type.EmptyTypes);
+                    if (newDayMethod != null)
+                    {
+                        patcher.TryPatchMethod(
+                            newDayMethod,
+                            prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5RequireAliveAndRunTaskPrefix)),
+                            finalizer: AccessTools.Method(typeof(CompatAuditPatch), nameof(Wave5TaskUnloadNreFinalizer)),
+                            optional: true,
+                            label: "Wave5.P2_08.ClearBoardTriggerComponent.HandleNewDayTransition");
+                    }
                 }
             }
         }

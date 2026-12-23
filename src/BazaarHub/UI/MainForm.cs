@@ -816,11 +816,22 @@ public sealed class MainForm : Form
             }
 
             AppendLog($"[成功] {result.Message}");
+            _launchPage.SetLaunchBusy(true, "正在为独立客户端部署启动插件并开启免 Steam 启动...", 98);
             GameInstallInfo isolatedInfo = _locator.InspectGameDirectory(result.TargetDirectory, "独立分轨客户端");
+            isolatedInfo = EnsureStandaloneClientReady(
+                isolatedInfo,
+                preferredMode: _launchPage.SelectedMode,
+                preferredPlayerName: _launchPage.PlayerNameInput,
+                preferredCustomUrl: _launchPage.CustomServerUrl,
+                preferredUnlockAll: _launchPage.UnlockEverything,
+                preferredAcceptServerMods: _launchPage.AcceptServerMods);
             SetGameInstall(isolatedInfo);
+            string readyTip = isolatedInfo.IsBepInExReady
+                ? "已自动部署插件并开启免 Steam 启动，现在可直接点击「启动游戏」，不再受 Steam 自动更新影响。"
+                : "独立目录已创建，点击「启动游戏」时将自动补齐插件并开启免 Steam 启动。";
             MessageBox.Show(
                 this,
-                $"{result.Message}\n\n独立目录：{result.TargetDirectory}\n后续点击「启动游戏」将自动使用此独立客户端，不再受 Steam 自动更新影响。",
+                $"{result.Message}\n\n独立目录：{result.TargetDirectory}\n{readyTip}",
                 "独立客户端已就绪",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
@@ -886,11 +897,22 @@ public sealed class MainForm : Form
             }
 
             AppendLog($"[成功] {result.Message}");
+            _launchPage.SetLaunchBusy(true, "正在为独立客户端部署启动插件并开启免 Steam 启动...", 98);
             GameInstallInfo isolatedInfo = _locator.InspectGameDirectory(result.TargetDirectory, "独立分轨客户端");
+            isolatedInfo = EnsureStandaloneClientReady(
+                isolatedInfo,
+                preferredMode: _launchPage.SelectedMode,
+                preferredPlayerName: _launchPage.PlayerNameInput,
+                preferredCustomUrl: _launchPage.CustomServerUrl,
+                preferredUnlockAll: _launchPage.UnlockEverything,
+                preferredAcceptServerMods: _launchPage.AcceptServerMods);
             SetGameInstall(isolatedInfo);
+            string readyTip = isolatedInfo.IsBepInExReady
+                ? "已自动部署插件并开启免 Steam 启动，现在可直接点击「启动游戏」开始游玩！"
+                : "现在即可点击「启动游戏」，启动时会自动补齐插件并开启免 Steam 启动。";
             MessageBox.Show(
                 this,
-                $"{result.Message}\n\n独立目录：{result.TargetDirectory}\n现在即可直接点击「启动游戏」开始游玩！",
+                $"{result.Message}\n\n独立目录：{result.TargetDirectory}\n{readyTip}",
                 "导入完成",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
@@ -1031,8 +1053,91 @@ public sealed class MainForm : Form
         }
     }
 
+    /// <summary>
+    /// 独立客户端加载/创建/导入后的自动就绪收口：
+    /// 1. 检测到插件缺失或旧版时，自动将启动器随附 payload/ 同步部署进独立目录；
+    /// 2. 非「纯净官方原版」模式下自动将 BypassSteam = true 与 doorstop 启用状态落盘，
+    ///    使启动器当场变绿就绪，彻底杜绝进游戏 91% 弹窗要求 Steam 验证。
+    /// </summary>
+    private GameInstallInfo EnsureStandaloneClientReady(
+        GameInstallInfo info,
+        ServerMode? preferredMode = null,
+        string? preferredPlayerName = null,
+        string? preferredCustomUrl = null,
+        bool? preferredUnlockAll = null,
+        bool? preferredAcceptServerMods = null)
+    {
+        if (!info.IsValidGameInstall || !info.IsIsolatedStandalone)
+        {
+            return info;
+        }
+
+        if (!info.IsBepInExReady || info.IsPluginOutdated)
+        {
+            _standaloneClientService.DeployBundledPayloadToGameDirectory(info.GameDirectory, log: AppendLog);
+            info = _locator.InspectGameDirectory(info.GameDirectory, info.SourceHint);
+        }
+
+        try
+        {
+            string cfgPath = LauncherConfigService.GetLauncherConfigPath(info.GameDirectory);
+            bool cfgExists = File.Exists(cfgPath);
+            LauncherConfigSnapshot snap = _configService.ReadSnapshot(info.GameDirectory, _preset);
+            ServerMode targetMode = preferredMode.HasValue
+                ? (preferredMode.Value == ServerMode.PureOfficial ? _preset.DefaultMode : preferredMode.Value)
+                : (cfgExists
+                    ? snap.InferServerMode(_preset, _standaloneHost.ActivePort)
+                    : (_preferences.SelectedMode == ServerMode.PureOfficial ? _preset.DefaultMode : _preferences.SelectedMode));
+
+            if (targetMode != ServerMode.PureOfficial)
+            {
+                bool doorstopDisabled = LauncherConfigService.ReadDoorstopEnabled(info.GameDirectory) == false;
+                bool needWrite = preferredMode.HasValue || !cfgExists || !snap.BypassSteam || doorstopDisabled;
+                if (needWrite)
+                {
+                    string effectiveCustomUrl = !string.IsNullOrWhiteSpace(preferredCustomUrl)
+                        ? preferredCustomUrl
+                        : (!string.IsNullOrWhiteSpace(_preferences.CustomServerUrl)
+                            ? _preferences.CustomServerUrl
+                            : snap.ServerBase);
+                    if (targetMode == ServerMode.CustomServer && string.IsNullOrWhiteSpace(effectiveCustomUrl))
+                    {
+                        targetMode = _preset.DefaultMode;
+                    }
+
+                    string effectiveName = !string.IsNullOrWhiteSpace(snap.EffectivePlayerName)
+                        ? snap.EffectivePlayerName
+                        : (preferredPlayerName ?? string.Empty);
+
+                    _configService.ApplyServerAndPlayerSettings(
+                        info.GameDirectory,
+                        targetMode,
+                        effectiveCustomUrl,
+                        effectiveName,
+                        bypassSteam: true,
+                        unlockEverything: preferredUnlockAll ?? snap.UnlockEverything,
+                        acceptServerMods: preferredAcceptServerMods ?? snap.AcceptServerMods,
+                        preset: _preset,
+                        localStandaloneBaseUrl: _standaloneHost.ActiveBaseUrl,
+                        log: AppendLog);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[警告] 自动准备独立客户端免 Steam 配置时跳过：{ex.Message}");
+        }
+
+        return info;
+    }
+
     private void SetGameInstall(GameInstallInfo? info)
     {
+        if (info != null && info.IsValidGameInstall && info.IsIsolatedStandalone)
+        {
+            info = EnsureStandaloneClientReady(info);
+        }
+
         _gameInstall = info;
         _launchPage.SetGameInstallInfo(info);
 
@@ -1041,7 +1146,7 @@ public sealed class MainForm : Form
             _preferences.LastGameDirectory = info.GameDirectory;
             SavePreferencesQuietly();
 
-            LauncherConfigSnapshot snap = _configService.ReadSnapshot(info.GameDirectory);
+            LauncherConfigSnapshot snap = _configService.ReadSnapshot(info.GameDirectory, _preset);
             _launchPage.ApplySnapshotToInputs(snap, _preferences);
             SyncLauncherPerfFromCfgIfPresent(info.GameDirectory);
             BackupManifest manifest = _perfService.LoadBackupManifest(info.GameDirectory);
@@ -1308,9 +1413,15 @@ public sealed class MainForm : Form
         }
 
         string gameDir = _gameInstall.GameDirectory;
+        bool isIsolatedStandalone = _gameInstall.IsIsolatedStandalone;
+        bool needsPayloadDeploy = isIsolatedStandalone
+            && mode != ServerMode.PureOfficial
+            && (!_gameInstall.IsBepInExReady || _gameInstall.IsPluginOutdated);
         string customUrl = _launchPage.CustomServerUrl;
         string playerName = _launchPage.PlayerNameInput;
-        bool bypassSteam = _launchPage.BypassSteam;
+        bool bypassSteam = StandaloneClientService.ShouldForceBypassSteam(isIsolatedStandalone, mode)
+            ? true
+            : _launchPage.BypassSteam;
         bool unlockEverything = _launchPage.UnlockEverything;
         bool acceptServerMods = _launchPage.AcceptServerMods;
         string localBase = _standaloneHost.ActiveBaseUrl;
@@ -1323,10 +1434,25 @@ public sealed class MainForm : Form
 
             await Task.Run(() =>
             {
+                if (needsPayloadDeploy)
+                {
+                    _standaloneClientService.DeployBundledPayloadToGameDirectory(gameDir, log: AppendLog);
+                }
+
                 if (mode == ServerMode.CustomServer && string.IsNullOrWhiteSpace(customUrl))
                 {
                     LauncherConfigService.SetDoorstopEnabled(gameDir, enabled: true, log: AppendLog);
                     PerformanceTunerService.SyncPreloaderIfAvailable(gameDir, AppendLog);
+                    if (isIsolatedStandalone)
+                    {
+                        string cfgPath = LauncherConfigService.GetLauncherConfigPath(gameDir);
+                        if (File.Exists(cfgPath))
+                        {
+                            IniDocument doc = IniDocument.LoadOrEmpty(cfgPath);
+                            doc.SetValue("General", "BypassSteam", "true");
+                            doc.SaveAtomic(cfgPath);
+                        }
+                    }
                     return;
                 }
 
@@ -1345,6 +1471,10 @@ public sealed class MainForm : Form
 
             if (!IsClosingOrDisposed)
             {
+                if (needsPayloadDeploy)
+                {
+                    RefreshGameInstallSnapshotQuietly();
+                }
                 string summary = mode == ServerMode.PureOfficial
                     ? "[纯净官方] 已实时原子落盘：Enabled = false、BypassSteam = false、doorstop_config.ini enabled = false，并已清理预加载器，可直接通过 Steam 启动官方正式服。"
                     : $"[模式切换] 已实时原子落盘至「{FormatModeName(mode)}」，doorstop_config.ini 已恢复 enabled = true。";
@@ -1389,13 +1519,16 @@ public sealed class MainForm : Form
             ServerMode mode = _launchPage.SelectedMode;
             string customUrl = _launchPage.CustomServerUrl;
             string playerName = _launchPage.PlayerNameInput;
+            bool effectiveBypassSteam = StandaloneClientService.ShouldForceBypassSteam(_gameInstall.IsIsolatedStandalone, mode)
+                ? true
+                : _launchPage.BypassSteam;
 
             LauncherConfigSnapshot snap = _configService.ApplyServerAndPlayerSettings(
                 _gameInstall.GameDirectory,
                 mode,
                 customUrl,
                 playerName,
-                bypassSteam: _launchPage.BypassSteam,
+                bypassSteam: effectiveBypassSteam,
                 unlockEverything: _launchPage.UnlockEverything,
                 acceptServerMods: _launchPage.AcceptServerMods,
                 preset: _preset,
@@ -1454,6 +1587,14 @@ public sealed class MainForm : Form
         bool saved;
         try
         {
+            if (_gameInstall?.IsValidGameInstall == true
+                && _gameInstall.IsIsolatedStandalone
+                && _launchPage.SelectedMode != ServerMode.PureOfficial
+                && (!_gameInstall.IsBepInExReady || _gameInstall.IsPluginOutdated))
+            {
+                _standaloneClientService.DeployBundledPayloadToGameDirectory(_gameInstall.GameDirectory, log: AppendLog);
+                RefreshGameInstallSnapshotQuietly();
+            }
             saved = SaveClientConfigFromUi(showFeedback: false);
         }
         finally

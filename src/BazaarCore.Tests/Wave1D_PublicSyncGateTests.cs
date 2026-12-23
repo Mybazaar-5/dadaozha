@@ -379,6 +379,8 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
         Assert.True(resStream.Length > 10 * 1024, "嵌入的赞赏码资源体积异常偏小");
 
         // 4. 客户端 README 与公开仓 README 均包含统一自愿喝杯咖啡文案、QQ 群与完整致谢名单，且不含禁词
+        const string expectedDonorWall =
+            "平福（捐赠九次）、Octp、知命不保、木叶的秋、Mr.WaveYerh、Mbird🈷鳥、花瓣脱离花蕊（捐赠三次 & 阿里云 OSS 赞助）、烟雨风痕、宣。鼎、十八、一条小鼬鼬、idéal noir，以及四位没留名字的好心人（其中一位已捐赠两次）";
         string forbiddenServerCostWord = "\u81ea\u5efa\u670d\u5e26\u5bbd";
         string forbiddenSubsidyWord = "\u8865\u8d34\u81ea\u5efa\u670d";
         string[] readmes =
@@ -393,6 +395,7 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
             Assert.Contains("1130986925", md, StringComparison.Ordinal);
             Assert.Contains("https://qm.qq.com/q/fdzbOSoPug", md, StringComparison.Ordinal);
             Assert.Contains("本项目永久开源免费，赞助完全自愿、无任何付费门槛，感谢请作者喝杯咖啡，支持项目长期更新与维护", md, StringComparison.Ordinal);
+            Assert.Contains(expectedDonorWall, md, StringComparison.Ordinal);
             Assert.Contains("平福（捐赠九次）", md, StringComparison.Ordinal);
             Assert.Contains("烟雨风痕", md, StringComparison.Ordinal);
             Assert.Contains("宣。鼎", md, StringComparison.Ordinal);
@@ -403,9 +406,11 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
             Assert.Contains("木叶的秋", md, StringComparison.Ordinal);
             Assert.Contains("Mr.WaveYerh", md, StringComparison.Ordinal);
             Assert.Contains("Mbird🈷鳥", md, StringComparison.Ordinal);
-            Assert.Contains("花瓣脱离花蕊（捐赠两次 & 阿里云 OSS 赞助）", md, StringComparison.Ordinal);
-            Assert.Contains("五位没留名字的好心人（其中一位已捐赠两次）", md, StringComparison.Ordinal);
+            Assert.Contains("花瓣脱离花蕊（捐赠三次 & 阿里云 OSS 赞助）", md, StringComparison.Ordinal);
+            Assert.Contains("idéal noir", md, StringComparison.Ordinal);
+            Assert.Contains("四位没留名字的好心人（其中一位已捐赠两次）", md, StringComparison.Ordinal);
             Assert.DoesNotContain("三位没留名字的好心人", md, StringComparison.Ordinal);
+            Assert.DoesNotContain("五位没留名字的好心人", md, StringComparison.Ordinal);
             Assert.Contains("排名不分先后，赞助时欢迎备注昵称，将录入下期致谢墙", md, StringComparison.Ordinal);
             Assert.DoesNotContain(forbiddenServerCostWord, md, StringComparison.Ordinal);
             Assert.DoesNotContain(forbiddenSubsidyWord, md, StringComparison.Ordinal);
@@ -415,15 +420,22 @@ public sealed class Wave1D_PublicSyncGateTests : IClassFixture<BazaarHubExecutab
         string sponsorDialogPath = Path.Combine(repoRoot, "src", "BazaarHub", "UI", "SponsorDialog.cs");
         Assert.True(File.Exists(sponsorDialogPath), $"未找到 SponsorDialog.cs：{sponsorDialogPath}");
         string sponsorDialogSrc = File.ReadAllText(sponsorDialogPath, Encoding.UTF8);
+        Assert.Contains(expectedDonorWall, sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("平福（捐赠九次）", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("Octp", sponsorDialogSrc, StringComparison.Ordinal);
-        Assert.Contains("花瓣脱离花蕊（捐赠两次 & 阿里云 OSS 赞助）", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("知命不保", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("木叶的秋", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("Mr.WaveYerh", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("Mbird🈷鳥", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("花瓣脱离花蕊（捐赠三次 & 阿里云 OSS 赞助）", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("烟雨风痕", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("宣。鼎", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("十八", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.Contains("一条小鼬鼬", sponsorDialogSrc, StringComparison.Ordinal);
-        Assert.Contains("五位没留名字的好心人（其中一位已捐赠两次）", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("idéal noir", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.Contains("四位没留名字的好心人（其中一位已捐赠两次）", sponsorDialogSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("三位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("五位没留名字的好心人", sponsorDialogSrc, StringComparison.Ordinal);
     }
 
     private static (int ExitCode, string StdOut, string StdErr) RunPublicSyncScan(string targetPath, bool checkCopyright)
