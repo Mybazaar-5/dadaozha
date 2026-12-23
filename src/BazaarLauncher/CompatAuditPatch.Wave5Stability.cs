@@ -1829,7 +1829,7 @@ internal static partial class CompatAuditPatch
     /// 问题 #13 根治核心：使用与世界 Z 完全解耦的确定性本地坐标公式重排 Choice 选卡卡槽。
     /// 彻底根治原版 BoardManager.LayoutChoicesChoice 将 world.z - 1f 写入 local.z 与零宽碰撞体导致的 (+1.26, -1.00) 漂移错位。
     /// </summary>
-    private static Dictionary<string, int> BuildAuthoritativeSelectionSetOrderMap()
+    internal static Dictionary<string, int> BuildAuthoritativeSelectionSetOrderMap()
     {
         try
         {
@@ -1914,6 +1914,36 @@ internal static partial class CompatAuditPatch
 
                     Collider col = ctrl.gameObject.GetComponent<Collider>();
                     entries.Add((cardObj, ctrl, socket, col));
+                }
+
+                // BUG-4TA5 / #6595 双保险：若上游传入列表（如 L1 刷新或同步）乱序，仍以服务端权威 SelectionSet 顺序稳定归位
+                Dictionary<string, int> selectionOrderArg = BuildAuthoritativeSelectionSetOrderMap();
+                if (selectionOrderArg != null && selectionOrderArg.Count > 0 && entries.Count > 1)
+                {
+                    var indexed = new List<((object CardObj, CardController Ctrl, Transform Socket, Collider Col) Item, int OrigIdx)>(entries.Count);
+                    bool anyMatched = false;
+                    for (int i = 0; i < entries.Count; i++)
+                    {
+                        var item = entries[i];
+                        string id = item.Ctrl.CardData != null ? item.Ctrl.CardData.InstanceId.ToString() : string.Empty;
+                        if (!string.IsNullOrEmpty(id) && selectionOrderArg.ContainsKey(id))
+                            anyMatched = true;
+                        indexed.Add((item, i));
+                    }
+                    if (anyMatched)
+                    {
+                        indexed.Sort((a, b) =>
+                        {
+                            string idA = a.Item.Ctrl.CardData != null ? a.Item.Ctrl.CardData.InstanceId.ToString() : string.Empty;
+                            string idB = b.Item.Ctrl.CardData != null ? b.Item.Ctrl.CardData.InstanceId.ToString() : string.Empty;
+                            int idxA = (!string.IsNullOrEmpty(idA) && selectionOrderArg.TryGetValue(idA, out int sa)) ? sa : -1;
+                            int idxB = (!string.IsNullOrEmpty(idB) && selectionOrderArg.TryGetValue(idB, out int sb)) ? sb : -1;
+                            return ClientLifecycleDecisionMath.CompareChoiceEntriesBySelectionSetOrder(
+                                idxA, idxB, a.OrigIdx, b.OrigIdx, idA, idB);
+                        });
+                        for (int i = 0; i < indexed.Count; i++)
+                            entries[i] = indexed[i].Item;
+                    }
                 }
             }
             else if (lookup.CardControllerDictionary != null && Data.Entities != null)
@@ -2093,7 +2123,7 @@ internal static partial class CompatAuditPatch
             }
 
             int rawCount = 0;
-            var entries = new List<(Card CardData, CardController Ctrl, Transform Socket, Collider Col, bool IsFixedSocket)>(8);
+            var entries = new List<(Card CardData, CardController Ctrl, Transform Socket, Collider Col, bool IsFixedSocket, int OrigIdx)>(8);
             var seen = new HashSet<CardController>();
             bool allSameType = true;
             ECardType? firstType = null;
@@ -2117,11 +2147,40 @@ internal static partial class CompatAuditPatch
                 else if (firstType.Value != card.Type) allSameType = false;
 
                 Collider col = ctrl.gameObject.GetComponent<Collider>();
-                entries.Add((card, ctrl, socket, col, fixedOppSockets.Contains(socket)));
+                entries.Add((card, ctrl, socket, col, fixedOppSockets.Contains(socket), entries.Count));
             }
 
             int m = entries.Count;
             if (m == 0) return false;
+
+            // BUG-4TA5 根治：LevelUp / Encounter / Loot / Pedestal 等距货架排版优先严格按服务端权威 SelectionSet 排序，
+            // 防止 L1 无感刷新或同步重组按 Data.Entities 哈希序遍历导致升级奖励/货架左右位置颠倒！
+            Dictionary<string, int> shelfSelectionOrder = BuildAuthoritativeSelectionSetOrderMap();
+            if (shelfSelectionOrder != null && shelfSelectionOrder.Count > 0 && m > 1)
+            {
+                bool anyMatched = false;
+                for (int i = 0; i < m; i++)
+                {
+                    string id = entries[i].CardData.InstanceId.ToString();
+                    if (!string.IsNullOrEmpty(id) && shelfSelectionOrder.ContainsKey(id))
+                    {
+                        anyMatched = true;
+                        break;
+                    }
+                }
+                if (anyMatched)
+                {
+                    entries.Sort((a, b) =>
+                    {
+                        string idA = a.CardData.InstanceId.ToString();
+                        string idB = b.CardData.InstanceId.ToString();
+                        int idxA = (!string.IsNullOrEmpty(idA) && shelfSelectionOrder.TryGetValue(idA, out int sa)) ? sa : -1;
+                        int idxB = (!string.IsNullOrEmpty(idB) && shelfSelectionOrder.TryGetValue(idB, out int sb)) ? sb : -1;
+                        return ClientLifecycleDecisionMath.CompareChoiceEntriesBySelectionSetOrder(
+                            idxA, idxB, a.OrigIdx, b.OrigIdx, idA, idB);
+                    });
+                }
+            }
 
             float carpetLength = _w5BmCarpetLengthField?.GetValue(bm) is float cl && float.IsFinite(cl) && cl > 1f
                 ? cl
@@ -2132,7 +2191,7 @@ internal static partial class CompatAuditPatch
             bool hadZeroWidthCollider = false;
             for (int i = 0; i < m; i++)
             {
-                var (card, ctrl, _, col, _) = entries[i];
+                var (card, ctrl, _, col, _, _) = entries[i];
                 float w = ResolveSanitizedLayoutWidth(ctrl, card, col, out bool usedFallback);
                 if (usedFallback)
                 {
@@ -2170,7 +2229,7 @@ internal static partial class CompatAuditPatch
 
             for (int i = 0; i < m; i++)
             {
-                var (_, ctrl, socket, _, isFixedSocket) = entries[i];
+                var (_, ctrl, socket, _, isFixedSocket, _) = entries[i];
                 Vector3 destOffset = ctrl.GetDestinationOffset();
                 float targetX = cursorX + widths[i] * 0.5f - destOffset.x;
 

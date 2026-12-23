@@ -17,6 +17,16 @@ public static partial class TooltipFormatter
     /// 渲染卡牌实例的 Tooltip 文本列表；若提供 <paramref name="localization"/> 或 <c>ctx?.Repo?.Localization</c> 则优先输出官方中文译文。
     /// </summary>
     public static List<string> FormatTooltips(CardInstance card, RuleExecutionContext? ctx = null, ILocalizationStore? localization = null)
+        => FormatTooltips(card, ctx, localization, hasQuestMasterOverride: null);
+
+    /// <summary>
+    /// 渲染卡牌实例的 Tooltip 文本列表；支持显式传入 <paramref name="hasQuestMasterOverride"/> 透传「速成宗师」任务减半目标。
+    /// </summary>
+    public static List<string> FormatTooltips(
+        CardInstance card,
+        RuleExecutionContext? ctx,
+        ILocalizationStore? localization,
+        bool? hasQuestMasterOverride)
     {
         var lines = new List<string>();
         var loc = localization ?? ctx?.Repo?.Localization;
@@ -69,15 +79,19 @@ public static partial class TooltipFormatter
             }
         }
 
-        // 附加 Quest 进度（P2-02：优先渲染任务条目本地化目标与 Reward.Localization，缺省再回退 AttributeType）
+        // 附加 Quest 进度（P2-02：优先渲染任务条目本地化目标与 Reward.Localization，缺省再回退 AttributeType；支持速成宗师减半目标）
         if (card.Template.Quests != null)
         {
+            bool hasQuestMaster = (hasQuestMasterOverride ?? HextechQuestHelper.HasQuestMaster(ctx?.SelfPlayer))
+                && HextechQuestHelper.AppliesToCard(card);
             foreach (var q in card.Template.Quests)
             {
                 foreach (var entry in q.Entries)
                 {
                     double prog = card.GetQuestProgress(entry.AttributeType);
                     bool done = card.IsQuestCompleted(entry.AttributeType);
+                    double effectiveTarget = HextechQuestHelper.GetEffectiveQuestTarget(entry.Target, hasQuestMaster);
+                    double displayProg = done && hasQuestMaster ? Math.Min(prog, effectiveTarget) : prog;
 
                     string goalText = FormatQuestGoalTextInternal(card, entry, loc, ctx);
                     string rewardText = FormatQuestRewardTextInternal(card, entry, loc, ctx);
@@ -85,8 +99,8 @@ public static partial class TooltipFormatter
                     if (!string.IsNullOrWhiteSpace(goalText))
                     {
                         string progressTag = done
-                            ? $"[任务已完成] {goalText} ({prog:0}/{entry.Target:0})"
-                            : $"[任务进度] {goalText} ({prog:0}/{entry.Target:0})";
+                            ? $"[任务已完成] {goalText} ({displayProg:0}/{effectiveTarget:0})"
+                            : $"[任务进度] {goalText} ({displayProg:0}/{effectiveTarget:0})";
                         lines.Add(!string.IsNullOrWhiteSpace(rewardText)
                             ? $"{progressTag} → {rewardText}"
                             : progressTag);
@@ -94,8 +108,8 @@ public static partial class TooltipFormatter
                     else
                     {
                         string fallback = done
-                            ? $"[任务已完成] {entry.AttributeType} ({prog:0}/{entry.Target:0})"
-                            : $"[任务进度] {entry.AttributeType}: {prog:0}/{entry.Target:0}";
+                            ? $"[任务已完成] {entry.AttributeType} ({displayProg:0}/{effectiveTarget:0})"
+                            : $"[任务进度] {entry.AttributeType}: {displayProg:0}/{effectiveTarget:0}";
                         lines.Add(!string.IsNullOrWhiteSpace(rewardText)
                             ? $"{fallback} → {rewardText}"
                             : fallback);
@@ -212,11 +226,19 @@ public static partial class TooltipFormatter
     /// 命中时返回 <c>Math.Max(1, entry.Target)</c>；未命中或属于可重复任务组时返回 false。
     /// </summary>
     public static bool TryFindNonRepeatableQuestTarget(CardTemplate? tpl, string? questAttr, out double target)
+        => TryFindNonRepeatableQuestTarget(tpl, questAttr, hasQuestMaster: false, out target);
+
+    /// <summary>
+    /// 查找指定卡牌模板中不可重复任务的有效目标进度值（支持「速成宗师」减半需求）。
+    /// </summary>
+    public static bool TryFindNonRepeatableQuestTarget(CardTemplate? tpl, string? questAttr, bool hasQuestMaster, out double target)
     {
         target = 0;
         if (tpl?.Quests == null || string.IsNullOrWhiteSpace(questAttr))
             return false;
 
+        bool applies = hasQuestMaster
+            && (string.IsNullOrEmpty(tpl.Type) || string.Equals(tpl.Type, "Item", StringComparison.OrdinalIgnoreCase));
         for (int qi = 0; qi < tpl.Quests.Count; qi++)
         {
             var group = tpl.Quests[qi];
@@ -228,7 +250,7 @@ public static partial class TooltipFormatter
                 var entry = group.Entries[ei];
                 if (string.Equals(entry.AttributeType, questAttr, StringComparison.OrdinalIgnoreCase))
                 {
-                    target = Math.Max(1, entry.Target);
+                    target = HextechQuestHelper.GetEffectiveQuestTarget(entry.Target, applies);
                     return true;
                 }
             }

@@ -932,6 +932,40 @@ public static class OutOfCombatController
             captureAuraSnapshots: captureAuraSnapshots);
     }
 
+    /// <summary>
+    /// 黄金海克斯「速成宗师（hex_g_quest_master）」即时存量任务结算入口：
+    /// 当玩家刚选到速成宗师那一瞬间调用，将手上/背包内所有已达到减半进度需求（如 5/8 的腐朽圣像）的物品任务当场结算完成、
+    /// 将进度同步拉齐至模板原始 Target（确保原版客户端 UI 立即打勾并点亮奖励）、派发完成奖励与触发连锁并重算局外光环。
+    /// </summary>
+    public static OutOfCombatBatchResult ReconcileQuestsForQuestMaster(
+        PlayerState player,
+        GameDataRepository repo,
+        Random? rng = null,
+        CardInstance? activeEncounterCard = null,
+        IReadOnlyList<CardInstance>? selectionCards = null,
+        bool forceQuestMaster = false)
+    {
+        ArgumentNullException.ThrowIfNull(player);
+        ArgumentNullException.ThrowIfNull(repo);
+        if (!forceQuestMaster && !HextechQuestHelper.HasQuestMaster(player))
+            return new OutOfCombatBatchResult();
+
+        return ExecuteLifecycleEvent(
+            player,
+            repo,
+            rng,
+            eventType: "__ReconcileQuestMaster__",
+            sourceCard: null,
+            targetCard: null,
+            subjectPlayer: player,
+            selectionCards: selectionCards,
+            activeEncounterCard: activeEncounterCard,
+            customDispatchAction: baseCtx =>
+            {
+                AbilityExecutor.ReconcileExistingQuestsForQuestMaster(player, baseCtx, forceQuestMaster);
+            });
+    }
+
     private static OutOfCombatBatchResult ExecuteLifecycleEvent(
         PlayerState player,
         GameDataRepository repo,
@@ -957,7 +991,8 @@ public static class OutOfCombatController
         IReadOnlyList<string>? secondaryEventTypes = null,
         CardInstance? secondarySourceCard = null,
         CardInstance? secondaryTargetCard = null,
-        bool captureAuraSnapshots = false)
+        bool captureAuraSnapshots = false,
+        Action<RuleExecutionContext>? customDispatchAction = null)
     {
         var result = new OutOfCombatBatchResult();
         player.EnsureExclusionSetInitialized(repo.GameMode);
@@ -1467,7 +1502,14 @@ public static class OutOfCombatController
                 anyMutationAfterPreAura = true;
             }
 
-            DispatchOutOfCombat(eventType, sourceCard, targetCard, subjectPlayer, changedAttr, prevVal, curVal);
+            if (customDispatchAction != null)
+            {
+                customDispatchAction.Invoke(baseCtx);
+            }
+            else
+            {
+                DispatchOutOfCombat(eventType, sourceCard, targetCard, subjectPlayer, changedAttr, prevVal, curVal);
+            }
             if (postDispatchAction != null)
             {
                 postDispatchAction.Invoke(result);

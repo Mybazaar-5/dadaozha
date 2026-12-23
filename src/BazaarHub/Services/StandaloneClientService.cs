@@ -62,7 +62,9 @@ public sealed class StandalonePayloadDeployResult
 public sealed class StandaloneClientService
 {
     public const string ManifestFileName = "dadaozha_client.json";
+    public const string MigratedManifestFileName = "dadaozha_client.json.migrated";
     public const string DefaultFolderName = "GameClient";
+    public const string SafeFallbackFolderName = "DadaozhaClient";
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -107,15 +109,265 @@ public sealed class StandaloneClientService
     };
 
     /// <summary>
-    /// 解析推荐的默认独立客户端目录（优先启动器所在目录的 GameClient，保证绿色便携且不碰 Steam 目录）。
+    /// 判断给定路径是否包含任何非 ASCII 字符（如中文、全角标点、特殊符号等）。
+    /// Unity 6 Mono + 补丁加载器在含中文路径下可能触发底层字符转换异常导致补丁整体失效。
+    /// </summary>
+    public static bool HasNonAsciiPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        foreach (char ch in path)
+        {
+            if (ch > 0x7F) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 解析推荐的默认独立客户端目录（自动规避含中文或特殊字符的路径，优先纯英文可写目录）。
     /// </summary>
     public static string ResolveDefaultStandaloneDirectory(string? hubBaseDirectory = null)
+        => ResolveSafeStandaloneDirectory(hubBaseDirectory);
+
+    /// <summary>
+    /// 解析安全的纯英文独立客户端目录：
+    /// - 若启动器所在目录为纯英文路径，沿用 &lt;HubDir&gt;\GameClient；
+    /// - 若启动器所在目录含中文或特殊字符，自动回落到当前盘符根目录或常用盘符的纯英文可写目录（如 D:\DadaozhaClient）。
+    /// </summary>
+    public static string ResolveSafeStandaloneDirectory(string? hubBaseDirectory = null)
+        => ResolveSafeStandaloneDirectoryCore(hubBaseDirectory, canWriteCandidate: null);
+
+    internal static string ResolveSafeStandaloneDirectoryForTest(
+        string? hubBaseDirectory,
+        Func<string, bool> canWriteCandidate)
+        => ResolveSafeStandaloneDirectoryCore(hubBaseDirectory, canWriteCandidate);
+
+    /// <summary>
+    /// 枚举所有纯英文安全独立客户端候选目录（供目录探测与安全回落共享同一真源）。
+    /// </summary>
+    public static IReadOnlyList<string> EnumerateSafeStandaloneDirectories(string? hubBaseDirectory = null)
     {
-        string baseDir = string.IsNullOrWhiteSpace(hubBaseDirectory)
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddPureAscii(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return;
+            try
+            {
+                string full = Path.GetFullPath(candidate).TrimEnd('\\', '/');
+                if (full.Length > 0 && !HasNonAsciiPath(full) && seen.Add(full))
+                {
+                    list.Add(full);
+                }
+            }
+            catch
+            {
+                // 忽略非法路径
+            }
+        }
+
+        string baseDir = NormalizeBaseDirectory(hubBaseDirectory);
+        if (!string.IsNullOrEmpty(baseDir))
+        {
+            TryAddPureAscii(Path.Combine(baseDir, DefaultFolderName));
+        }
+
+        foreach (string fallback in EnumerateSafeFallbackCandidates(baseDir))
+        {
+            TryAddPureAscii(fallback);
+        }
+
+        return list;
+    }
+
+    private static string ResolveSafeStandaloneDirectoryCore(
+        string? hubBaseDirectory,
+        Func<string, bool>? canWriteCandidate)
+    {
+        string baseDir = NormalizeBaseDirectory(hubBaseDirectory);
+        if (!string.IsNullOrEmpty(baseDir))
+        {
+            string siblingDefault = Path.Combine(baseDir, DefaultFolderName);
+            if (!HasNonAsciiPath(siblingDefault))
+            {
+                return siblingDefault;
+            }
+        }
+
+        Func<string, bool> probe = canWriteCandidate ?? CanCreateAndWriteDirectory;
+        List<string> fallbacks = EnumerateSafeFallbackCandidates(baseDir);
+        foreach (string candidate in fallbacks)
+        {
+            if (!HasNonAsciiPath(candidate) && probe(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return fallbacks.FirstOrDefault(c => !HasNonAsciiPath(c))
+            ?? Path.Combine(@"C:\", SafeFallbackFolderName);
+    }
+
+    private static string NormalizeBaseDirectory(string? hubBaseDirectory)
+    {
+        string raw = string.IsNullOrWhiteSpace(hubBaseDirectory)
             ? AppContext.BaseDirectory
             : hubBaseDirectory;
-        baseDir = Path.GetFullPath(baseDir).TrimEnd('\\', '/');
-        return Path.Combine(baseDir, DefaultFolderName);
+        try
+        {
+            return Path.GetFullPath(raw).TrimEnd('\\', '/');
+        }
+        catch
+        {
+            return raw.Trim().TrimEnd('\\', '/');
+        }
+    }
+
+    private static List<string> EnumerateSafeFallbackCandidates(string baseDir)
+    {
+        var results = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) return;
+            try
+            {
+                string full = Path.GetFullPath(candidate).TrimEnd('\\', '/');
+                if (full.Length > 0 && !HasNonAsciiPath(full) && seen.Add(full))
+                {
+                    results.Add(full);
+                }
+            }
+            catch
+            {
+                // 忽略非法路径
+            }
+        }
+
+        // 1. 优先与启动器同盘符的根目录（如 E:\DadaozhaClient）
+        string? hubRoot = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(baseDir))
+            {
+                hubRoot = Path.GetPathRoot(baseDir);
+            }
+        }
+        catch
+        {
+            hubRoot = null;
+        }
+        if (!string.IsNullOrWhiteSpace(hubRoot) && !HasNonAsciiPath(hubRoot))
+        {
+            Add(Path.Combine(hubRoot, SafeFallbackFolderName));
+        }
+
+        // 2. 常用非系统盘 D:\DadaozhaClient，其次其他就绪固定非 C 盘，再尝试 C:\DadaozhaClient
+        var fixedRoots = new List<string>();
+        try
+        {
+            foreach (DriveInfo drive in DriveInfo.GetDrives())
+            {
+                if (drive.DriveType != DriveType.Fixed) continue;
+                bool ready = false;
+                try { ready = drive.IsReady; } catch { }
+                if (!ready) continue;
+                fixedRoots.Add(drive.RootDirectory.FullName);
+            }
+        }
+        catch
+        {
+            // 忽略枚举盘符失败，使用默认盘符兜底
+        }
+
+        if (fixedRoots.Any(r => r.StartsWith("D:", StringComparison.OrdinalIgnoreCase)))
+        {
+            Add(Path.Combine(@"D:\", SafeFallbackFolderName));
+        }
+        foreach (string r in fixedRoots)
+        {
+            if (!r.StartsWith("C:", StringComparison.OrdinalIgnoreCase)
+                && !r.StartsWith("D:", StringComparison.OrdinalIgnoreCase))
+            {
+                Add(Path.Combine(r, SafeFallbackFolderName));
+            }
+        }
+        Add(Path.Combine(@"C:\", SafeFallbackFolderName));
+
+        // 3. 公共目录（如 C:\Users\Public\DadaozhaClient、C:\ProgramData\DadaozhaClient）
+        string? publicDir = Environment.GetEnvironmentVariable("PUBLIC");
+        if (!string.IsNullOrWhiteSpace(publicDir))
+        {
+            Add(Path.Combine(publicDir, SafeFallbackFolderName));
+        }
+        string commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if (!string.IsNullOrWhiteSpace(commonAppData))
+        {
+            Add(Path.Combine(commonAppData, SafeFallbackFolderName));
+        }
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            Add(Path.Combine(localAppData, SafeFallbackFolderName));
+        }
+
+        return results;
+    }
+
+    private static bool CanCreateAndWriteDirectory(string candidateDir)
+    {
+        if (string.IsNullOrWhiteSpace(candidateDir) || HasNonAsciiPath(candidateDir))
+        {
+            return false;
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(candidateDir).TrimEnd('\\', '/');
+            string? root = Path.GetPathRoot(full);
+            if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+            {
+                return false;
+            }
+
+            if (Directory.Exists(full))
+            {
+                string probeFile = Path.Combine(full, $".dadaozha_probe_{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    File.WriteAllText(probeFile, "ok");
+                    return true;
+                }
+                finally
+                {
+                    try { if (File.Exists(probeFile)) File.Delete(probeFile); } catch { }
+                }
+            }
+
+            string? parentDir = Path.GetDirectoryName(full);
+            if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
+            {
+                return false;
+            }
+
+            string probeDir = Path.Combine(parentDir, $".dadaozha_probe_{Guid.NewGuid():N}");
+            try
+            {
+                Directory.CreateDirectory(probeDir);
+                string probeFile = Path.Combine(probeDir, "probe.tmp");
+                File.WriteAllText(probeFile, "ok");
+                return true;
+            }
+            finally
+            {
+                try { if (Directory.Exists(probeDir)) Directory.Delete(probeDir, recursive: true); } catch { }
+            }
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>判断给定目录是否位于 Steam 库受管路径下（存在被 Steam 自动更新覆盖的风险）。</summary>
@@ -475,8 +727,28 @@ public sealed class StandaloneClientService
             };
         }
 
+        if (string.IsNullOrWhiteSpace(targetStandaloneDir))
+        {
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                Message = "独立客户端目标目录不能为空，请选择有效的纯英文文件夹。"
+            };
+        }
+
         string srcRoot = Path.GetFullPath(sourceOfficialDir).TrimEnd('\\', '/');
         string dstRoot = Path.GetFullPath(targetStandaloneDir).TrimEnd('\\', '/');
+
+        if (HasNonAsciiPath(dstRoot))
+        {
+            string recommended = ResolveSafeStandaloneDirectory();
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                TargetDirectory = dstRoot,
+                Message = $"目标文件夹路径包含中文或特殊字符，可能导致游戏无法正常启动。\n\n请改用纯英文路径（例如：{recommended}）。"
+            };
+        }
 
         if (!File.Exists(Path.Combine(srcRoot, "TheBazaar.exe"))
             || !Directory.Exists(Path.Combine(srcRoot, "TheBazaar_Data", "Managed")))
@@ -681,7 +953,27 @@ public sealed class StandaloneClientService
             };
         }
 
+        if (string.IsNullOrWhiteSpace(targetStandaloneDir))
+        {
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                Message = "独立客户端目标目录不能为空，请选择有效的纯英文文件夹。"
+            };
+        }
+
         string dstRoot = Path.GetFullPath(targetStandaloneDir).TrimEnd('\\', '/');
+
+        if (HasNonAsciiPath(dstRoot))
+        {
+            string recommended = ResolveSafeStandaloneDirectory();
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                TargetDirectory = dstRoot,
+                Message = $"目标文件夹路径包含中文或特殊字符，可能导致游戏无法正常启动。\n\n请改用纯英文路径（例如：{recommended}）。"
+            };
+        }
 
         return await Task.Run(() =>
         {
@@ -790,6 +1082,285 @@ public sealed class StandaloneClientService
                 Manifest = manifest
             };
         }, ct);
+    }
+
+    /// <summary>
+    /// 将位于含中文或特殊字符目录中的旧独立客户端安全迁移到纯英文目录：
+    /// 1. 完整复制游戏核心文件并剥离 steam_appid.txt；
+    /// 2. 完整保留玩家的 BepInEx\config（配置与汉化缓存）、player-name.txt（昵称）以及 BepInEx\mods（本地 Mod）；
+    /// 3. 在新目录原子写入独立客户端清单后，将旧中文目录的 dadaozha_client.json 改名摘除，避免被再次误识别。
+    /// </summary>
+    public async Task<StandaloneClientOperationResult> MigrateStandaloneToSafePathAsync(
+        string oldDir,
+        string safeAsciiDir,
+        IProgress<(int Percent, string Status)>? progress = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(oldDir) || !Directory.Exists(oldDir))
+        {
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                Message = "未找到需要迁移的原游戏目录。"
+            };
+        }
+
+        if (string.IsNullOrWhiteSpace(safeAsciiDir))
+        {
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                Message = "迁移目标目录不能为空，请选择纯英文路径。"
+            };
+        }
+
+        string srcRoot = Path.GetFullPath(oldDir).TrimEnd('\\', '/');
+        string dstRoot = Path.GetFullPath(safeAsciiDir).TrimEnd('\\', '/');
+
+        if (HasNonAsciiPath(dstRoot))
+        {
+            string recommended = ResolveSafeStandaloneDirectory();
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                TargetDirectory = dstRoot,
+                Message = $"目标文件夹路径仍包含中文或特殊字符，请改用纯英文路径（例如：{recommended}）。"
+            };
+        }
+
+        if (!File.Exists(Path.Combine(srcRoot, "TheBazaar.exe"))
+            || !Directory.Exists(Path.Combine(srcRoot, "TheBazaar_Data", "Managed")))
+        {
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                TargetDirectory = dstRoot,
+                Message = $"原目录不是完整的《The Bazaar》客户端：{srcRoot}"
+            };
+        }
+
+        if (IsSameOrNestedPath(srcRoot, dstRoot))
+        {
+            return new StandaloneClientOperationResult
+            {
+                Success = false,
+                TargetDirectory = dstRoot,
+                Message = "迁移目标目录不能与原目录相同或互相嵌套，请选择单独的纯英文文件夹。"
+            };
+        }
+
+        return await Task.Run(() =>
+        {
+            Directory.CreateDirectory(dstRoot);
+            progress?.Report((2, "正在扫描原目录中的游戏文件与个人配置..."));
+
+            var filesToMigrate = new Dictionary<string, FileInfo>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. 游戏本体核心根文件 + 引导文件 + 玩家昵称文件
+            string[] rootFileNames = CoreRootFiles
+                .Concat(new[]
+                {
+                    "winhttp.dll",
+                    LauncherConstants.DoorstopConfigFileName,
+                    ".doorstop_version",
+                    LauncherConstants.PlayerNameFileName
+                })
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+            foreach (string fileName in rootFileNames)
+            {
+                ct.ThrowIfCancellationRequested();
+                string full = Path.Combine(srcRoot, fileName);
+                if (File.Exists(full))
+                {
+                    filesToMigrate[fileName] = new FileInfo(full);
+                }
+            }
+
+            // 2. 游戏核心子目录（MonoBleedingEdge / TheBazaar_Data）
+            foreach (string subDir in CoreSubDirectories)
+            {
+                ct.ThrowIfCancellationRequested();
+                string srcSub = Path.Combine(srcRoot, subDir);
+                if (!Directory.Exists(srcSub)) continue;
+
+                foreach (string fullPath in Directory.EnumerateFiles(srcSub, "*", SearchOption.AllDirectories))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string rel = Path.GetRelativePath(srcRoot, fullPath);
+                    if (rel.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
+                        || rel.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    filesToMigrate[rel] = new FileInfo(fullPath);
+                }
+            }
+
+            // 3. 保留玩家全部配置、昵称、本地 Mod 与既有启动插件组件
+            string[] preservedSubDirs =
+            {
+                Path.Combine("BepInEx", "config"),
+                Path.Combine("BepInEx", "mods"),
+                Path.Combine("BepInEx", "plugins"),
+                Path.Combine("BepInEx", "core"),
+                Path.Combine("BepInEx", "patchers"),
+                Path.Combine("BepInEx", "data")
+            };
+
+            foreach (string subRel in preservedSubDirs)
+            {
+                ct.ThrowIfCancellationRequested();
+                string srcSub = Path.Combine(srcRoot, subRel);
+                if (!Directory.Exists(srcSub)) continue;
+
+                foreach (string fullPath in Directory.EnumerateFiles(srcSub, "*", SearchOption.AllDirectories))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string rel = Path.GetRelativePath(srcRoot, fullPath);
+                    if (rel.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
+                        || rel.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    filesToMigrate[rel] = new FileInfo(fullPath);
+                }
+            }
+
+            if (filesToMigrate.Count == 0)
+            {
+                return new StandaloneClientOperationResult
+                {
+                    Success = false,
+                    TargetDirectory = dstRoot,
+                    Message = "原目录中未扫描到任何可迁移的有效文件。"
+                };
+            }
+
+            long totalBytes = 0;
+            foreach (var fi in filesToMigrate.Values) totalBytes += fi.Length;
+
+            int copiedFiles = 0;
+            int skippedFiles = 0;
+            long copiedBytes = 0;
+            long processedBytes = 0;
+            int idx = 0;
+            int totalCount = filesToMigrate.Count;
+
+            foreach (var (relPath, srcInfo) in filesToMigrate)
+            {
+                ct.ThrowIfCancellationRequested();
+                idx++;
+                string dstPath = SafePathAndZipGuard.ResolveSafeChildPath(dstRoot, relPath);
+                string? dstParent = Path.GetDirectoryName(dstPath);
+                if (!string.IsNullOrEmpty(dstParent))
+                {
+                    Directory.CreateDirectory(dstParent);
+                }
+
+                bool needCopy = true;
+                if (File.Exists(dstPath))
+                {
+                    var dstInfo = new FileInfo(dstPath);
+                    long timeDiffTicks = Math.Abs(dstInfo.LastWriteTimeUtc.Ticks - srcInfo.LastWriteTimeUtc.Ticks);
+                    if (dstInfo.Length == srcInfo.Length && timeDiffTicks <= TimeSpan.FromSeconds(2).Ticks)
+                    {
+                        needCopy = false;
+                    }
+                }
+
+                if (needCopy)
+                {
+                    string tmpPath = AtomicFileWriter.BuildUniqueTempPath(dstPath);
+                    try
+                    {
+                        File.Copy(srcInfo.FullName, tmpPath, overwrite: true);
+                        File.SetLastWriteTimeUtc(tmpPath, srcInfo.LastWriteTimeUtc);
+                        File.Move(tmpPath, dstPath, overwrite: true);
+                    }
+                    catch
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                        throw;
+                    }
+                    copiedFiles++;
+                    copiedBytes += srcInfo.Length;
+                }
+                else
+                {
+                    skippedFiles++;
+                }
+
+                processedBytes += srcInfo.Length;
+                if (idx % 25 == 0 || idx == totalCount)
+                {
+                    int pct = totalBytes > 0
+                        ? Math.Clamp((int)(5 + (processedBytes * 88L / totalBytes)), 5, 93)
+                        : Math.Clamp(5 + (idx * 88 / totalCount), 5, 93);
+                    progress?.Report((pct,
+                        $"正在迁移到纯英文目录 ({idx}/{totalCount}) · 已复制 {copiedFiles} 个，跳过已一致 {skippedFiles} 个..."));
+                }
+            }
+
+            progress?.Report((95, "正在完成新目录收尾并解除旧目录标记..."));
+            RemoveSteamBindingFiles(dstRoot);
+
+            TryReadManifest(srcRoot, out StandaloneClientManifest? oldManifest);
+            var newManifest = new StandaloneClientManifest
+            {
+                SchemaVersion = 1,
+                Isolated = true,
+                Track = "standalone",
+                TargetClientVersion = LauncherConstants.TargetOfficialClientVersion,
+                TargetSteamBuildId = LauncherConstants.TargetOfficialSteamBuildId,
+                SourceKind = !string.IsNullOrWhiteSpace(oldManifest?.SourceKind) ? oldManifest.SourceKind : "migrated",
+                SyncedFromDirectory = oldManifest?.SyncedFromDirectory ?? string.Empty,
+                SyncedAtUtc = DateTimeOffset.UtcNow.ToString("O"),
+                FileCount = filesToMigrate.Count,
+                TotalBytes = totalBytes
+            };
+            WriteManifestAtomic(dstRoot, newManifest);
+
+            // 迁移落盘完成后安全摘除旧中文目录的独立客户端清单，防止后续启动被再次误识别
+            RetireLegacyManifest(srcRoot);
+
+            progress?.Report((100, "已成功迁移到纯英文目录"));
+            string summary = $"已成功迁移到纯英文目录（复制 {copiedFiles} 个文件，{FormatBytes(copiedBytes)}），已完整保留您的玩家昵称、游戏设置与本地 Mod。";
+            return new StandaloneClientOperationResult
+            {
+                Success = true,
+                TargetDirectory = dstRoot,
+                Message = summary,
+                CopiedFiles = copiedFiles,
+                SkippedFiles = skippedFiles,
+                CopiedBytes = copiedBytes,
+                Manifest = newManifest
+            };
+        }, ct);
+    }
+
+    private static void RetireLegacyManifest(string oldDir)
+    {
+        try
+        {
+            string oldManifestPath = Path.Combine(oldDir, ManifestFileName);
+            if (!File.Exists(oldManifestPath)) return;
+
+            string retiredPath = Path.Combine(oldDir, MigratedManifestFileName);
+            try
+            {
+                File.Move(oldManifestPath, retiredPath, overwrite: true);
+            }
+            catch
+            {
+                File.Delete(oldManifestPath);
+            }
+        }
+        catch
+        {
+            // 忽略旧清单摘除权限异常，不影响新目录正常启用
+        }
     }
 
     private static string ResolveZipGameRootPrefix(List<ZipArchiveEntry> entries)

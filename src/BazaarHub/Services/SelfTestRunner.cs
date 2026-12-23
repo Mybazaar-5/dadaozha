@@ -27,7 +27,7 @@ public static class SelfTestRunner
         int failed = 0;
 
         Console.WriteLine("==================================================================");
-        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 30 项契约回归)");
+        Console.WriteLine("  BazaarHub 无头自动化自检 (--self-test · 33 项契约回归)");
         Console.WriteLine($"  沙盒目录：{sandboxRoot}");
         Console.WriteLine("==================================================================");
 
@@ -78,6 +78,9 @@ public static class SelfTestRunner
             await RunCase("28. [#5264-#5283] Mod 与换肤页 4 处排版根治契约（GoldToggleChip 防吃字 / SectionHeaderBar & 底部按钮横排 / DarkScrollPanel & 高 DPI 度量）", () => TestUpdateSyncPageLayoutAndHighDpiContractAsync());
             await RunCase("29. [21.x 独立分轨] StandaloneClientService 一键隔离克隆 + 增量同步跳过未变 + 淘汰旧文件保留配置 + 独立基础包(.zip)导入", () => TestStandaloneClientDecouplingAndZipImportAsync(sandboxRoot));
             await RunCase("30. [#6561-#6568] 独立分轨客户端自动部署本地 payload/ 就绪 + 全路径强制 BypassSteam=true 与 QuickLaunchPage 锁定契约", () => TestStandaloneAutoPayloadAndForceBypassSteamAsync(sandboxRoot));
+            await RunCase("31. [v18.3] 中文/非英文路径根治：纯英文安全目录回落 + 克隆/导入硬拦截 + 迁移保留配置与摘除旧清单", () => TestNonAsciiPathGuardAndStandaloneMigrationAsync(sandboxRoot));
+            await RunCase("32. [v18.3] 解除独立端目录锁死：AutoLocate 优先尊重用户切回 Steam 目录 + 绝不优先选中中文 GameClient + 官方目录查找", () => TestGameLocatorPriorityAndSteamSwitchBackAsync(sandboxRoot));
+            await RunCase("33. [v18.3] GoldToggleChip 禁用勾选态像素级暗金对勾绘制 + 切回官方目录按钮联动与 4K DPI 零裁切度量", () => TestDisabledCheckedToggleChipPaintAndSwitchOfficialDpiAsync());
         }
         finally
         {
@@ -1118,11 +1121,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"18.2","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"18.3","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"18.2"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"18.3"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1163,10 +1166,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "18.2", $"HubVersion 应动态读取根级 Directory.Build.props 为 18.2，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "18.3", $"HubVersion 应动态读取根级 Directory.Build.props 为 18.3，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("18.2+a972971") == "18.2", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("18.2.2") == "18.2.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("18.3+a972971") == "18.3", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("18.3.2") == "18.3.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1552,7 +1555,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"18.2","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"18.3","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -2001,7 +2004,7 @@ redirect_output_log = false
 
         string largeZip = Path.Combine(caseRoot, "large_10mb.bazaarsave.zip");
         SaveBackupOperationResult largeExp = SaveBackupService.ExportOfflineStandaloneBackup(
-            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "18.2");
+            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "18.3");
         Assert(largeExp.Success && File.Exists(largeZip), $">10 MB 离线导出必须成功（不受 8 MB 限制），实际：{largeExp.Message}");
         Assert(new FileInfo(largeZip).Length > 9L * 1024 * 1024, "验证测试大包压缩后真实超过 9 MB");
 
@@ -2139,7 +2142,7 @@ redirect_output_log = false
             schemaVersion = 1,
             version = "99.0",
             releaseNotesZh = "测试在线热更新：新增功能与修复问题。",
-            minHubVersion = "18.2",
+            minHubVersion = "18.3",
             pc = new
             {
                 fullPackage = new { url = "/public/releases/stable/full.zip", sha256 = deltaDllSha, sizeBytes = 1024L },
@@ -2369,7 +2372,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "18.2");
+                currentVersionOverride: "18.3");
             Assert(checkOk.Success && checkOk.IsConfigured && checkOk.SignatureVerified && checkOk.HasUpdate,
                 $"在线更新检查应通过验签并发现新版：{checkOk.Message}");
             Assert(checkOk.ChangedFiles.Count == 1 && checkOk.ChangedFiles[0].RelativePath == "BepInEx/plugins/BazaarLauncher.dll",
@@ -2393,7 +2396,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "18.2");
+                currentVersionOverride: "18.3");
             Assert(!checkTampered.Success && !checkTampered.SignatureVerified,
                 "服务端下发被篡改的 latest.json 时必须验签拒收");
 
@@ -2439,8 +2442,8 @@ redirect_output_log = false
         Directory.CreateDirectory(caseRoot);
 
         // 1. 验证 BuildAtomicHubSwapCmdScript 对含中文与空格路径的跨版换壳与 .bak 回滚保护
-        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v18.2\BazaarHub.exe";
-        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v18.2\_update_staging\BazaarHub.new.exe";
+        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v18.3\BazaarHub.exe";
+        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v18.3\_update_staging\BazaarHub.new.exe";
         string swapScript = OssOnlineUpdateService.BuildAtomicHubSwapCmdScript(42424, chineseStagedExe, chineseLiveExe);
 
         Assert(swapScript.StartsWith("@echo off", StringComparison.Ordinal), "换壳脚本首行必须为 @echo off");
@@ -3092,7 +3095,7 @@ redirect_output_log = false
     private static async Task TestOssSubdirHubLayoutAndPayloadRoutingAsync(string sandboxRoot)
     {
         string caseRoot = Path.Combine(sandboxRoot, "case26_oss_subdir_hub_layout");
-        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.2");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.3");
         string hubSubDir = Path.Combine(pkgRoot, "BazaarHub");
         string gameDir = Path.Combine(caseRoot, "TheBazaarGame");
 
@@ -3158,7 +3161,7 @@ redirect_output_log = false
         var manifestObj = new
         {
             schemaVersion = 1,
-            version = "18.2",
+            version = "18.3",
             publishedAtUtc = "2026-12-16T08:00:00Z",
             releaseNotesZh = "测试整包目录路由与离线载荷更新",
             minHubVersion = "17.0",
@@ -3215,7 +3218,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "18.2");
+                currentVersionOverride: "18.3");
 
             Assert(check.Success && check.SignatureVerified && check.ChangedFiles.Count == 8,
                 $"整包布局更新检查应命中全部 8 项，实际 success={check.Success}, count={check.ChangedFiles.Count}, msg={check.Message}");
@@ -3272,7 +3275,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "18.2");
+                currentVersionOverride: "18.3");
             Assert(recheck.Success && recheck.SkippedUpToDateCount == 7 && recheck.ChangedFiles.Count == 1 && recheck.ChangedFiles[0].RelativePath == "BazaarHub.exe",
                 $"二次复检应命中 7 项最新跳过并仅余 BazaarHub.exe，实际 skip={recheck.SkippedUpToDateCount}, changed={recheck.ChangedFiles.Count}");
         });
@@ -3575,12 +3578,12 @@ redirect_output_log = false
     private static async Task TestStandaloneAutoPayloadAndForceBypassSteamAsync(string sandboxRoot)
     {
         string caseRoot = Path.Combine(sandboxRoot, "case30_standalone_payload_bypass");
-        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.2");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.3");
         string fakeHubDir = Path.Combine(pkgRoot, "BazaarHub");
         string fakePayloadDir = Path.Combine(pkgRoot, "payload");
         string fakeSteamDir = Path.Combine(caseRoot, "SteamLibrary", "steamapps", "common", "The Bazaar");
-        string clonedStandaloneDir = Path.Combine(pkgRoot, "GameClient");
-        string zipImportedStandaloneDir = Path.Combine(pkgRoot, "ZipClient");
+        string clonedStandaloneDir = Path.Combine(caseRoot, "DadaozhaClient");
+        string zipImportedStandaloneDir = Path.Combine(caseRoot, "ZipClient");
 
         // 1. 构造模拟正式整包布局：<pkgRoot>\BazaarHub + <pkgRoot>\payload（含完整引导与核心 DLL + 应跳过的调试 .xml）
         Directory.CreateDirectory(fakeHubDir);
@@ -3771,6 +3774,434 @@ redirect_output_log = false
         {
             throw staErr;
         }
+    }
+
+    private static async Task TestNonAsciiPathGuardAndStandaloneMigrationAsync(string sandboxRoot)
+    {
+        // 1. HasNonAsciiPath 判定边界
+        Assert(StandaloneClientService.HasNonAsciiPath(@"E:\大盗扎-win版-v18.3\BazaarHub\GameClient"), "应识别中文目录名");
+        Assert(StandaloneClientService.HasNonAsciiPath(@"C:\Users\张三\Bazaar"), "应识别中文用户名路径");
+        Assert(StandaloneClientService.HasNonAsciiPath(@"D:\Bazaar（测试）\Client"), "应识别全角标点符号");
+        Assert(!StandaloneClientService.HasNonAsciiPath(@"D:\DadaozhaClient"), "纯英文路径应返回 false");
+        Assert(!StandaloneClientService.HasNonAsciiPath(@"C:\Program Files (x86)\Steam\steamapps\common\The Bazaar"), "标准 Steam 英文路径应返回 false");
+        Assert(!StandaloneClientService.HasNonAsciiPath(null) && !StandaloneClientService.HasNonAsciiPath(""), "空路径应返回 false");
+
+        // 2. ResolveSafeStandaloneDirectory / ResolveDefaultStandaloneDirectory：
+        //    纯英文 Hub 目录保留 <HubDir>\GameClient；含中文 Hub 目录自动回落纯英文安全目录
+        string pureAsciiHub = Path.Combine(sandboxRoot, "PureAsciiPkg", "BazaarHub");
+        string chineseHub = Path.Combine(sandboxRoot, "大盗扎-win版-v18.3", "BazaarHub");
+
+        string resolvedAscii = StandaloneClientService.ResolveSafeStandaloneDirectory(pureAsciiHub);
+        Assert(string.Equals(resolvedAscii, Path.Combine(pureAsciiHub, StandaloneClientService.DefaultFolderName), StringComparison.OrdinalIgnoreCase),
+            $"纯英文 Hub 目录应默认放 <HubDir>\\GameClient，实际：{resolvedAscii}");
+        Assert(!StandaloneClientService.HasNonAsciiPath(resolvedAscii), "纯英文 Hub 默认目录必须不含非英文字符");
+
+        string resolvedFromChinese = StandaloneClientService.ResolveDefaultStandaloneDirectory(chineseHub);
+        Assert(!StandaloneClientService.HasNonAsciiPath(resolvedFromChinese),
+            $"中文 Hub 路径回落目录必须为纯英文路径，实际：{resolvedFromChinese}");
+        Assert(!resolvedFromChinese.StartsWith(chineseHub, StringComparison.OrdinalIgnoreCase),
+            $"绝不可再往中文 Hub 目录内建独立端，实际：{resolvedFromChinese}");
+        Assert(resolvedFromChinese.EndsWith(StandaloneClientService.SafeFallbackFolderName, StringComparison.OrdinalIgnoreCase),
+            $"中文 Hub 回落目录应以 {StandaloneClientService.SafeFallbackFolderName} 结尾，实际：{resolvedFromChinese}");
+
+        // 回落链无写权时自动顺延至下一个可写纯英文候选（如跳过主盘根目录落到 C:\Users\Public\DadaozhaClient）
+        string fallbackChainPicked = StandaloneClientService.ResolveSafeStandaloneDirectoryForTest(
+            chineseHub,
+            cand => cand.Contains("Public", StringComparison.OrdinalIgnoreCase)
+                 || cand.Contains("ProgramData", StringComparison.OrdinalIgnoreCase));
+        Assert(!StandaloneClientService.HasNonAsciiPath(fallbackChainPicked)
+            && (fallbackChainPicked.Contains("Public", StringComparison.OrdinalIgnoreCase)
+                || fallbackChainPicked.Contains("ProgramData", StringComparison.OrdinalIgnoreCase)),
+            $"前序盘符无写权时应顺延至公共纯英文目录，实际：{fallbackChainPicked}");
+
+        // 3. CloneOrSyncFromOfficialAsync 与 ImportFromBasePackZipAsync 硬拦截中文目标路径，且报错文案零黑话
+        string caseRoot = Path.Combine(sandboxRoot, "case31_non_ascii_migration");
+        string fakeSteam = Path.Combine(caseRoot, "SteamLibrary", "steamapps", "common", "The Bazaar");
+        Directory.CreateDirectory(Path.Combine(fakeSteam, "TheBazaar_Data", "Managed"));
+        File.WriteAllText(Path.Combine(fakeSteam, "TheBazaar.exe"), "EXE_V1", Utf8NoBom);
+        File.WriteAllText(Path.Combine(fakeSteam, "TheBazaar_Data", "Managed", "Assembly-CSharp.dll"), "ASM_V1", Utf8NoBom);
+
+        string chineseTargetClone = Path.Combine(caseRoot, "大盗扎-win版-v18.3", "GameClient");
+        var svc = new StandaloneClientService();
+        var rejectedClone = await svc.CloneOrSyncFromOfficialAsync(fakeSteam, chineseTargetClone);
+        Assert(!rejectedClone.Success && !Directory.Exists(chineseTargetClone),
+            "克隆到中文目标路径必须被硬拦截且不得创建目录");
+        Assert(rejectedClone.Message.Contains("中文", StringComparison.Ordinal)
+            && !rejectedClone.Message.Contains("ASCII", StringComparison.OrdinalIgnoreCase)
+            && !rejectedClone.Message.Contains("Harmony", StringComparison.OrdinalIgnoreCase)
+            && !rejectedClone.Message.Contains("BepInEx", StringComparison.OrdinalIgnoreCase),
+            $"中文路径拦截提示应为通俗人话且不含内部黑话，实际：{rejectedClone.Message}");
+
+        string zipPath = Path.Combine(caseRoot, "base_pack.zip");
+        using (var za = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            void AddZipEntry(string name, string content)
+            {
+                var entry = za.CreateEntry(name);
+                using var sw = new StreamWriter(entry.Open(), Utf8NoBom);
+                sw.Write(content);
+            }
+            AddZipEntry("TheBazaar.exe", "ZIP_EXE");
+            AddZipEntry("TheBazaar_Data/Managed/Assembly-CSharp.dll", "ZIP_ASM");
+        }
+        string chineseTargetZip = Path.Combine(caseRoot, "中文目录", "ZipClient");
+        var rejectedZip = await svc.ImportFromBasePackZipAsync(zipPath, chineseTargetZip);
+        Assert(!rejectedZip.Success && !Directory.Exists(chineseTargetZip),
+            "解压独立包到中文目标路径必须被硬拦截且不得创建目录");
+        Assert(rejectedZip.Message.Contains("中文", StringComparison.Ordinal)
+            && !rejectedZip.Message.Contains("ASCII", StringComparison.OrdinalIgnoreCase),
+            $"压缩包中文路径拦截提示应为通俗人话，实际：{rejectedZip.Message}");
+
+        // 4. 构造踩坑在中文路径的老独立客户端，验证 GameInstallInfo.HasNonAsciiPath 与 MigrateStandaloneToSafePathAsync
+        string oldChineseDir = Path.Combine(caseRoot, "大盗扎-win版-v18.3", "BazaarHub", "GameClient");
+        Directory.CreateDirectory(Path.Combine(oldChineseDir, "TheBazaar_Data", "Managed"));
+        Directory.CreateDirectory(Path.Combine(oldChineseDir, "MonoBleedingEdge"));
+        Directory.CreateDirectory(Path.Combine(oldChineseDir, "BepInEx", "config"));
+        Directory.CreateDirectory(Path.Combine(oldChineseDir, "BepInEx", "mods", "my_visual_skin"));
+        Directory.CreateDirectory(Path.Combine(oldChineseDir, "BepInEx", "plugins"));
+        File.WriteAllText(Path.Combine(oldChineseDir, "TheBazaar.exe"), "OLD_EXE", Utf8NoBom);
+        File.WriteAllText(Path.Combine(oldChineseDir, "UnityPlayer.dll"), "OLD_UNITY", Utf8NoBom);
+        File.WriteAllText(Path.Combine(oldChineseDir, "TheBazaar_Data", "Managed", "Assembly-CSharp.dll"), "OLD_ASM", Utf8NoBom);
+        File.WriteAllText(Path.Combine(oldChineseDir, "MonoBleedingEdge", "mono.dll"), "OLD_MONO", Utf8NoBom);
+        File.WriteAllText(Path.Combine(oldChineseDir, "steam_appid.txt"), "1617400", Utf8NoBom);
+        File.WriteAllText(Path.Combine(oldChineseDir, LauncherConstants.PlayerNameFileName), "迁移老玩家_888", Utf8NoBom);
+        File.WriteAllText(Path.Combine(oldChineseDir, LauncherConstants.LauncherCfgRelativePath),
+            "[General]\nEnabled = true\nBypassSteam = true\nCustomFlag = keep_after_migration\n", Utf8NoBom);
+        File.WriteAllText(Path.Combine(oldChineseDir, "BepInEx", "mods", "my_visual_skin", "mod.json"),
+            "{\"id\":\"my_visual_skin\",\"name\":\"自定义换肤\"}", Utf8NoBom);
+        File.WriteAllText(Path.Combine(oldChineseDir, StandaloneClientService.ManifestFileName),
+            JsonSerializer.Serialize(new StandaloneClientManifest
+            {
+                Isolated = true,
+                SourceKind = "steam_clone",
+                SyncedFromDirectory = fakeSteam
+            }), Utf8NoBom);
+
+        var locator = new GameLocatorService();
+        GameInstallInfo oldInfo = locator.InspectGameDirectory(oldChineseDir, "自检");
+        Assert(oldInfo.IsValidGameInstall && oldInfo.IsIsolatedStandalone && oldInfo.HasNonAsciiPath,
+            "GameInstallInfo 必须准确识别中文旧独立客户端 HasNonAsciiPath=true");
+
+        // 迁移目标仍含中文必须拒绝
+        var rejectedMigrate = await svc.MigrateStandaloneToSafePathAsync(oldChineseDir, Path.Combine(caseRoot, "另一个中文目录"));
+        Assert(!rejectedMigrate.Success, "迁移到另一个中文目录必须被拒绝");
+
+        // 迁移到纯英文目录：保留配置/昵称/本地 Mod、剥离 steam_appid.txt、写入新清单并安全摘除旧目录清单
+        string safeAsciiDir = Path.Combine(caseRoot, "SafeEnglishClient");
+        var migrated = await svc.MigrateStandaloneToSafePathAsync(oldChineseDir, safeAsciiDir);
+        Assert(migrated.Success && migrated.CopiedFiles >= 7,
+            $"迁移到纯英文目录应成功，实际 success={migrated.Success}, copied={migrated.CopiedFiles}, msg={migrated.Message}");
+
+        Assert(File.Exists(Path.Combine(safeAsciiDir, "TheBazaar.exe")), "迁移后新目录缺少 TheBazaar.exe");
+        Assert(File.Exists(Path.Combine(safeAsciiDir, "TheBazaar_Data", "Managed", "Assembly-CSharp.dll")), "迁移后新目录缺少 Assembly-CSharp.dll");
+        Assert(!File.Exists(Path.Combine(safeAsciiDir, "steam_appid.txt")), "迁移后新目录不得保留 steam_appid.txt");
+        Assert(File.ReadAllText(Path.Combine(safeAsciiDir, LauncherConstants.PlayerNameFileName), Encoding.UTF8) == "迁移老玩家_888",
+            "迁移后必须完整保留 player-name.txt 玩家昵称");
+        Assert(File.ReadAllText(Path.Combine(safeAsciiDir, LauncherConstants.LauncherCfgRelativePath), Encoding.UTF8)
+            .Contains("CustomFlag = keep_after_migration", StringComparison.Ordinal),
+            "迁移后必须完整保留 BepInEx\\config 配置");
+        Assert(File.ReadAllText(Path.Combine(safeAsciiDir, "BepInEx", "mods", "my_visual_skin", "mod.json"), Encoding.UTF8)
+            .Contains("my_visual_skin", StringComparison.Ordinal),
+            "迁移后必须完整保留本地 Mod");
+        Assert(StandaloneClientService.TryReadManifest(safeAsciiDir, out var newManifest)
+            && newManifest != null && newManifest.Isolated
+            && string.Equals(newManifest.SyncedFromDirectory, fakeSteam, StringComparison.OrdinalIgnoreCase),
+            "迁移后新目录必须写入有效独立客户端清单并继承原官方来源路径");
+
+        Assert(!StandaloneClientService.TryReadManifest(oldChineseDir, out _)
+            && !File.Exists(Path.Combine(oldChineseDir, StandaloneClientService.ManifestFileName)),
+            "迁移完成后必须安全移除/改名旧中文目录的 dadaozha_client.json，避免被再次误识别");
+
+        GameInstallInfo newInfo = locator.InspectGameDirectory(safeAsciiDir, "自检");
+        Assert(newInfo.IsValidGameInstall && newInfo.IsIsolatedStandalone && !newInfo.HasNonAsciiPath,
+            "迁移后新目录应为纯英文有效独立客户端");
+    }
+
+    private static Task TestGameLocatorPriorityAndSteamSwitchBackAsync(string sandboxRoot)
+    {
+        string caseRoot = Path.Combine(sandboxRoot, "case32_locator_priority");
+        string chineseHub = Path.Combine(caseRoot, "大盗扎-win版-v18.3", "BazaarHub");
+        string chineseStandalone = Path.Combine(chineseHub, StandaloneClientService.DefaultFolderName);
+        string asciiHub = Path.Combine(caseRoot, "PureAsciiHub", "BazaarHub");
+        string asciiStandalone = Path.Combine(asciiHub, StandaloneClientService.DefaultFolderName);
+        string fakeSteam = Path.Combine(caseRoot, "SteamLibrary", "steamapps", "common", "The Bazaar");
+
+        void CreateFakeInstall(string dir, bool isStandalone, bool isSteam)
+        {
+            Directory.CreateDirectory(Path.Combine(dir, "TheBazaar_Data", "Managed"));
+            File.WriteAllText(Path.Combine(dir, "TheBazaar.exe"), "EXE", Utf8NoBom);
+            File.WriteAllText(Path.Combine(dir, "TheBazaar_Data", "Managed", "Assembly-CSharp.dll"), "ASM", Utf8NoBom);
+            if (isStandalone)
+            {
+                File.WriteAllText(Path.Combine(dir, StandaloneClientService.ManifestFileName),
+                    JsonSerializer.Serialize(new StandaloneClientManifest { Isolated = true }), Utf8NoBom);
+            }
+            if (isSteam)
+            {
+                File.WriteAllText(Path.Combine(dir, "steam_appid.txt"), "1617400", Utf8NoBom);
+            }
+        }
+
+        CreateFakeInstall(chineseStandalone, isStandalone: true, isSteam: false);
+        CreateFakeInstall(asciiStandalone, isStandalone: true, isSteam: false);
+        CreateFakeInstall(fakeSteam, isStandalone: false, isSteam: true);
+
+        var locator = new GameLocatorService();
+
+        // 1. 用户切回 Steam 官方目录并保存为 preferredDirectory 后，即使 Hub 同级存在纯英文独立客户端，AutoLocate 必须尊重 preferredDirectory
+        GameInstallInfo? respected = locator.AutoLocate(
+            preferredDirectory: fakeSteam,
+            hubBaseDirectoryOverride: asciiHub,
+            extraOfficialCandidates: new[] { fakeSteam },
+            skipSystemProbe: true);
+        Assert(respected != null
+            && string.Equals(respected.GameDirectory, Path.GetFullPath(fakeSteam).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+            && !respected.IsIsolatedStandalone && respected.IsSteamManagedDirectory,
+            $"AutoLocate(preferred=Steam) 必须优先尊重用户已选 Steam 目录，绝不可拉回独立端，实际：{respected?.GameDirectory}");
+
+        // 2. 未指定 preferredDirectory 且 Hub 位于中文目录（同级存在旧中文 GameClient）时，绝不把中文 GameClient 排在纯英文 Steam 前面
+        GameInstallInfo? avoidChinese = locator.AutoLocate(
+            preferredDirectory: null,
+            hubBaseDirectoryOverride: chineseHub,
+            extraOfficialCandidates: new[] { fakeSteam },
+            skipSystemProbe: true);
+        Assert(avoidChinese != null
+            && string.Equals(avoidChinese.GameDirectory, Path.GetFullPath(fakeSteam).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+            && !avoidChinese.HasNonAsciiPath,
+            $"绝不可把含中文路径的旧 GameClient 排在纯英文 Steam 目录前面，实际：{avoidChinese?.GameDirectory}");
+
+        // 3. 当本机完全没有任何纯英文目录时，最后兜底仍能发现旧中文目录以提示迁移
+        GameInstallInfo? fallbackChinese = locator.AutoLocate(
+            preferredDirectory: null,
+            hubBaseDirectoryOverride: chineseHub,
+            extraOfficialCandidates: null,
+            skipSystemProbe: true);
+        Assert(fallbackChinese != null
+            && string.Equals(fallbackChinese.GameDirectory, Path.GetFullPath(chineseStandalone).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+            && fallbackChinese.HasNonAsciiPath,
+            $"当本机无其他纯英文安装时应兜底定位到旧中文目录以引导迁移，实际：{fallbackChinese?.GameDirectory}");
+
+        // 4. 未指定 preferredDirectory 且 Hub 同级存在纯英文独立客户端时，仍优先选中纯英文独立客户端
+        GameInstallInfo? preferAsciiStandalone = locator.AutoLocate(
+            preferredDirectory: null,
+            hubBaseDirectoryOverride: asciiHub,
+            extraOfficialCandidates: new[] { fakeSteam },
+            skipSystemProbe: true);
+        Assert(preferAsciiStandalone != null
+            && string.Equals(preferAsciiStandalone.GameDirectory, Path.GetFullPath(asciiStandalone).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+            && preferAsciiStandalone.IsIsolatedStandalone && !preferAsciiStandalone.HasNonAsciiPath,
+            $"无偏好路径时应优先命中纯英文独立客户端，实际：{preferAsciiStandalone?.GameDirectory}");
+
+        // 5. LocateOfficialInstall 在当前存在独立端的情况下能准确找回本机 Steam 官方目录
+        GameInstallInfo? officialFound = locator.LocateOfficialInstall(
+            preferredOfficialHint: null,
+            hubBaseDirectoryOverride: asciiHub,
+            extraOfficialCandidates: new[] { fakeSteam },
+            skipSystemProbe: true);
+        Assert(officialFound != null
+            && string.Equals(officialFound.GameDirectory, Path.GetFullPath(fakeSteam).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)
+            && !officialFound.IsIsolatedStandalone,
+            $"LocateOfficialInstall 应找回本机 Steam 官方目录，实际：{officialFound?.GameDirectory}");
+
+        return Task.CompletedTask;
+    }
+
+    private static Task TestDisabledCheckedToggleChipPaintAndSwitchOfficialDpiAsync()
+    {
+        // 1. 4K 200%/250% DPI 零裁切度量（含游戏目录操作行与切回官方目录按钮全宽富余）
+        float[] dpis = { 96f, 120f, 144f, 168f, 192f, 240f };
+        QuickLaunchDpiMetrics? prev = null;
+        foreach (float dpi in dpis)
+        {
+            QuickLaunchDpiMetrics ql = QuickLaunchPage.ComputeDpiMetrics(dpi);
+            if (prev.HasValue)
+            {
+                Assert(ql.GameBtnRowHeight > prev.Value.GameBtnRowHeight, $"GameBtnRowHeight 必须随 DPI({dpi}) 单调增长");
+                Assert(ql.GameStatusMinHeight > prev.Value.GameStatusMinHeight, $"GameStatusMinHeight 必须随 DPI({dpi}) 单调增长");
+            }
+            int bodyLineEst = HubDpiLayout.ScalePx(18, dpi);
+            Assert(ql.GameBtnRowHeight >= bodyLineEst + HubDpiLayout.ScalePx(14, dpi),
+                $"DPI={dpi} 游戏目录按钮行高不足：{ql.GameBtnRowHeight}");
+            prev = ql;
+        }
+
+        var fourKWork = new System.Drawing.Rectangle(0, 0, 3840, 2100);
+        foreach (var (label, dpi, minBtnH) in new[] { ("4K@200%", 192f, 76), ("4K@250%", 240f, 95) })
+        {
+            QuickLaunchDpiMetrics ql = QuickLaunchPage.ComputeDpiMetrics(dpi);
+            HubChromeDpiMetrics ch = MainForm.ComputeChromeDpiMetrics(dpi);
+            DpiClampedWindowMetrics mainM = HubDpiLayout.ComputeWindowMetrics(
+                new System.Drawing.Size(1220, 760),
+                new System.Drawing.Size(960, 600),
+                fourKWork,
+                dpi);
+            Assert(ql.GameBtnRowHeight >= minBtnH, $"{label} GameBtnRowHeight 未按 DPI 缩放：{ql.GameBtnRowHeight} < {minBtnH}");
+
+            int contentW = mainM.WindowSize.Width - ch.SidebarWidth - HubDpiLayout.ScalePx(96, dpi);
+            int gameCardInnerW = (int)(contentW * 0.48) - HubDpiLayout.ScalePx(44, dpi);
+            int minSwitchOfficialBtnW = HubDpiLayout.ScalePx(200, dpi);
+            Assert(gameCardInnerW >= minSwitchOfficialBtnW,
+                $"{label} 游戏目录卡全宽按钮水平空间不足：{gameCardInnerW} < {minSwitchOfficialBtnW}");
+        }
+
+        // 2. STA 线程真实 GDI+ Bitmap 绘制验证 GoldToggleChip(Checked=true, Enabled=false) + QuickLaunchPage 联动
+        Exception? staErr = null;
+        var staThread = new Thread(() =>
+        {
+            try
+            {
+                // 2A. 真实绘制禁用已勾选态与禁用未勾选态到 Bitmap，逐像素验证复选框内存在暗金填充与深色对勾笔画
+                using var host = new Panel
+                {
+                    BackColor = HubTheme.BgCard,
+                    Size = new System.Drawing.Size(220, 44)
+                };
+                using var chip = new GoldToggleChip
+                {
+                    Text = "脱离 Steam 启动依赖",
+                    Location = new System.Drawing.Point(8, 4),
+                    Size = new System.Drawing.Size(200, 36),
+                    Checked = true,
+                    Enabled = false
+                };
+                host.Controls.Add(chip);
+
+                int boxX = chip.Left + HubTheme.Scale(chip, 9);
+                int boxSz = HubTheme.Scale(chip, 14);
+                int boxY = chip.Top + (chip.Height - boxSz) / 2;
+
+                using (var bmpLockedChecked = new System.Drawing.Bitmap(host.Width, host.Height))
+                {
+                    host.DrawToBitmap(bmpLockedChecked, new System.Drawing.Rectangle(0, 0, host.Width, host.Height));
+                    int goldFillPixels = 0;
+                    int checkStrokePixels = 0;
+                    int totalInterior = 0;
+                    for (int y = boxY + 1; y < boxY + boxSz - 1; y++)
+                    {
+                        for (int x = boxX + 1; x < boxX + boxSz - 1; x++)
+                        {
+                            totalInterior++;
+                            System.Drawing.Color px = bmpLockedChecked.GetPixel(x, y);
+                            // 暗金底框像素（HubTheme.GoldDark #9E7A2D 左右，红绿明显高于蓝）
+                            if (px.R >= 100 && px.G >= 75 && px.R > px.B + 35)
+                            {
+                                goldFillPixels++;
+                            }
+                            // 对勾深色笔画像素（HubTheme.TextOnGold #151109 及抗锯齿边缘）
+                            else if (px.R < 95 && px.G < 80 && px.B < 55)
+                            {
+                                checkStrokePixels++;
+                            }
+                        }
+                    }
+
+                    Assert(goldFillPixels >= 25,
+                        $"GoldToggleChip(Checked=true, Enabled=false) 复选框区域必须绘制暗金填充，实际暗金像素={goldFillPixels}/{totalInterior}");
+                    Assert(checkStrokePixels >= 8 && checkStrokePixels < totalInterior / 2,
+                        $"GoldToggleChip(Checked=true, Enabled=false) 复选框区域必须绘制清晰对勾笔画，实际对勾像素={checkStrokePixels}/{totalInterior}");
+                }
+
+                // 禁用未勾选态应保持灰色空框（无暗金填充）
+                chip.Checked = false;
+                chip.Enabled = false;
+                using (var bmpLockedUnchecked = new System.Drawing.Bitmap(host.Width, host.Height))
+                {
+                    host.DrawToBitmap(bmpLockedUnchecked, new System.Drawing.Rectangle(0, 0, host.Width, host.Height));
+                    int uncheckedGoldPixels = 0;
+                    for (int y = boxY + 2; y < boxY + boxSz - 2; y++)
+                    {
+                        for (int x = boxX + 2; x < boxX + boxSz - 2; x++)
+                        {
+                            System.Drawing.Color px = bmpLockedUnchecked.GetPixel(x, y);
+                            if (px.R >= 100 && px.G >= 75 && px.R > px.B + 35)
+                            {
+                                uncheckedGoldPixels++;
+                            }
+                        }
+                    }
+                    Assert(uncheckedGoldPixels == 0,
+                        $"GoldToggleChip(Checked=false, Enabled=false) 应保持灰色空框不含暗金填充，实际={uncheckedGoldPixels}");
+                }
+
+                // 2B. QuickLaunchPage 中文路径警告标黄 + 切回 Steam 官方目录按钮可见性、事件与零裁切尺寸验证
+                using var page = new QuickLaunchPage { Size = new System.Drawing.Size(1020, 760) };
+                page.CreateControl();
+                page.PerformLayout();
+
+                bool switchEventFired = false;
+                page.SwitchToOfficialDirectoryRequested += () => switchEventFired = true;
+
+                var chineseStandaloneInfo = new GameInstallInfo
+                {
+                    GameDirectory = @"E:\大盗扎-win版-v18.3\BazaarHub\GameClient",
+                    Exists = true,
+                    HasGameExecutable = true,
+                    HasManagedDirectory = true,
+                    HasWinhttpProxy = true,
+                    HasDoorstopConfig = true,
+                    HasBepInExCore = true,
+                    HasBazaarLauncherPlugin = true,
+                    HasBazaarModSdk = true,
+                    IsIsolatedStandalone = true,
+                    SourceHint = "独立分轨客户端"
+                };
+                page.SetGameInstallInfo(chineseStandaloneInfo);
+                page.PerformLayout();
+
+                Label? statusLabel = FindControlRecursive<Label>(page, l => l.Text.Contains("中文或特殊字符", StringComparison.Ordinal));
+                Assert(statusLabel != null && statusLabel.ForeColor == HubTheme.StatusYellow,
+                    "QuickLaunchPage 检测到含中文路径时状态栏必须标黄并给出通俗提醒");
+                Assert(!statusLabel!.Text.Contains("ASCII", StringComparison.OrdinalIgnoreCase)
+                    && !statusLabel.Text.Contains("Harmony", StringComparison.OrdinalIgnoreCase)
+                    && !statusLabel.Text.Contains("BepInEx", StringComparison.OrdinalIgnoreCase),
+                    $"QuickLaunchPage 中文路径提醒严禁出现内部黑话：{statusLabel.Text}");
+
+                GoldButton? migrateBtn = FindControlRecursive<GoldButton>(page, b => b.Text == "一键迁到英文目录");
+                Assert(migrateBtn != null, "中文独立客户端状态下独立端按钮应切换为「一键迁到英文目录」");
+
+                GoldButton? switchBtn = FindControlRecursive<GoldButton>(page, b => b.Text.Contains("切回", StringComparison.Ordinal));
+                Assert(switchBtn != null && switchBtn.Visible,
+                    "当前处于独立客户端状态时，必须显示「切回 Steam 官方目录」按钮");
+                System.Drawing.Size switchPref = switchBtn!.GetPreferredSize(System.Drawing.Size.Empty);
+                Assert(switchBtn.Width >= switchPref.Width && switchBtn.Height >= switchPref.Height,
+                    $"「切回 Steam 官方目录」按钮尺寸不得小于优选尺寸以防裁切：actual={switchBtn.Size}, pref={switchPref}");
+
+                switchBtn.PerformClick();
+                Assert(switchEventFired, "点击「切回 Steam 官方目录」按钮应触发 SwitchToOfficialDirectoryRequested 事件");
+
+                // 切回纯英文 Steam 目录后，切回官方目录按钮自动隐藏，状态恢复正常绿字
+                var pureSteamInfo = new GameInstallInfo
+                {
+                    GameDirectory = @"D:\SteamLibrary\steamapps\common\The Bazaar",
+                    Exists = true,
+                    HasGameExecutable = true,
+                    HasManagedDirectory = true,
+                    HasWinhttpProxy = true,
+                    HasDoorstopConfig = true,
+                    HasBepInExCore = true,
+                    HasBazaarLauncherPlugin = true,
+                    HasBazaarModSdk = true,
+                    IsIsolatedStandalone = false,
+                    IsSteamManagedDirectory = true,
+                    SourceHint = "Steam 官方目录"
+                };
+                page.SetGameInstallInfo(pureSteamInfo);
+                Assert(!switchBtn.Visible, "切回 Steam 官方目录后应自动隐藏「切回 Steam 官方目录」按钮");
+            }
+            catch (Exception ex)
+            {
+                staErr = ex;
+            }
+        });
+        staThread.SetApartmentState(ApartmentState.STA);
+        staThread.Start();
+        staThread.Join();
+        if (staErr != null)
+        {
+            throw staErr;
+        }
+
+        return Task.CompletedTask;
     }
 
     private static T? FindControlRecursive<T>(Control root, Func<T, bool> predicate) where T : Control

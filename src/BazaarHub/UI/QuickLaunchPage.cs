@@ -76,6 +76,7 @@ public sealed class QuickLaunchPage : UserControl
     private readonly GoldButton _btnOpenGame;
     private readonly GoldButton _btnDecoupleStandalone;
     private readonly GoldButton _btnImportBasePack;
+    private readonly GoldButton _btnSwitchOfficial;
 
     private readonly GoldTextBox _txtPlayerName;
     private readonly GoldToggleChip _chkAutoSync;
@@ -110,6 +111,7 @@ public sealed class QuickLaunchPage : UserControl
     public event Action? OpenGameDirRequested;
     public event Action? DecoupleOrSyncStandaloneRequested;
     public event Action? ImportStandaloneZipRequested;
+    public event Action? SwitchToOfficialDirectoryRequested;
     public event Action<ServerMode>? ServerModeChanged;
     public event Action? ProbeRefreshRequested;
     public event Action? SavePlayerAndConfigRequested;
@@ -582,7 +584,7 @@ public sealed class QuickLaunchPage : UserControl
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
-            RowCount = 5,
+            RowCount = 6,
             BackColor = Color.Transparent,
             Margin = new Padding(0)
         };
@@ -590,6 +592,7 @@ public sealed class QuickLaunchPage : UserControl
         gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         gameLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         gameLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
@@ -733,6 +736,19 @@ public sealed class QuickLaunchPage : UserControl
         standaloneBtnRow.Controls.Add(_btnDecoupleStandalone, 0, 0);
         standaloneBtnRow.Controls.Add(_btnImportBasePack, 1, 0);
         gameLayout.Controls.Add(standaloneBtnRow, 0, 4);
+
+        _btnSwitchOfficial = new GoldButton
+        {
+            Text = "切回 Steam 官方目录",
+            Variant = GoldButtonVariant.SubtleDark,
+            Icon = HubIconKind.Official,
+            Dock = DockStyle.Top,
+            LogicalMinHeight = 36,
+            Visible = false,
+            Margin = new Padding(0, 6, 0, 0)
+        };
+        _btnSwitchOfficial.Click += (_, _) => SwitchToOfficialDirectoryRequested?.Invoke();
+        gameLayout.Controls.Add(_btnSwitchOfficial, 0, 5);
         gameCard.Controls.Add(gameLayout);
 
         // 3B. 右卡：玩家身份与启动选项
@@ -1160,6 +1176,7 @@ public sealed class QuickLaunchPage : UserControl
             _lblGameStatus.MinimumSize = new Size(0, m.GameStatusMinHeight);
             ApplyRowButtonHeight(m.GameBtnRowHeight, _btnAutoLocate, _btnBrowseGame, _btnOpenGame);
             ApplyRowButtonHeight(m.GameBtnRowHeight, _btnDecoupleStandalone, _btnImportBasePack);
+            ApplyRowButtonHeight(m.GameBtnRowHeight, _btnSwitchOfficial);
 
             // 3. 2×2 胶囊开关
             foreach (GoldToggleChip chip in new[] { _chkAutoSync, _chkAcceptServerMods, _chkBypassSteam, _chkUnlockAll })
@@ -1310,10 +1327,28 @@ public sealed class QuickLaunchPage : UserControl
             _pillGameBadge.SetState(PillTone.Amber, "未定位", showDot: true);
             _pillPtrHint.SetState(PillTone.Amber, "建议创建独立客户端", showDot: false, icon: HubIconKind.Shield);
             _btnDecoupleStandalone.Text = "创建独立客户端";
+            _btnDecoupleStandalone.Variant = GoldButtonVariant.OutlineGold;
+            _btnSwitchOfficial.Visible = false;
             return;
         }
 
         _txtGameDir.Text = info.GameDirectory;
+        _btnSwitchOfficial.Visible = info.IsIsolatedStandalone
+            || (info.IsValidGameInstall && info.HasNonAsciiPath && !info.IsSteamManagedDirectory);
+        _btnSwitchOfficial.Variant = info.HasNonAsciiPath ? GoldButtonVariant.OutlineGold : GoldButtonVariant.SubtleDark;
+
+        if (info.IsValidGameInstall && info.HasNonAsciiPath)
+        {
+            _lblGameStatus.Text = "当前目录路径包含中文或特殊字符，可能导致无法进游戏，请迁到英文目录或切回 Steam。";
+            _lblGameStatus.ForeColor = HubTheme.StatusYellow;
+            _pillGameBadge.SetState(PillTone.Amber, "路径含中文", showDot: true);
+            _pillPtrHint.SetState(PillTone.Amber, "路径含中文 · 需迁英文目录", showDot: false, icon: HubIconKind.Warning);
+            _btnDecoupleStandalone.Text = info.IsIsolatedStandalone ? "一键迁到英文目录" : "创建英文独立端";
+            _btnDecoupleStandalone.Variant = GoldButtonVariant.PrimaryGold;
+            return;
+        }
+
+        _btnDecoupleStandalone.Variant = GoldButtonVariant.OutlineGold;
         _lblGameStatus.Text = $"{info.BuildSummaryText()}（来源：{info.SourceHint}）";
 
         if (info.IsIsolatedStandalone)

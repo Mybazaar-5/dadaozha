@@ -675,19 +675,31 @@ public sealed class V12HardeningMechanicsTests
         Assert.Null(sellOut.Error);
         Assert.DoesNotContain(thievesGuildId, run.ExclusionSet);
 
-        // 退出 Hour 1 遭遇推进到 Day 2 Hour 2：Thieves Guild 虽为 Legendary 仍必须豁免 Silver 天数上限并高优先入棚
+        // BUG-D8ME：退出 Hour 1 遭遇推进到 Day 2 Hour 2 后，Thieves Guild 严禁在卖出当天常规小时提前刷出（必须次日开局触发）
         if (run.State == ERunState.Encounter)
             Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
         Assert.Equal(2u, run.Day);
         Assert.Equal(2u, run.Hour);
         Assert.Equal(ERunState.Choice, run.State);
-        var guildCard = run.SelectionSet
-            .Select(id => run.Cards[id])
-            .FirstOrDefault(c => string.Equals(c.TemplateId.ToString(), thievesGuildId, StringComparison.OrdinalIgnoreCase));
-        Assert.NotNull(guildCard);
+        Assert.DoesNotContain(
+            run.SelectionSet,
+            id => string.Equals(run.Cards[id].TemplateId.ToString(), thievesGuildId, StringComparison.OrdinalIgnoreCase));
 
-        // 进入 Thieves Guild -> 自身 TTriggerOnCardSelected 将其重新加入 ExclusionSet 并记入当日已访问
-        Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(guildCard!.InstanceId) }).Error);
+        // 注入 Thieves Guild 验证直接进入与 0 耗时退出语义（自身 TTriggerOnCardSelected 将其重新加入 ExclusionSet 并记入当日已访问）
+        var tgTpl = fx.Pool.Get(thievesGuildId)!;
+        var guildCard = new RunState.CardEntry
+        {
+            InstanceId = "enc_tg_hardening_1",
+            TemplateId = Guid.Parse(thievesGuildId),
+            Type = ECardType.EventEncounter,
+            Size = ECardSize.Medium,
+            Tier = ETier.Legendary,
+        };
+        RunState.PopulateMetaFromTemplate(guildCard, tgTpl, fx.Repo.GetCard(thievesGuildId));
+        run.Cards[guildCard.InstanceId] = guildCard;
+        run.SelectionSet.Add(guildCard.InstanceId);
+
+        Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(guildCard.InstanceId) }).Error);
         Assert.Equal(ERunState.Encounter, run.State);
         Assert.Contains(thievesGuildId, run.ExclusionSet);
         Assert.Contains(thievesGuildId, run.VisitedDayEncounterIds);
@@ -726,8 +738,8 @@ public sealed class V12HardeningMechanicsTests
             run.SelectionSet,
             id => string.Equals(run.Cards[id].TemplateId.ToString(), thievesGuildId, StringComparison.OrdinalIgnoreCase));
 
-        // 跳到 Day 2 Hour 4（避开 Hour 3 固定野怪小时），用第二枚徽章再次解锁（并清除当日去重标记），
-        // 进 Gather Intel 并在退场前设为恰好升级，验证升完级仍停在 Day 2 Hour 5
+        // 跳到 Day 2 Hour 4（避开 Hour 3 固定野怪小时），用第二枚徽章再次解锁（确认卖出当日 Hour 5 仍 0 提前刷出），
+        // 再注入进入 Gather Intel 并在退场前设为恰好升级，验证升完级仍停在 Day 2 Hour 5
         run.PendingLevelUps = 0;
         Assert.Null(engine.Handle(new CheatCommand { Args = new List<string> { "hour", "4" } }).Error);
         Assert.Null(engine.Handle(new CheatCommand { Args = new List<string> { "deal" } }).Error);
@@ -756,10 +768,22 @@ public sealed class V12HardeningMechanicsTests
         Assert.Equal(2u, run.Day);
         Assert.Equal(5u, run.Hour);
         Assert.Equal(ERunState.Choice, run.State);
+        Assert.DoesNotContain(
+            run.SelectionSet,
+            id => string.Equals(run.Cards[id].TemplateId.ToString(), thievesGuildId, StringComparison.OrdinalIgnoreCase));
 
-        var guildCard2 = run.SelectionSet
-            .Select(id => run.Cards[id])
-            .First(c => string.Equals(c.TemplateId.ToString(), thievesGuildId, StringComparison.OrdinalIgnoreCase));
+        var guildCard2 = new RunState.CardEntry
+        {
+            InstanceId = "enc_tg_hardening_2",
+            TemplateId = Guid.Parse(thievesGuildId),
+            Type = ECardType.EventEncounter,
+            Size = ECardSize.Medium,
+            Tier = ETier.Legendary,
+        };
+        RunState.PopulateMetaFromTemplate(guildCard2, tgTpl, fx.Repo.GetCard(thievesGuildId));
+        run.Cards[guildCard2.InstanceId] = guildCard2;
+        run.SelectionSet.Add(guildCard2.InstanceId);
+
         int incBefore = run.PlayerAttributes[EPlayerAttributeType.Income];
         int presBefore = run.PlayerAttributes[EPlayerAttributeType.Prestige];
         Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(guildCard2.InstanceId) }).Error);

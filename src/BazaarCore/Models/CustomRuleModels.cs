@@ -2121,8 +2121,65 @@ public sealed class HextechActiveSummary
     public int PeriodicAllItemsChargeMs { get; init; }
     public int PeriodicChargeIntervalMs { get; init; }
     public double ScoreMultiplierDelta { get; init; }
+    public bool HasQuestMaster { get; init; }
+    public bool HasBulkWholesale { get; init; }
+    public double BulkWholesaleChance { get; init; }
+    public int BulkWholesaleDailyLimit { get; init; }
     public IReadOnlySet<string> ActiveIds { get; init; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     public bool Has(string augmentId) => !string.IsNullOrWhiteSpace(augmentId) && ActiveIds.Contains(augmentId);
+}
+
+/// <summary>
+/// 黄金海克斯「速成宗师（hex_g_quest_master）」任务目标计算与持有判定唯一权威入口。
+/// </summary>
+public static class HextechQuestHelper
+{
+    public const string QuestMasterId = HextechAugmentCatalog.QuestMasterId;
+
+    /// <summary>
+    /// 计算有效任务目标进度：持有「速成宗师」时将原始需求减半（向下取整，最低为 1）；未持有时保持原目标（最低为 1）。
+    /// </summary>
+    public static int GetEffectiveQuestTarget(int baseTarget, bool hasQuestMaster)
+    {
+        int normalized = Math.Max(1, baseTarget);
+        return hasQuestMaster ? Math.Max(1, normalized / 2) : normalized;
+    }
+
+    /// <summary>
+    /// 计算有效任务目标进度（double 重载）：持有「速成宗师」时减半向下取整且最低为 1。
+    /// </summary>
+    public static double GetEffectiveQuestTarget(double baseTarget, bool hasQuestMaster)
+    {
+        double normalized = (!double.IsFinite(baseTarget) || baseTarget <= 1.0) ? 1.0 : baseTarget;
+        return hasQuestMaster ? Math.Max(1.0, Math.Floor(normalized / 2.0)) : normalized;
+    }
+
+    /// <summary>判定「速成宗师」是否适用于指定卡牌（己方所有物品任务，兼容未显式填写 Type 的测试模板）。</summary>
+    public static bool AppliesToCard(Runtime.CardInstance? card)
+        => card?.Template != null
+           && (string.IsNullOrEmpty(card.Template.Type)
+               || string.Equals(card.Template.Type, "Item", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>判定给定海克斯 ID 列表中是否包含「速成宗师（hex_g_quest_master）」。</summary>
+    public static bool HasQuestMaster(IEnumerable<string>? activeHextechIds)
+    {
+        if (activeHextechIds == null) return false;
+        foreach (string? rawId in activeHextechIds)
+        {
+            if (string.IsNullOrWhiteSpace(rawId)) continue;
+            string trimmed = rawId.Trim();
+            if (string.Equals(trimmed, QuestMasterId, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(trimmed, out string parsed)
+                && string.Equals(parsed, QuestMasterId, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>判定指定玩家侧是否持有「速成宗师」（仅查该玩家自身 ActiveHextechIds 与虚拟海克斯技能，绝不串扰敌方）。</summary>
+    public static bool HasQuestMaster(Runtime.PlayerState? player)
+        => player != null && player.HasActiveHextech(QuestMasterId);
 }
 
 /// <summary>
@@ -2132,6 +2189,12 @@ public static class HextechAugmentCatalog
 {
     public const string VisualBindingPrefix = "sys_hextech:";
     public const string VisualModId = "sys_hextech";
+    public const string QuestMasterId = "hex_g_quest_master";
+    public const string BulkWholesaleId = "hex_p_bulk_wholesale";
+    /// <summary>棱彩海克斯「大宗批发（hex_p_bulk_wholesale）」单次商店购卡触发概率（35%）。</summary>
+    public const double BulkWholesaleChance = 0.35;
+    /// <summary>棱彩海克斯「大宗批发（hex_p_bulk_wholesale）」每日触发次数上限（2 次）。</summary>
+    public const int BulkWholesaleDailyLimit = 2;
 
     /// <summary>RFC 4122 UUIDv5 命名空间（专用于大盗扎纯虚拟海克斯模板 GUID，与 GameData.db 零碰撞）。</summary>
     private static readonly Guid VirtualGuidNamespace = new("7c9e6679-7425-40de-944b-e07fc1f90ae7");
@@ -3145,6 +3208,9 @@ public static class HextechAugmentCatalog
             ? Math.Min(selfPeriodicChargeInterval, symPeriodicChargeInterval)
             : (selfPeriodicChargeInterval > 0 ? selfPeriodicChargeInterval : symPeriodicChargeInterval);
 
+        bool hasQuestMaster = seen.Contains(QuestMasterId);
+        bool hasBulkWholesale = seen.Contains(BulkWholesaleId);
+
         return new HextechActiveSummary
         {
             ShopPriceMultiplier = Math.Clamp(shopPriceMult, 0.25, 2.0),
@@ -3179,8 +3245,52 @@ public static class HextechAugmentCatalog
             PeriodicAllItemsChargeMs = combinedChargeMs,
             PeriodicChargeIntervalMs = combinedChargeInterval,
             ScoreMultiplierDelta = Math.Round(scoreDelta, 2),
+            HasQuestMaster = hasQuestMaster,
+            HasBulkWholesale = hasBulkWholesale,
+            BulkWholesaleChance = hasBulkWholesale ? BulkWholesaleChance : 0.0,
+            BulkWholesaleDailyLimit = hasBulkWholesale ? BulkWholesaleDailyLimit : 0,
             ActiveIds = seen
         };
+    }
+
+    /// <summary>
+    /// 判定当前商店购卡是否满足「大宗批发（hex_p_bulk_wholesale）」的触发前置条件：
+    /// 持有该海克斯、当日已触发次数严格小于 <see cref="BulkWholesaleDailyLimit"/>、且背包存在足够空间（满包不触发且不扣次）。
+    /// </summary>
+    public static bool CanTriggerBulkWholesale(
+        IEnumerable<string>? activeHextechIds,
+        int triggeredTodayCount,
+        bool hasStashSpace)
+    {
+        if (!hasStashSpace || triggeredTodayCount >= BulkWholesaleDailyLimit || activeHextechIds == null)
+            return false;
+        foreach (string? rawId in activeHextechIds)
+        {
+            if (string.IsNullOrWhiteSpace(rawId)) continue;
+            string trimmed = rawId.Trim();
+            if (string.Equals(trimmed, BulkWholesaleId, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (TryParseAugmentIdFromCustomCardId(trimmed, out string parsed)
+                && string.Equals(parsed, BulkWholesaleId, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 在满足前置条件时按 <see cref="BulkWholesaleChance"/>（35%）掷骰判定「大宗批发」本次是否触发。
+    /// 满包或已达每日上限时直接返回 false 且绝不消费随机数或扣减次数。
+    /// </summary>
+    public static bool TryRollBulkWholesaleTrigger(
+        IEnumerable<string>? activeHextechIds,
+        int triggeredTodayCount,
+        bool hasStashSpace,
+        Random rng)
+    {
+        ArgumentNullException.ThrowIfNull(rng);
+        if (!CanTriggerBulkWholesale(activeHextechIds, triggeredTodayCount, hasStashSpace))
+            return false;
+        return rng.NextDouble() < BulkWholesaleChance;
     }
 
     /// <summary>计算当前对局允许的单件物品最大非 Tiny 附魔槽数（基础 1；启用万物附魔时取 AllEnchantedMaxSlots [1..5]（默认 2），再叠加棱彩军械库等海克斯加槽，封顶 HardMaxEnchantmentSlots）。</summary>

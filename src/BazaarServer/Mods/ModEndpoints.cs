@@ -271,7 +271,7 @@ public static class ModEndpoints
         });
 
         // 4. 当前活跃对局实例级视觉绑定查询（P0-26：支持 ?watchCode= / ?runId= / ?accountId= 或按账号自动定位，附 X-Visual-Bindings-Rev / X-Mod-Set-Hash 响应头）
-        app.MapGet("/api/mods/active-bindings", (
+        app.MapGet("/api/mods/active-bindings", async (
             HttpContext ctx,
             AccountStore accounts,
             SessionStore sessions,
@@ -281,10 +281,10 @@ public static class ModEndpoints
             string? watchCodeQuery = ctx.Request.Query["watchCode"].FirstOrDefault();
             string? runIdQuery = ctx.Request.Query["runId"].FirstOrDefault();
             string? accountIdQuery = ctx.Request.Query["accountId"].FirstOrDefault();
-            return BuildActiveBindingsResponse(ctx, watchCodeQuery, runIdQuery, accountIdQuery, accounts, sessions, lobbies, modHost);
+            return await BuildActiveBindingsResponseAsync(ctx, watchCodeQuery, runIdQuery, accountIdQuery, accounts, sessions, lobbies, modHost);
         });
 
-        app.MapGet("/api/runs/{runId}/visual-bindings", (
+        app.MapGet("/api/runs/{runId}/visual-bindings", async (
             HttpContext ctx,
             string runId,
             AccountStore accounts,
@@ -292,7 +292,7 @@ public static class ModEndpoints
             ServerModHost modHost) =>
         {
             var lobbies = ctx.RequestServices.GetService<LobbyStore>();
-            return BuildActiveBindingsResponse(ctx, null, runId, null, accounts, sessions, lobbies, modHost);
+            return await BuildActiveBindingsResponseAsync(ctx, null, runId, null, accounts, sessions, lobbies, modHost);
         });
 
         // 5. 热重载全部 Mod 与外挂中文词典（P0-36：全服统一 AdminAccessGuard 鉴权）
@@ -518,9 +518,22 @@ public static class ModEndpoints
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             var activeRun = TryFindActiveNonTerminalRun(accountId, sessions);
-            var lockedOverrides = activeRun?.CustomRules?.HistoricalCardOverrides != null
-                ? new Dictionary<string, string>(activeRun.CustomRules.HistoricalCardOverrides, StringComparer.OrdinalIgnoreCase)
-                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string> lockedOverrides;
+            bool isSandboxRun = false;
+            if (activeRun != null)
+            {
+                lock (activeRun.SyncRoot)
+                {
+                    lockedOverrides = activeRun.CustomRules?.HistoricalCardOverrides != null
+                        ? new Dictionary<string, string>(activeRun.CustomRules.HistoricalCardOverrides, StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    isSandboxRun = activeRun.IsSandboxRun;
+                }
+            }
+            else
+            {
+                lockedOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
 
             return Results.Json(new
             {
@@ -529,7 +542,7 @@ public static class ModEndpoints
                 presetId = rules.HistoricalPresetId,
                 enabledCount = overrides.Count,
                 activeRunLockedOverrides = lockedOverrides,
-                isSandboxRun = activeRun?.IsSandboxRun ?? false,
+                isSandboxRun,
             }, JsonOpts);
         });
 
@@ -817,7 +830,40 @@ public static class ModEndpoints
         return false;
     }
 
+    private static Session? ResolveSessionForHandle(SessionRegistry.Handle? handle, SessionStore? sessions)
+    {
+        if (handle == null || sessions == null) return null;
+        if (!string.IsNullOrWhiteSpace(handle.Sid))
+        {
+            var bySid = sessions.Get(handle.Sid);
+            if (bySid != null) return bySid;
+        }
+        string? targetRunId = handle.Run?.RunId;
+        if (!string.IsNullOrWhiteSpace(targetRunId))
+        {
+            foreach (var s in sessions.All)
+            {
+                if (string.Equals(s.RunId, targetRunId, StringComparison.OrdinalIgnoreCase))
+                    return s;
+            }
+        }
+        return null;
+    }
+
     private static IResult BuildActiveBindingsResponse(
+        HttpContext ctx,
+        string? watchCode,
+        string? runId,
+        string? accountId,
+        AccountStore accounts,
+        SessionStore sessions,
+        LobbyStore? lobbies,
+        ServerModHost modHost)
+        => BuildActiveBindingsResponseAsync(ctx, watchCode, runId, accountId, accounts, sessions, lobbies, modHost)
+            .GetAwaiter()
+            .GetResult();
+
+    private static async Task<IResult> BuildActiveBindingsResponseAsync(
         HttpContext ctx,
         string? watchCode,
         string? runId,
@@ -949,32 +995,147 @@ public static class ModEndpoints
             }
         }
 
-        var run = handle?.Run;
-        var modView = run != null ? modHost.ResolveReadOnlyModView(RunContentSelection.FromRules(run.CustomRules)) : default;
-        int revision = (run?.VisualBindingsRevision ?? 0) + (run != null ? modView.TransientRevision : 0);
-        string effectiveModSetHash = run != null
-            ? modView.EffectiveModSetHash
-            : modHost.ModSetHash;
-        string resolvedModHash = !string.IsNullOrEmpty(effectiveModSetHash) ? effectiveModSetHash : modHost.ModSetHash;
+        // BUG-4TA5 并发 500 根治：严格遵循全服 Session.Gate + RunState.SyncRoot 双层并发纪律（严禁嵌套 ServerModHost._gate），
+        // 彻底根除并发 /commands 修改 run.Cards / DynamicStepTextOverrides / ActiveStageEffects / BlindBoxInstanceIds 时触发 Collection was modified。
+        var session = ResolveSessionForHandle(handle, sessions);
+        bool enteredGate = false;
+        if (session != null)
+        {
+            try
+            {
+                enteredGate = await session.Gate.WaitAsync(TimeSpan.FromSeconds(5), ctx.RequestAborted).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return Results.Empty;
+            }
+            catch (ObjectDisposedException)
+            {
+                enteredGate = false;
+            }
+            if (!enteredGate && !ctx.RequestAborted.IsCancellationRequested)
+            {
+                ctx.Response.Headers["Retry-After"] = "1";
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "SESSION_BUSY",
+                    error = "当前对局正在处理中，请稍后重试",
+                }, JsonOpts, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+        }
 
-        // Wave 4A #8：为 /api/mods/active-bindings 生成基于 RunId + VisualBindingsRevision + EffectiveModSetHash 的稳定 ETag，
-        // 命中 If-None-Match 时直接 304 Not Modified 早退，避免高频轮询重复构建绑定表与目录。
-        string? gameDataEtag = AttachGameDataEtagHeader(ctx);
-        string etag = ComputeActiveBindingsEtag(run?.RunId, revision, resolvedModHash);
-        ctx.Response.Headers["X-Visual-Bindings-Rev"] = revision.ToString();
-        ctx.Response.Headers["X-Mod-Set-Hash"] = resolvedModHash;
-        ctx.Response.Headers[HeaderNames.ETag] = etag;
-        ctx.Response.Headers[HeaderNames.CacheControl] = "no-cache";
+        string? runIdSnapshot = null;
+        int revision;
+        string resolvedModHash;
+        string? gameDataEtag;
+        Dictionary<string, CustomCardVisualBinding> bindings;
+        IReadOnlyDictionary<string, CustomCardVisualBinding> templateCatalog;
+        int maxEnchantmentSlots = 1;
+        Dictionary<string, MultiEnchantmentSidebandDto> extraEnchantments;
+        List<string> activeStageEffects;
+        string? stageBannerZh = null;
+        List<string> blindBoxInstanceIds;
+        var blindBoxHints = new Dictionary<string, object>(StringComparer.Ordinal);
+        bool handLockedUntilPvp = false;
+        string? handLockedBannerZh = null;
+        int openingLagBurstMs = 0;
 
-        if (IsNotModified(ctx.Request, etag))
-            return Results.StatusCode(StatusCodes.Status304NotModified);
+        try
+        {
+            var run = handle?.Run;
+            int baseVisualRevision = 0;
+            RunContentSelection contentSelection = RunContentSelection.Empty;
+            if (run != null)
+            {
+                lock (run.SyncRoot)
+                {
+                    runIdSnapshot = run.RunId;
+                    baseVisualRevision = run.VisualBindingsRevision;
+                    var rawSelection = RunContentSelection.FromRules(run.CustomRules);
+                    contentSelection = rawSelection.SelectedModIds is { Count: > 0 }
+                        ? rawSelection with { SelectedModIds = rawSelection.SelectedModIds.ToArray() }
+                        : rawSelection;
+                }
+            }
 
-        var bindings = modHost.CollectActiveVisualBindings(run);
-        int maxEnchantmentSlots = run != null
-            ? BazaarCore.Models.HextechAugmentCatalog.ComputeMaxEnchantmentSlots(run.CustomRules, run.ActiveHextechIds)
-            : 1;
-        var extraEnchantments = BuildMultiEnchantmentSideband(run, maxEnchantmentSlots, modHost.ActiveLocalization);
-        var templateCatalog = modHost.GetVisualCatalogForRun(run);
+            // 在 run.SyncRoot 锁外解析 Mod 隔离视图与视觉目录（只占用 ServerModHost._gate，零嵌套防死锁）
+            var modView = run != null ? modHost.ResolveReadOnlyModView(contentSelection) : default;
+            revision = baseVisualRevision + (run != null ? modView.TransientRevision : 0);
+            string effectiveModSetHash = run != null
+                ? modView.EffectiveModSetHash
+                : modHost.ModSetHash;
+            resolvedModHash = !string.IsNullOrEmpty(effectiveModSetHash) ? effectiveModSetHash : modHost.ModSetHash;
+
+            // Wave 4A #8：为 /api/mods/active-bindings 生成基于 RunId + VisualBindingsRevision + EffectiveModSetHash 的稳定 ETag，
+            // 命中 If-None-Match 时直接 304 Not Modified 早退，避免高频轮询重复构建绑定表与目录。
+            gameDataEtag = AttachGameDataEtagHeader(ctx);
+            string etag = ComputeActiveBindingsEtag(runIdSnapshot, revision, resolvedModHash);
+            ctx.Response.Headers["X-Visual-Bindings-Rev"] = revision.ToString();
+            ctx.Response.Headers["X-Mod-Set-Hash"] = resolvedModHash;
+            ctx.Response.Headers[HeaderNames.ETag] = etag;
+            ctx.Response.Headers[HeaderNames.CacheControl] = "no-cache";
+
+            if (IsNotModified(ctx.Request, etag))
+                return Results.StatusCode(StatusCodes.Status304NotModified);
+
+            var effRegistry = run != null ? modHost.ResolveEffectiveRegistryForMods(contentSelection) : null;
+            templateCatalog = modHost.GetVisualCatalogForSelection(contentSelection);
+
+            if (run != null)
+            {
+                lock (run.SyncRoot)
+                {
+                    bindings = modHost.CollectActiveVisualBindingsLocked(run, effRegistry!);
+                    maxEnchantmentSlots = BazaarCore.Models.HextechAugmentCatalog.ComputeMaxEnchantmentSlots(run.CustomRules, run.ActiveHextechIds);
+                    extraEnchantments = BuildMultiEnchantmentSideband(run, maxEnchantmentSlots, modHost.ActiveLocalization);
+                    // V4 领域舞台表现层 + 盲盒商店提示 + 手牌焊死 + 开局卡顿齐爆侧信道字段（与 PC/Android 100% 字节对齐）
+                    activeStageEffects = run.ActiveStageEffects.Count > 0
+                        ? new List<string>(run.ActiveStageEffects)
+                        : new List<string>();
+                    stageBannerZh = !string.IsNullOrWhiteSpace(run.ActiveStageBannerZh)
+                        ? run.ActiveStageBannerZh
+                        : (run.IsGoldenNostalgiaDay ? run.DailyVersionChaosSummaryZh : null);
+                    blindBoxInstanceIds = run.BlindBoxInstanceIds.Count > 0
+                        ? run.BlindBoxInstanceIds.ToList()
+                        : new List<string>();
+                    if (blindBoxInstanceIds.Count > 0)
+                    {
+                        foreach (string bbId in blindBoxInstanceIds)
+                        {
+                            if (!run.Cards.TryGetValue(bbId, out var bbEntry)) continue;
+                            int buyPrice = bbEntry.Attributes.GetValueOrDefault(BazaarGameShared.Domain.Core.Types.ECardAttributeType.BuyPrice, 0);
+                            blindBoxHints[bbId] = new
+                            {
+                                size = bbEntry.Size.ToString(),
+                                tier = bbEntry.Tier.ToString(),
+                                buyPrice,
+                            };
+                        }
+                    }
+                    handLockedUntilPvp = run.IsHandLockedNow;
+                    handLockedBannerZh = handLockedUntilPvp
+                        ? (string.IsNullOrWhiteSpace(run.HandLockedBannerZh) ? "手牌已焊死 · 完成今日对决后解锁" : run.HandLockedBannerZh)
+                        : null;
+                    openingLagBurstMs = Math.Clamp(run.OpeningLagBurstMs, 0, 10000);
+                }
+            }
+            else
+            {
+                bindings = new Dictionary<string, CustomCardVisualBinding>(StringComparer.Ordinal);
+                extraEnchantments = new Dictionary<string, MultiEnchantmentSidebandDto>(StringComparer.Ordinal);
+                activeStageEffects = new List<string>();
+                blindBoxInstanceIds = new List<string>();
+            }
+        }
+        finally
+        {
+            if (enteredGate)
+            {
+                try { session!.Gate.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+
         var heroPortraitBindings = new Dictionary<string, CustomCardVisualBinding>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in templateCatalog)
         {
@@ -986,43 +1147,11 @@ public static class ModEndpoints
                 heroPortraitBindings[heroKey] = kv.Value;
             }
         }
-        // V4 领域舞台表现层 + 盲盒商店提示 + 手牌焊死 + 开局卡顿齐爆侧信道字段（与 PC/Android 100% 字节对齐）
-        var activeStageEffects = run != null && run.ActiveStageEffects.Count > 0
-            ? new List<string>(run.ActiveStageEffects)
-            : new List<string>();
-        string? stageBannerZh = run != null
-            ? (!string.IsNullOrWhiteSpace(run.ActiveStageBannerZh)
-                ? run.ActiveStageBannerZh
-                : (run.IsGoldenNostalgiaDay ? run.DailyVersionChaosSummaryZh : null))
-            : null;
-        var blindBoxInstanceIds = run != null && run.BlindBoxInstanceIds.Count > 0
-            ? run.BlindBoxInstanceIds.ToList()
-            : new List<string>();
-        var blindBoxHints = new Dictionary<string, object>(StringComparer.Ordinal);
-        if (run != null && blindBoxInstanceIds.Count > 0)
-        {
-            foreach (string bbId in blindBoxInstanceIds)
-            {
-                if (!run.Cards.TryGetValue(bbId, out var bbEntry)) continue;
-                int buyPrice = bbEntry.Attributes.GetValueOrDefault(BazaarGameShared.Domain.Core.Types.ECardAttributeType.BuyPrice, 0);
-                blindBoxHints[bbId] = new
-                {
-                    size = bbEntry.Size.ToString(),
-                    tier = bbEntry.Tier.ToString(),
-                    buyPrice,
-                };
-            }
-        }
-        bool handLockedUntilPvp = run?.IsHandLockedNow == true;
-        string? handLockedBannerZh = handLockedUntilPvp
-            ? (string.IsNullOrWhiteSpace(run!.HandLockedBannerZh) ? "手牌已焊死 · 完成今日对决后解锁" : run.HandLockedBannerZh)
-            : null;
-        int openingLagBurstMs = run != null ? Math.Clamp(run.OpeningLagBurstMs, 0, 10000) : 0;
 
         return Results.Json(new
         {
             ok = true,
-            runId = run?.RunId,
+            runId = runIdSnapshot,
             revision,
             modSetHash = resolvedModHash,
             gameDataEtag,

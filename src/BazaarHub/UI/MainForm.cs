@@ -625,6 +625,7 @@ public sealed class MainForm : Form
         _launchPage.OpenGameDirRequested += () => OpenDirectorySafely(_gameInstall?.GameDirectory);
         _launchPage.DecoupleOrSyncStandaloneRequested += async () => await DecoupleOrSyncStandaloneClientAsync();
         _launchPage.ImportStandaloneZipRequested += async () => await ImportStandaloneBasePackZipAsync();
+        _launchPage.SwitchToOfficialDirectoryRequested += SwitchToOfficialSteamDirectory;
         _launchPage.ServerModeChanged += mode =>
         {
             _preferences.SelectedMode = mode;
@@ -718,22 +719,25 @@ public sealed class MainForm : Form
 
     private void ShowPtrNoticeDialog()
     {
-        string trackStatus = _gameInstall?.IsIsolatedStandalone == true
-            ? $"当前状态：已使用独立分轨客户端（{_gameInstall.GameDirectory}），完全不受 Steam 自动更新影响。"
-            : (_gameInstall?.IsSteamManagedDirectory == true
-                ? $"当前状态：正在直接使用 Steam 目录（{_gameInstall.GameDirectory}），强烈建议点击「一键创建独立客户端」进行隔离。"
-                : "当前状态：尚未创建独立分轨客户端，可通过 Steam 一键克隆或导入 PC 独立基础资源包完成部署。");
+        string recommendedSafeDir = StandaloneClientService.ResolveSafeStandaloneDirectory();
+        string trackStatus = _gameInstall?.IsValidGameInstall == true && _gameInstall.HasNonAsciiPath
+            ? $"当前状态：游戏目录（{_gameInstall.GameDirectory}）包含中文或特殊字符，建议一键迁到纯英文目录（{recommendedSafeDir}）或切回 Steam 官方目录。"
+            : (_gameInstall?.IsIsolatedStandalone == true
+                ? $"当前状态：已使用独立客户端（{_gameInstall.GameDirectory}），完全不受 Steam 自动更新影响。"
+                : (_gameInstall?.IsSteamManagedDirectory == true
+                    ? $"当前状态：正在直接使用 Steam 目录（{_gameInstall.GameDirectory}），建议点击「一键创建独立客户端」隔离 Steam 自动更新。"
+                    : "当前状态：尚未创建独立客户端，可通过 Steam 一键创建或导入 PC 独立包完成部署。"));
 
         MessageBox.Show(
             this,
-            "独立客户端分轨说明（适配官方正式版 21.x）：\n\n" +
+            "独立客户端说明（适配官方正式版 21.x）：\n\n" +
             trackStatus + "\n\n" +
             "为什么要使用独立客户端？\n" +
-            "1. 官方 Steam 客户端随时可能静默自动更新，直接覆盖原目录易引发版本不匹配或闪退；\n" +
-            "2. 点击「一键创建独立客户端」会将本机 Steam 官方文件复制到启动器旁边的 GameClient 独立目录，并移除 Steam 绑定，后续 Steam 自动更新绝不干扰大盗扎；\n" +
-            "3. 没有安装 Steam 的玩家可直接点击「导入独立包 (.zip)」导入群内分发的 PC 基础资源包，解压即玩；\n" +
-            "4. 未来大盗扎适配官方新赛季内容后，只需再次点击「同步官方新版本」，启动器会自动跳过未变动文件、仅增量更新变更内容，且保留全部本地配置与存档。",
-            "独立客户端分轨说明",
+            "1. 官方 Steam 客户端随时可能自动更新，直接覆盖原目录易引发版本不匹配或进不去游戏；\n" +
+            $"2. 点击「一键创建独立客户端」会把官方文件复制到纯英文安全目录（当前推荐：{recommendedSafeDir}），并自动隔离 Steam 更新；\n" +
+            "3. 没有安装 Steam 的玩家可直接点击「导入独立包 (.zip)」导入 PC 独立包，解压即玩；\n" +
+            "4. 若后续想改回使用 Steam 官方目录，随时可点击「切回 Steam 官方目录」。",
+            "独立客户端说明",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
     }
@@ -746,23 +750,23 @@ public sealed class MainForm : Form
             return;
         }
 
+        // 若当前独立客户端位于含中文或特殊字符的路径，点击按钮直接执行一键迁移到纯英文目录
+        if (_gameInstall?.IsValidGameInstall == true && _gameInstall.IsIsolatedStandalone && _gameInstall.HasNonAsciiPath)
+        {
+            await MigrateCurrentClientToSafeAsciiAsync();
+            return;
+        }
+
         // 1. 寻找官方源目录（优先本机 Steam 安装目录，否则弹窗让玩家选源目录）
         string? sourceOfficialDir = null;
         if (_gameInstall?.IsValidGameInstall == true && _gameInstall.IsSteamManagedDirectory)
         {
             sourceOfficialDir = _gameInstall.GameDirectory;
         }
-        else if (_gameInstall?.StandaloneManifest != null
-            && !string.IsNullOrWhiteSpace(_gameInstall.StandaloneManifest.SyncedFromDirectory)
-            && Directory.Exists(_gameInstall.StandaloneManifest.SyncedFromDirectory)
-            && File.Exists(Path.Combine(_gameInstall.StandaloneManifest.SyncedFromDirectory, "TheBazaar.exe")))
-        {
-            sourceOfficialDir = _gameInstall.StandaloneManifest.SyncedFromDirectory;
-        }
         else
         {
-            var allFound = _locator.DiscoverAll();
-            sourceOfficialDir = allFound.FirstOrDefault(x => x.IsValidGameInstall && !x.IsIsolatedStandalone)?.GameDirectory;
+            GameInstallInfo? official = _locator.LocateOfficialInstall(_gameInstall?.StandaloneManifest?.SyncedFromDirectory);
+            sourceOfficialDir = official?.GameDirectory;
         }
 
         if (string.IsNullOrWhiteSpace(sourceOfficialDir))
@@ -777,10 +781,12 @@ public sealed class MainForm : Form
             sourceOfficialDir = srcDlg.SelectedPath;
         }
 
-        // 2. 确定目标独立目录（若当前已是独立客户端则原地增量同步，否则默认启动器同级 GameClient）
-        string targetDir = _gameInstall?.IsIsolatedStandalone == true && !string.IsNullOrWhiteSpace(_gameInstall.GameDirectory)
+        // 2. 确定纯英文目标独立目录（若当前已是纯英文独立客户端则原地增量同步，否则始终走安全纯英文目录）
+        string targetDir = _gameInstall?.IsIsolatedStandalone == true
+            && !string.IsNullOrWhiteSpace(_gameInstall.GameDirectory)
+            && !_gameInstall.HasNonAsciiPath
             ? _gameInstall.GameDirectory
-            : StandaloneClientService.ResolveDefaultStandaloneDirectory();
+            : StandaloneClientService.ResolveSafeStandaloneDirectory();
 
         bool isIncrementalUpdate = StandaloneClientService.TryReadManifest(targetDir, out _);
         string confirmMsg = isIncrementalUpdate
@@ -870,9 +876,11 @@ public sealed class MainForm : Form
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-        string targetDir = _gameInstall?.IsIsolatedStandalone == true && !string.IsNullOrWhiteSpace(_gameInstall.GameDirectory)
+        string targetDir = _gameInstall?.IsIsolatedStandalone == true
+            && !string.IsNullOrWhiteSpace(_gameInstall.GameDirectory)
+            && !_gameInstall.HasNonAsciiPath
             ? _gameInstall.GameDirectory
-            : StandaloneClientService.ResolveDefaultStandaloneDirectory();
+            : StandaloneClientService.ResolveSafeStandaloneDirectory();
 
         _isLaunching = true;
         try
@@ -932,6 +940,209 @@ public sealed class MainForm : Form
             if (!IsClosingOrDisposed)
                 _launchPage.SetLaunchBusy(false, "准备就绪", 0);
             RefreshGameInstallSnapshotQuietly();
+        }
+    }
+
+    private void SwitchToOfficialSteamDirectory()
+    {
+        if (_isLaunching)
+        {
+            MessageBox.Show(this, "当前正在执行启动或同步任务，请稍候再试。", "操作进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        GameInstallInfo? official = _locator.LocateOfficialInstall(_gameInstall?.StandaloneManifest?.SyncedFromDirectory);
+        if (official != null && official.IsValidGameInstall)
+        {
+            SetGameInstall(official);
+            AppendLog($"[目录切换] 已切回官方目录：{official.GameDirectory}");
+            _launchPage.SetLaunchBusy(false, $"已切回 Steam 官方目录：{official.GameDirectory}", 100);
+
+            string msg = official.HasNonAsciiPath
+                ? $"已切回官方目录：\n{official.GameDirectory}\n\n但该目录路径仍包含中文或特殊字符，可能导致无法正常进游戏。建议点击「创建英文独立端」部署到纯英文路径。"
+                : $"已切回 Steam 官方目录：\n{official.GameDirectory}\n\n重启启动器或点击「自动探测」都会继续保持使用该目录。";
+            MessageBox.Show(
+                this,
+                msg,
+                "已切回官方目录",
+                MessageBoxButtons.OK,
+                official.HasNonAsciiPath ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+            return;
+        }
+
+        DialogResult pick = MessageBox.Show(
+            this,
+            "本机未自动检测到 Steam 官方游戏目录。\n\n是否手动选择您的官方《The Bazaar》安装目录？",
+            "未检测到官方目录",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question);
+        if (pick == DialogResult.Yes)
+        {
+            BrowseGameDirectory();
+        }
+    }
+
+    private async Task<bool> MigrateCurrentClientToSafeAsciiAsync(string? targetSafeDirOverride = null)
+    {
+        if (_isLaunching)
+        {
+            MessageBox.Show(this, "当前正在执行启动或同步任务，请稍候再试。", "操作进行中", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return false;
+        }
+
+        if (_gameInstall == null || !_gameInstall.IsValidGameInstall)
+        {
+            MessageBox.Show(this, "未找到有效的当前游戏目录，无法迁移。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+
+        string oldDir = _gameInstall.GameDirectory;
+        string safeDir = !string.IsNullOrWhiteSpace(targetSafeDirOverride)
+            ? targetSafeDirOverride
+            : StandaloneClientService.ResolveSafeStandaloneDirectory();
+
+        DialogResult confirm = MessageBox.Show(
+            this,
+            "即将把当前游戏客户端迁移到纯英文目录，彻底解决路径含中文导致无法进游戏的问题：\n\n" +
+            $"原目录：{oldDir}\n" +
+            $"新目录：{safeDir}\n\n" +
+            "迁移会自动保留您的玩家昵称、游戏设置与本地 Mod，不会删除原目录里的旧文件（需约 6 GB 可用空间）。是否立即开始？",
+            "一键迁移到纯英文目录",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question);
+        if (confirm != DialogResult.Yes)
+        {
+            return false;
+        }
+
+        _isLaunching = true;
+        try
+        {
+            AppendLog($"[迁移] 开始将客户端从含中文路径迁移到纯英文目录：{oldDir} -> {safeDir}");
+            var progress = new Progress<(int Percent, string Status)>(p =>
+            {
+                if (!IsClosingOrDisposed)
+                {
+                    _launchPage.SetLaunchBusy(true, p.Status, p.Percent);
+                }
+            });
+
+            var result = await _standaloneClientService.MigrateStandaloneToSafePathAsync(
+                oldDir,
+                safeDir,
+                progress,
+                _formCts.Token);
+
+            if (!result.Success)
+            {
+                AppendLog($"[错误] 迁移到纯英文目录失败：{result.Message}");
+                MessageBox.Show(this, result.Message, "迁移失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+
+            AppendLog($"[成功] {result.Message}");
+            _launchPage.SetLaunchBusy(true, "正在为新目录补齐启动插件并准备就绪...", 98);
+            GameInstallInfo migratedInfo = _locator.InspectGameDirectory(result.TargetDirectory, "独立分轨客户端");
+            migratedInfo = EnsureStandaloneClientReady(
+                migratedInfo,
+                preferredMode: _launchPage.SelectedMode,
+                preferredPlayerName: _launchPage.PlayerNameInput,
+                preferredCustomUrl: _launchPage.CustomServerUrl,
+                preferredUnlockAll: _launchPage.UnlockEverything,
+                preferredAcceptServerMods: _launchPage.AcceptServerMods);
+            SetGameInstall(migratedInfo);
+
+            MessageBox.Show(
+                this,
+                $"{result.Message}\n\n新目录：{result.TargetDirectory}\n现在直接点击「启动游戏」即可正常游玩！",
+                "迁移完成",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("[信息] 已取消目录迁移操作。");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[错误] 迁移到纯英文目录异常：{ex.Message}");
+            MessageBox.Show(this, $"迁移过程中发生错误：\n{ex.Message}", "迁移失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
+        }
+        finally
+        {
+            _isLaunching = false;
+            if (!IsClosingOrDisposed)
+            {
+                _launchPage.SetLaunchBusy(false, "准备就绪", 0);
+            }
+            RefreshGameInstallSnapshotQuietly();
+        }
+    }
+
+    private async Task HandleNonAsciiPathBeforeLaunchAsync()
+    {
+        if (_gameInstall == null || IsClosingOrDisposed) return;
+
+        string safeDir = StandaloneClientService.ResolveSafeStandaloneDirectory();
+        GameInstallInfo? steamOfficial = _locator.LocateOfficialInstall(_gameInstall.StandaloneManifest?.SyncedFromDirectory);
+        bool hasSafeSteam = steamOfficial != null && steamOfficial.IsValidGameInstall && !steamOfficial.HasNonAsciiPath;
+
+        var btnMigrate = new TaskDialogButton("一键迁移到英文目录（推荐）");
+        TaskDialogButton? btnSwitchSteam = hasSafeSteam ? new TaskDialogButton("切回 Steam 官方目录") : null;
+        var btnBrowse = new TaskDialogButton("手动选择其他英文目录");
+        var btnCancel = new TaskDialogButton("暂不启动");
+
+        string body =
+            $"当前游戏目录：\n{_gameInstall.GameDirectory}\n\n" +
+            "游戏客户端必须放在纯英文文件夹路径下，路径含中文或特殊字符会导致进入游戏时连接异常。\n\n" +
+            $"• 推荐：一键迁移到纯英文目录（{safeDir}），会自动完整保留玩家昵称、游戏设置与本地 Mod。";
+        if (hasSafeSteam)
+        {
+            body += $"\n• 或者：直接切回本机 Steam 官方目录（{steamOfficial!.GameDirectory}）。";
+        }
+
+        var dlgPage = new TaskDialogPage
+        {
+            Caption = "游戏目录包含中文字符 — 请先处理",
+            Heading = "当前游戏目录路径包含中文或特殊字符，直接启动将无法正常进游戏",
+            Text = body,
+            Icon = TaskDialogIcon.Warning,
+            DefaultButton = btnMigrate,
+            AllowCancel = true,
+            Buttons = { btnMigrate }
+        };
+        if (btnSwitchSteam != null)
+        {
+            dlgPage.Buttons.Add(btnSwitchSteam);
+        }
+        dlgPage.Buttons.Add(btnBrowse);
+        dlgPage.Buttons.Add(btnCancel);
+
+        TaskDialogButton clicked = TaskDialog.ShowDialog(this, dlgPage);
+        if (IsClosingOrDisposed) return;
+
+        if (clicked == btnMigrate)
+        {
+            await MigrateCurrentClientToSafeAsciiAsync(safeDir);
+        }
+        else if (btnSwitchSteam != null && clicked == btnSwitchSteam)
+        {
+            SetGameInstall(steamOfficial);
+            AppendLog($"[目录切换] 启动拦截引导用户切回 Steam 官方目录：{steamOfficial!.GameDirectory}");
+            _launchPage.SetLaunchBusy(false, $"已切回 Steam 官方目录：{steamOfficial.GameDirectory}", 100);
+            MessageBox.Show(
+                this,
+                $"已切回 Steam 官方目录：\n{steamOfficial.GameDirectory}\n\n现在再次点击「启动游戏」即可正常进入。",
+                "已切回官方目录",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+        else if (clicked == btnBrowse)
+        {
+            BrowseGameDirectory();
         }
     }
 
@@ -1018,7 +1229,19 @@ public sealed class MainForm : Form
 
     private void LocateGame(bool forceFullScan)
     {
-        string? preferred = forceFullScan ? null : _preferences.LastGameDirectory;
+        string? preferred = _preferences.LastGameDirectory;
+        if (forceFullScan)
+        {
+            // 若用户已选目录有效且为纯英文路径，点「自动探测」继续尊重当前选择（防止已切回 Steam 被拉回独立端）；
+            // 若原目录缺失、无效或包含中文字符，则清除记忆执行全盘扫描，帮用户找回健康的纯英文目录。
+            if (string.IsNullOrWhiteSpace(preferred)
+                || StandaloneClientService.HasNonAsciiPath(preferred)
+                || !_locator.InspectGameDirectory(preferred, "上次记住的路径").IsValidGameInstall)
+            {
+                preferred = null;
+            }
+        }
+
         GameInstallInfo? located = _locator.AutoLocate(preferred);
         SetGameInstall(located);
     }
@@ -1047,6 +1270,15 @@ public sealed class MainForm : Form
                     this,
                     "所选目录中未检测到 TheBazaar.exe 或 TheBazaar_Data\\Managed，请确认是否选择了正确的游戏根目录。",
                     "目录校验未通过",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+            else if (info.HasNonAsciiPath)
+            {
+                MessageBox.Show(
+                    this,
+                    "所选目录路径包含中文或特殊字符，可能导致无法正常进游戏。\n\n建议改选纯英文路径，或点击「一键迁到英文目录 / 创建英文独立端」自动部署到纯英文目录。",
+                    "路径包含中文字符提醒",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
             }
@@ -1133,7 +1365,7 @@ public sealed class MainForm : Form
 
     private void SetGameInstall(GameInstallInfo? info)
     {
-        if (info != null && info.IsValidGameInstall && info.IsIsolatedStandalone)
+        if (info != null && info.IsValidGameInstall && info.IsIsolatedStandalone && !info.HasNonAsciiPath)
         {
             info = EnsureStandaloneClientReady(info);
         }
@@ -1153,7 +1385,14 @@ public sealed class MainForm : Form
             _perfPage.UpdateBackupBanner(info.GameDirectory, manifest);
             RefreshActivePresetAndSyncToGame(info.GameDirectory);
 
-            AppendLog($"[成功] 已定位游戏目录：{info.GameDirectory}（{info.SourceHint}）");
+            if (info.HasNonAsciiPath)
+            {
+                AppendLog($"[警告] 当前游戏目录路径包含中文或特殊字符：{info.GameDirectory}，请一键迁到纯英文目录或切回 Steam 官方目录。");
+            }
+            else
+            {
+                AppendLog($"[成功] 已定位游戏目录：{info.GameDirectory}（{info.SourceHint}）");
+            }
         }
         else
         {
@@ -1582,6 +1821,16 @@ public sealed class MainForm : Form
     {
         if (_isLaunching || IsClosingOrDisposed) return;
 
+        // 严禁放行进入含中文或特殊字符路径（非纯净官方原版）：弹窗提供一键迁移英文目录或切回 Steam 官方目录
+        if (_gameInstall != null
+            && _gameInstall.IsValidGameInstall
+            && _gameInstall.HasNonAsciiPath
+            && _launchPage.SelectedMode != ServerMode.PureOfficial)
+        {
+            await HandleNonAsciiPathBeforeLaunchAsync();
+            return;
+        }
+
         // 等待可能尚未完成的模式切换后台落盘，避免与本次启动前写盘发生文件并发竞态
         await _modePersistLock.WaitAsync(_formCts.Token);
         bool saved;
@@ -1589,6 +1838,7 @@ public sealed class MainForm : Form
         {
             if (_gameInstall?.IsValidGameInstall == true
                 && _gameInstall.IsIsolatedStandalone
+                && !_gameInstall.HasNonAsciiPath
                 && _launchPage.SelectedMode != ServerMode.PureOfficial
                 && (!_gameInstall.IsBepInExReady || _gameInstall.IsPluginOutdated))
             {
@@ -1605,6 +1855,12 @@ public sealed class MainForm : Form
         if (!saved)
         {
             MessageBox.Show(this, "请先在下方定位有效的《The Bazaar》游戏安装目录。", "无法启动", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        if (_gameInstall!.HasNonAsciiPath && _launchPage.SelectedMode != ServerMode.PureOfficial)
+        {
+            await HandleNonAsciiPathBeforeLaunchAsync();
             return;
         }
 
@@ -2539,7 +2795,11 @@ public sealed class MainForm : Form
         string modeName = FormatModeName(mode);
 
         // 顶部客户端分轨状态胶囊实时联动
-        if (_gameInstall?.IsIsolatedStandalone == true)
+        if (_gameInstall?.IsValidGameInstall == true && _gameInstall.HasNonAsciiPath)
+        {
+            _topPtrPill.SetState(PillTone.Amber, "路径含中文 · 建议迁至英文目录", showDot: false, icon: HubIconKind.Warning);
+        }
+        else if (_gameInstall?.IsIsolatedStandalone == true)
         {
             _topPtrPill.SetState(PillTone.Green, "独立客户端 · 已隔离 Steam 更新", showDot: false, icon: HubIconKind.Shield);
         }
@@ -2556,7 +2816,13 @@ public sealed class MainForm : Form
         _lblSidebarMode.Text = $"模式：{modeName}";
         if (_gameInstall?.IsValidGameInstall == true)
         {
-            if (_gameInstall.IsBepInExReady && _gameInstall.IsPluginOutdated)
+            if (_gameInstall.HasNonAsciiPath)
+            {
+                _lblSidebarGame.Text = "游戏：路径含中文需迁移";
+                _lblSidebarGame.ForeColor = HubTheme.StatusYellow;
+                _topGamePill.SetState(PillTone.Amber, "目录含中文需迁移", showDot: true);
+            }
+            else if (_gameInstall.IsBepInExReady && _gameInstall.IsPluginOutdated)
             {
                 string oldVer = string.IsNullOrWhiteSpace(_gameInstall.DisplayPluginVersion)
                     ? "旧版"

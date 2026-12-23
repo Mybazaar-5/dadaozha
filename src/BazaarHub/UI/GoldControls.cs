@@ -509,6 +509,14 @@ public sealed class GoldButton : Control
         Invalidate();
     }
 
+    public void PerformClick()
+    {
+        if (Enabled)
+        {
+            OnClick(EventArgs.Empty);
+        }
+    }
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
@@ -2127,12 +2135,12 @@ public sealed class GoldToggleChip : Control
 
         bool enabled = Enabled;
         Color fill = !enabled
-            ? Color.FromArgb(140, HubTheme.BgInput)
+            ? (_checked ? Color.FromArgb(18, 216, 178, 94) : Color.FromArgb(140, HubTheme.BgInput))
             : (_checked
                 ? (_hovered ? HubTheme.GoldTintHover : HubTheme.GoldTintBg)
                 : (_hovered ? HubTheme.Surface3 : HubTheme.BgInput));
         Color border = !enabled
-            ? Color.FromArgb(95, HubTheme.BorderSubtle)
+            ? (_checked ? Color.FromArgb(72, HubTheme.GoldDark) : Color.FromArgb(95, HubTheme.BorderSubtle))
             : (_checked
                 ? (_hovered ? HubTheme.GoldLight : HubTheme.GoldBorderSoft)
                 : (_hovered ? HubTheme.BorderHover : HubTheme.BorderSubtle));
@@ -2147,7 +2155,16 @@ public sealed class GoldToggleChip : Control
         RectangleF boxRect = new(boxX, boxY, boxSz, boxSz);
         using GraphicsPath boxPath = HubTheme.CreateRoundedRectPath(boxRect, HubTheme.ScaleF(this, 4));
 
-        if (!enabled)
+        if (!enabled && _checked)
+        {
+            // 已自动开启并锁定：绘制柔和暗金底框 + 对勾图标，清晰传达“已开启且锁定”状态
+            using var gb = new SolidBrush(HubTheme.GoldDark);
+            g.FillPath(gb, boxPath);
+            using var lockedBorder = new Pen(Color.FromArgb(150, HubTheme.Gold), 1f);
+            g.DrawPath(lockedBorder, boxPath);
+            HubVectorIcons.Draw(g, HubIconKind.Check, RectangleF.Inflate(boxRect, -2f, -2f), HubTheme.TextOnGold, 1.8f);
+        }
+        else if (!enabled)
         {
             using var ub = new Pen(Color.FromArgb(110, HubTheme.TextMuted), 1.1f);
             g.DrawPath(ub, boxPath);
@@ -2167,7 +2184,7 @@ public sealed class GoldToggleChip : Control
         int textX = boxX + boxSz + HubTheme.Scale(this, 7);
         Rectangle textRect = new(textX, 0, Math.Max(10, Width - textX - HubTheme.Scale(this, 6)), Height);
         Color textColor = !enabled
-            ? HubTheme.TextMuted
+            ? (_checked ? ColorTranslator.FromHtml("#B8A57A") : HubTheme.TextMuted)
             : (_checked ? HubTheme.GoldLight : HubTheme.TextSecondary);
         TextRenderer.DrawText(
             g,

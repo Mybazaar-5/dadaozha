@@ -136,6 +136,7 @@ public static class PlayerStateFactory
             includeRunCardsFloor: includeRunCardsFloor);
 
         ps.MaxEnchantmentSlots = effective;
+        PopulateActiveHextechIds(ps, run, activeHextechIds, ps.Skills, extraSkillTemplateIds);
         return effective;
     }
 
@@ -172,7 +173,7 @@ public static class PlayerStateFactory
             isMultiEnchantPartition: isMultiEnchantPartition,
             includeRunCardsFloor: includeRunCardsFloor);
 
-        return new PlayerState(
+        var ps = new PlayerState(
             playerId: playerId,
             displayName: displayName,
             hero: hero,
@@ -184,6 +185,52 @@ public static class PlayerStateFactory
         {
             MaxEnchantmentSlots = effectiveSlots,
         };
+
+        PopulateActiveHextechIds(ps, run, activeHextechIds, skills, extraSkillTemplateIds);
+        return ps;
+    }
+
+    private static void PopulateActiveHextechIds(
+        PlayerState ps,
+        RunState? run,
+        IReadOnlyCollection<string>? activeHextechIds,
+        IEnumerable<CardInstance?>? skills,
+        IEnumerable<string?>? extraSkillTemplateIds)
+    {
+        if (run?.ActiveHextechIds is { Count: > 0 })
+        {
+            foreach (string hid in run.ActiveHextechIds)
+            {
+                if (!string.IsNullOrWhiteSpace(hid))
+                    ps.ActiveHextechIds.Add(hid.Trim());
+            }
+        }
+        if (activeHextechIds is { Count: > 0 })
+        {
+            foreach (string hid in activeHextechIds)
+            {
+                if (!string.IsNullOrWhiteSpace(hid))
+                    ps.ActiveHextechIds.Add(hid.Trim());
+            }
+        }
+        if (skills != null)
+        {
+            foreach (string hid in HextechAugmentCatalog.ExtractActiveIdsFromSkills(skills.Where(s => s != null)!))
+            {
+                if (!string.IsNullOrWhiteSpace(hid))
+                    ps.ActiveHextechIds.Add(hid.Trim());
+            }
+        }
+        if (extraSkillTemplateIds != null)
+        {
+            foreach (string? rawTplId in extraSkillTemplateIds)
+            {
+                if (string.IsNullOrWhiteSpace(rawTplId)) continue;
+                var hexMeta = HextechAugmentCatalog.TryGet(rawTplId);
+                if (hexMeta != null)
+                    ps.ActiveHextechIds.Add(hexMeta.Id);
+            }
+        }
     }
 
     /// <summary>

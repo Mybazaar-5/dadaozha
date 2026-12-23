@@ -200,6 +200,8 @@ public static class CombatSimulator
         public CardInstance? BaseRage;
         public CardInstance? EnragePortrait;
         public CardInstance? BaseTempo;
+        public CardInstance? ReagentsTransformed;
+        public CardInstance? GoldGained;
     }
 
     private static HashSet<string> BuildOfficialVfxPresetResolvedSet()
@@ -706,6 +708,16 @@ public static class CombatSimulator
         EnsureCombatBasePlayerEffect(repo, p2);
 
         var mod = modifiers ?? CombatModifiers.None;
+        if (mod.P1HextechIds is { Count: > 0 })
+        {
+            foreach (var hxId in mod.P1HextechIds)
+                if (!string.IsNullOrWhiteSpace(hxId)) p1.ActiveHextechIds.Add(hxId.Trim());
+        }
+        if (mod.P2HextechIds is { Count: > 0 })
+        {
+            foreach (var hxId in mod.P2HextechIds)
+                if (!string.IsNullOrWhiteSpace(hxId)) p2.ActiveHextechIds.Add(hxId.Trim());
+        }
         if (mod.P1CircularBoard) p1.Hand.IsCircular = true;
         if (mod.P2CircularBoard) p2.Hand.IsCircular = true;
         bool effectiveSandstormEnabled = sandstormEnabled && mod.SandstormEnabled;
@@ -6810,6 +6822,8 @@ public static class CombatSimulator
     {
         const string BaseRageEffectId = "4472da8a-26a3-4e10-bd9a-e93c2e22f19c";
         const string EnragePortraitUpdateId = "d2ba43c2-0ba9-4299-b737-7594caa507ea";
+        const string ReagentsTransformedEffectId = "142058d9-40fc-4666-b066-b3ab38c68e8a";
+        const string GoldGainedEffectId = "f74011cc-0f8b-462e-bc96-3a314afaa2af";
 
         var protos = RepoBasePlayerEffectsCache.GetValue(repo, static r =>
         {
@@ -6822,7 +6836,9 @@ public static class CombatSimulator
             {
                 BaseRage = BuildProto(r, BaseRageEffectId),
                 EnragePortrait = BuildProto(r, EnragePortraitUpdateId),
-                BaseTempo = BuildProto(r, BaseTempoGainCooldownEffectId)
+                BaseTempo = BuildProto(r, BaseTempoGainCooldownEffectId),
+                ReagentsTransformed = BuildProto(r, ReagentsTransformedEffectId),
+                GoldGained = BuildProto(r, GoldGainedEffectId)
             };
         });
 
@@ -6850,6 +6866,10 @@ public static class CombatSimulator
         EnsurePlayerEffect(side, protos.EnragePortrait, EnragePortraitUpdateId);
         // P2-46：自动挂载官方 Base Tempo Gain Cooldown Effect，由 AuraEngine 数据驱动无 Tempo 卡时的被动获能抑制
         EnsurePlayerEffect(side, protos.BaseTempo, BaseTempoGainCooldownEffectId);
+        // Wave183：自动去重挂载官方 WorksIn=Anywhere [PlayerAttributes] 战中持久追踪器（Reagents Transformed -> Custom_9；Gold Gained -> Custom_3），
+        // 保证战中病毒变形己方原料或战中获金时当场触发光环重算并通过 SyncPermanentChangesBack 干净回传增量，且与局外注入严格去重零双计。
+        EnsurePlayerEffect(side, protos.ReagentsTransformed, ReagentsTransformedEffectId);
+        EnsurePlayerEffect(side, protos.GoldGained, GoldGainedEffectId);
     }
 
     private static bool HasHasteLatchClearAbility(CardInstance card)

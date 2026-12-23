@@ -542,6 +542,32 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
             }
 
             // ── Step 2：拆除全部活跃 CardController + 清扫孤儿子树（含 BoardManager.transform 游离遭遇）──
+            // BUG-4TA5：拆除前捕获当前选卡区卡位 localPosition.x，作为未命中 SelectionSet 时的保序回退
+            var preResetPosX = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var lookupBefore = Data.CardAndSkillLookup;
+                if (lookupBefore?.CardControllerDictionary != null)
+                {
+                    foreach (var kv in lookupBefore.CardControllerDictionary)
+                    {
+                        var ctrl = kv.Value;
+                        if (ctrl == null || ctrl.CardData == null || ctrl == Data.CurrentEncounterController) continue;
+                        if (ctrl.CardData.Owner != null) continue;
+                        var tr = ctrl.transform?.parent != null ? ctrl.transform.parent : ctrl.transform;
+                        if (tr != null && float.IsFinite(tr.localPosition.x))
+                        {
+                            string idKey = ctrl.CardData.InstanceId.ToString();
+                            if (!string.IsNullOrEmpty(idKey))
+                            {
+                                preResetPosX[idKey] = tr.localPosition.x;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
             tornDownCount = TeardownAllActiveControllers(bm);
             try { _bmCleanUpOppSocketsMethod?.Invoke(bm, null); } catch { }
             orphanDestroyedCount = SweepOrphanControllersUnderOpponentAnchor(bm)
@@ -634,6 +660,33 @@ internal sealed class VisualQuickResetModule : BuiltInModuleBase
                 else
                 {
                     nonSkillOwnedToSpawn.Add(x);
+                }
+            }
+
+            if (cardsToDeal.Count > 1)
+            {
+                // BUG-4TA5 根治：Data.Entities.Values 为哈希序，重建选卡/升级奖励/商店前必须按服务端权威 SelectionSet 确定性排序，
+                // 未命中 SelectionSet 时回退拆除前屏幕 X 坐标与原索引，杜绝 L1 无感刷新导致奖励/事件左右颠倒！
+                var selOrder = CompatAuditPatch.BuildAuthoritativeSelectionSetOrderMap();
+                var indexedDeal = new List<(Card Card, int OrigIdx)>(cardsToDeal.Count);
+                for (int i = 0; i < cardsToDeal.Count; i++)
+                {
+                    indexedDeal.Add((cardsToDeal[i], i));
+                }
+                indexedDeal.Sort((a, b) =>
+                {
+                    string idA = a.Card.InstanceId.ToString();
+                    string idB = b.Card.InstanceId.ToString();
+                    int idxA = (selOrder != null && selOrder.TryGetValue(idA, out int sa)) ? sa : -1;
+                    int idxB = (selOrder != null && selOrder.TryGetValue(idB, out int sb)) ? sb : -1;
+                    float xA = (!string.IsNullOrEmpty(idA) && preResetPosX.TryGetValue(idA, out float pxA)) ? pxA : a.OrigIdx;
+                    float xB = (!string.IsNullOrEmpty(idB) && preResetPosX.TryGetValue(idB, out float pxB)) ? pxB : b.OrigIdx;
+                    return ClientLifecycleDecisionMath.CompareChoiceEntriesBySelectionSetOrder(
+                        idxA, idxB, xA, xB, idA, idB);
+                });
+                for (int i = 0; i < indexedDeal.Count; i++)
+                {
+                    cardsToDeal[i] = indexedDeal[i].Card;
                 }
             }
 

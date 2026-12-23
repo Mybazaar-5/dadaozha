@@ -956,16 +956,16 @@ public static class ClientLifecycleDecisionMath
     {
         /// <summary>当前仍处于升级态或横幅已关闭，无需处理。</summary>
         None = 0,
-        /// <summary>刚离开 LevelUpState 且在退场宽限期内、原版 EndLoop 退场时间线正在播（!shouldLoop && timelinePlaying）：放行自然播完，不打断不误报 LOGW。</summary>
+        /// <summary>刚离开 LevelUpState 且在退场宽限期内、原版 EndLoop 退场时间线正在播（!shouldLoop && timelinePlaying && !atEnd）：放行自然播完，不打断不误报 LOGW。</summary>
         AllowGracefulOutro = 1,
-        /// <summary>刚离开 LevelUpState 且 EndLoop 已置 !shouldLoop 但时间线未在播放（stopped 回调永不触发）：立即静默 ResetLevelUpVisuals 隐藏，不误报 LOGW。</summary>
+        /// <summary>非战斗态下原版 EndLoop 已置 !shouldLoop 且时间线已停播或播至尾端（stopped 回调未触发或卡 Hold）：立即静默 ResetLevelUpVisuals 收口，不误报 LOGW。</summary>
         SilentResetStoppedTimeline = 2,
-        /// <summary>已进战斗、超过退场宽限或循环态横幅异常滞留非升级态：强制复位隐藏并记告警。</summary>
+        /// <summary>已进战斗、超过退场宽限仍在播半途、或循环态横幅异常滞留非升级态：强制复位隐藏并记告警。</summary>
         ForceHideAndWarn = 3,
     }
 
     /// <summary>
-    /// 退出 <c>LevelUpState</c> 后 <c>LevelUpVisualController</c> 横幅收口真值表（根治 ChoiceState 0ms 同步误伤退场动画与停播时间线残留，PC / Android 1:1 共用）。
+    /// 退出 <c>LevelUpState</c> 后 <c>LevelUpVisualController</c> 横幅收口真值表（根治 ChoiceState 0ms 同步误伤退场动画与停播/Hold 尾段时间线残留，PC / Android 1:1 共用）。
     /// </summary>
     public static LevelUpBannerExitAction EvaluateLevelUpBannerExitCleanup(
         bool isInLevelUpState,
@@ -973,19 +973,44 @@ public static class ClientLifecycleDecisionMath
         bool isCombatOrReplayState,
         bool isWithinExitGraceWindow,
         bool shouldLoop,
-        bool isTimelinePlaying)
+        bool isTimelinePlaying,
+        bool isTimelineAtOrPastEnd = false)
     {
         if (isInLevelUpState || !isAnyBannerActive)
             return LevelUpBannerExitAction.None;
 
-        if (!isCombatOrReplayState && isWithinExitGraceWindow && !shouldLoop)
+        if (!isCombatOrReplayState && !shouldLoop)
         {
-            return isTimelinePlaying
-                ? LevelUpBannerExitAction.AllowGracefulOutro
-                : LevelUpBannerExitAction.SilentResetStoppedTimeline;
+            if (!isTimelinePlaying || isTimelineAtOrPastEnd)
+                return LevelUpBannerExitAction.SilentResetStoppedTimeline;
+
+            if (isWithinExitGraceWindow)
+                return LevelUpBannerExitAction.AllowGracefulOutro;
         }
 
         return LevelUpBannerExitAction.ForceHideAndWarn;
+    }
+
+    /// <summary>
+    /// BUG-4TA5 详情点空白收起保护真值表（Android Patch178/Detail99 与 PC 对称）：
+    /// 原版 21.1 锁定变体面板（<c>CardLockVariantPanel</c> 品质/附魔下拉框）激活、下拉展开、存在嵌套词条弹窗，
+    /// 或非英雄/非对手/非野怪卡牌处于原版 <c>IsLocked</c> 锁卡态（由原版全屏 <c>lockModeExitButton</c> 负责点空白退出）时，
+    /// 外部点击拦截层必须让位给原版 Unity EventSystem，严禁代调 <c>OnLockExitClicked</c> 误关品质/附魔查看。
+    /// </summary>
+    public static bool ShouldProtectTooltipFromOutsideTapDismiss(
+        bool isHeroOrOpponentOrMonster,
+        bool isCardTooltipLocked,
+        bool isLockVariantPanelActive,
+        bool isLockVariantDropdownOpen,
+        bool isNestedTooltipVisible)
+    {
+        if (isNestedTooltipVisible)
+            return true;
+        if (isLockVariantDropdownOpen || isLockVariantPanelActive)
+            return true;
+        if (!isHeroOrOpponentOrMonster && isCardTooltipLocked)
+            return true;
+        return false;
     }
 
     public enum PvpTransitionEnterAction

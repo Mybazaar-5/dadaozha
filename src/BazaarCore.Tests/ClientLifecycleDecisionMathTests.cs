@@ -1168,14 +1168,43 @@ public sealed class ClientLifecycleDecisionMathTests
         foreach (var c in suites.GetProperty("levelup_banner_exit_cleanup").EnumerateArray())
         {
             var inp = c.GetProperty("input");
+            bool atEnd = inp.TryGetProperty("isTimelineAtOrPastEnd", out var atEndProp) && atEndProp.GetBoolean();
             var actual = ClientLifecycleDecisionMath.EvaluateLevelUpBannerExitCleanup(
                 inp.GetProperty("isInLevelUpState").GetBoolean(),
                 inp.GetProperty("isAnyBannerActive").GetBoolean(),
                 inp.GetProperty("isCombatOrReplayState").GetBoolean(),
                 inp.GetProperty("isWithinExitGraceWindow").GetBoolean(),
                 inp.GetProperty("shouldLoop").GetBoolean(),
-                inp.GetProperty("isTimelinePlaying").GetBoolean());
+                inp.GetProperty("isTimelinePlaying").GetBoolean(),
+                atEnd);
             Assert.Equal(c.GetProperty("expected").GetString(), actual.ToString());
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("tooltip_outside_tap_protection").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            bool actual = ClientLifecycleDecisionMath.ShouldProtectTooltipFromOutsideTapDismiss(
+                inp.GetProperty("isHeroOrOpponentOrMonster").GetBoolean(),
+                inp.GetProperty("isCardTooltipLocked").GetBoolean(),
+                inp.GetProperty("isLockVariantPanelActive").GetBoolean(),
+                inp.GetProperty("isLockVariantDropdownOpen").GetBoolean(),
+                inp.GetProperty("isNestedTooltipVisible").GetBoolean());
+            Assert.Equal(c.GetProperty("expected").GetBoolean(), actual);
+            executedCases++;
+        }
+
+        foreach (var c in suites.GetProperty("choice_selection_set_order").EnumerateArray())
+        {
+            var inp = c.GetProperty("input");
+            int cmp = ClientLifecycleDecisionMath.CompareChoiceEntriesBySelectionSetOrder(
+                inp.GetProperty("selectionIndexA").GetInt32(),
+                inp.GetProperty("selectionIndexB").GetInt32(),
+                (float)inp.GetProperty("localPosXA").GetDouble(),
+                (float)inp.GetProperty("localPosXB").GetDouble(),
+                inp.GetProperty("instanceIdA").GetString(),
+                inp.GetProperty("instanceIdB").GetString());
+            Assert.Equal(c.GetProperty("expectedSign").GetInt32(), Math.Sign(cmp));
             executedCases++;
         }
 
@@ -1224,7 +1253,7 @@ public sealed class ClientLifecycleDecisionMathTests
             executedCases++;
         }
 
-        Assert.True(executedCases >= 88, $"双端共享真值用例矩阵应至少执行 88 组核心用例（含 BUG-97QX 左右锚点镜像），实际={executedCases}");
+        Assert.True(executedCases >= 101, $"双端共享真值用例矩阵应至少执行 101 组核心用例（含 BUG-97QX 左右锚点镜像与 BUG-4TA5 回归用例），实际={executedCases}");
     }
 
     [Theory]

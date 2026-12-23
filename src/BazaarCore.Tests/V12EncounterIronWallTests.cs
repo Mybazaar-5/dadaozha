@@ -638,33 +638,45 @@ public sealed class V12EncounterIronWallTests
         Assert.False(run.ExclusionSet.Contains(ThievesGuildEventId), "卖出徽章后 Thieves Guild 必须从 ExclusionSet 中解锁移除");
         Assert.Equal(1, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_12, 0));
 
-        // 在随后的 Day 2 常规小时刷新中验证 Thieves Guild 能够合法刷出（绝不能被 Legendary 品阶挡掉！）
-        string? dealtThievesGuildInstId = null;
-        for (int attempt = 0; attempt < 500; attempt++)
+        // BUG-D8ME：卖出徽章当天常规小时刷牌严禁提前刷出 Thieves Guild（必须等待次日开局独立 0 耗时触发！）
+        for (int attempt = 0; attempt < 100; attempt++)
         {
             run.VisitedDayEncounterIds.Clear();
             var dealOut = engine.Handle(new CheatCommand { Args = ["deal"] });
             Assert.Null(dealOut.Error);
-            var hit = run.SelectionSet
-                .Select(id => run.Cards[id])
-                .FirstOrDefault(c => string.Equals(c.TemplateId.ToString(), ThievesGuildEventId, StringComparison.OrdinalIgnoreCase));
-            if (hit != null)
-            {
-                dealtThievesGuildInstId = hit.InstanceId;
-                break;
-            }
+            Assert.DoesNotContain(
+                run.SelectionSet,
+                id => string.Equals(run.Cards[id].TemplateId.ToString(), ThievesGuildEventId, StringComparison.OrdinalIgnoreCase));
         }
-        Assert.False(string.IsNullOrEmpty(dealtThievesGuildInstId), "卖出徽章解锁后，Day 2 常规小时刷牌仍无法刷出 Thieves Guild（疑似被 Legendary 品阶拦截！）");
+
+        // 推进至 Day 2 Hour 6 PvP，再直接打完 Hour 6 跨入 Day 3 Hour 1（避免 AdvanceRunToDayAndHour 内部 DrainNonChoiceStatesToChoice 提前消费开日事件）
+        AdvanceRunToDayAndHour(engine, run, targetDay: 2, targetHour: 6);
+        Assert.Equal(2u, run.Day);
+        Assert.Equal(6u, run.Hour);
+        Assert.Equal(ERunState.Choice, run.State);
+        Assert.NotEmpty(run.SelectionSet);
+        Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(run.SelectionSet[0]) }).Error);
+        int pveW = 0, pvpW = 0, pveL = 0, pvpL = 0;
+        int day3Guard = 0;
+        while (run.Day < 3 && day3Guard++ < 15)
+        {
+            if (run.State == ERunState.Choice && run.SelectionSet.Count > 0)
+                Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(run.SelectionSet[0]) }).Error);
+            else
+                Assert.Null(engine.Handle(new ExitCurrentStateCommand()).Error);
+        }
+
+        // Day 3 Hour 1 开局必须自动进入独立的 Thieves Guild 遭遇（0 耗时）
+        Assert.Equal(3u, run.Day);
+        Assert.Equal(1u, run.Hour);
+        Assert.Equal(ERunState.Encounter, run.State);
+        Assert.Equal(ThievesGuildEventId, run.CurrentEncounterId, ignoreCase: true);
+        Assert.NotEmpty(run.SelectionSet);
+        Assert.True(run.ExclusionSet.Contains(ThievesGuildEventId), "进入 Thieves Guild 后其 TTriggerOnCardSelected 应将其重新加入 ExclusionSet");
+        Assert.Equal(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_12, 0));
 
         uint dayBeforeEnter = run.Day;
         uint hourBeforeEnter = run.Hour;
-
-        // 进入 Thieves Guild (e792b6a6)
-        var enterTgOut = engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(dealtThievesGuildInstId!) });
-        Assert.Null(enterTgOut.Error);
-        Assert.Equal(ERunState.Encounter, run.State);
-        Assert.Equal(ThievesGuildEventId, run.CurrentEncounterId);
-        Assert.NotEmpty(run.SelectionSet);
 
         // 点选一个奖品（Gather Intel ba7b1001）并退出遭遇
         var prize = run.SelectionSet
@@ -673,14 +685,13 @@ public sealed class V12EncounterIronWallTests
             ?? run.Cards[run.SelectionSet[0]];
         Assert.Null(engine.Handle(new SelectEncounterCommand { InstanceId = new InstanceId(prize.InstanceId) }).Error);
 
-        int pveW = 0, pvpW = 0, pveL = 0, pvpL = 0;
         DrainNonChoiceStatesToChoice(engine, run, ref pveW, ref pvpW, ref pveL, ref pvpL);
 
         // 强硬断言：Thieves Guild (ShouldProgressHour=false) 退出后 Hour 绝不推进！
         Assert.Equal(ERunState.Choice, run.State);
         Assert.Equal(dayBeforeEnter, run.Day);
         Assert.Equal(hourBeforeEnter, run.Hour);
-        Assert.True(run.ExclusionSet.Contains(ThievesGuildEventId), "进入 Thieves Guild 后其 TTriggerOnCardSelected 应将其重新加入 ExclusionSet");
+        Assert.True(run.ExclusionSet.Contains(ThievesGuildEventId), "退出 Thieves Guild 后其仍应保留在 ExclusionSet 中");
         Assert.Equal(0, run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_12, 0));
     }
 

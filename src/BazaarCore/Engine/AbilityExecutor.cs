@@ -3224,12 +3224,14 @@ public static class AbilityExecutor
         string combatOutcome,
         RuleExecutionContext ctx)
     {
+        bool ownerHasQuestMaster = HextechQuestHelper.HasQuestMaster(ownerPlayer);
         // 使用独立快照枚举所有拥有卡牌，防止任务完成回调 (OnQuestCompleted) 生成或移除卡牌导致集合修改异常
         var ownedSnapshot = ownerPlayer.EnumerateAllOwnedCards();
         for (int i = 0; i < ownedSnapshot.Count; i++)
         {
             var card = ownedSnapshot[i];
             if (card.IsDestroyed || card.Template.Quests == null || card.Template.Quests.Count == 0) continue;
+            bool cardHasQuestMaster = ownerHasQuestMaster && HextechQuestHelper.AppliesToCard(card);
             bool inStash = ownerPlayer.Stash.Cards.Contains(card);
             bool changed = false;
             List<(QuestEntry Entry, double Progress)>? newlyCompleted = null;
@@ -3269,15 +3271,33 @@ public static class AbilityExecutor
                     bool isCombatScoped = updateDuration == DurationTarget.Combat;
                     double prev = card.GetQuestProgress(entry.AttributeType);
                     double next = prev + delta;
-                    if (isCombatScoped)
-                        card.CombatQuestProgress[entry.AttributeType] = card.CombatQuestProgress.GetValueOrDefault(entry.AttributeType, 0) + delta;
-                    else
-                        card.QuestProgress[entry.AttributeType] = next;
+                    double baseTarget = Math.Max(1.0, entry.Target);
+                    double effectiveTarget = HextechQuestHelper.GetEffectiveQuestTarget(entry.Target, cardHasQuestMaster);
+                    bool reachedTarget = next >= effectiveTarget;
+                    bool willResetRepeatable = reachedTarget && q.EffectiveRepeatable
+                        && (q.Repeatable == null
+                            || ValueAndConditionEvaluator.EvaluatePrerequisites(q.Repeatable.Prerequisites, localCtx));
 
-                    if (Math.Abs(next - prev) > 1e-9)
+                    // 「速成宗师」完成同步规则：原版客户端依据模板静态 Target（如 8）判定 IsComplete 并亮起奖励，
+                    // 因此非重复/终次完成时将进度同步推进至原始 baseTarget（如 8），避免 UI 卡在 4/8 未打勾。
+                    double storedProgress = (reachedTarget && !willResetRepeatable)
+                        ? Math.Max(next, baseTarget)
+                        : next;
+
+                    if (isCombatScoped)
+                    {
+                        double permBase = card.QuestProgress.GetValueOrDefault(entry.AttributeType, 0);
+                        card.CombatQuestProgress[entry.AttributeType] = Math.Max(0, storedProgress - permBase);
+                    }
+                    else
+                    {
+                        card.QuestProgress[entry.AttributeType] = storedProgress;
+                    }
+
+                    if (Math.Abs(storedProgress - prev) > 1e-9)
                     {
                         card.MarkAttributeDirty();
-                        ctx.OnQuestUpdated?.Invoke(card, entry.AttributeType, prev, next, entry.Target);
+                        ctx.OnQuestUpdated?.Invoke(card, entry.AttributeType, prev, storedProgress, effectiveTarget);
                         ctx.EmitCombatEvent?.Invoke(new CombatEvent
                         {
                             TimeMs = ctx.TimeMs,
@@ -3286,23 +3306,21 @@ public static class AbilityExecutor
                             TargetPlayerId = ownerPlayer.PlayerId,
                             SourceCardInstanceId = card.InstanceId,
                             TargetCardInstanceId = card.InstanceId,
-                            Value = next,
+                            Value = storedProgress,
                             Detail = entry.AttributeType,
                             IsSkillSource = card.Template.Type == "Skill"
                         });
                     }
 
-                    if (next >= entry.Target)
+                    if (reachedTarget)
                     {
                         changed = true;
                         newlyCompleted ??= new List<(QuestEntry, double)>();
-                        newlyCompleted.Add((entry, next));
+                        newlyCompleted.Add((entry, storedProgress));
                         if (q.EffectiveRepeatable)
                         {
                             // D1-P2-01 & P2-19：兼容 IsRepeatable 布尔与 Repeatable.Prerequisites，满足时重置进度而不锁入 CompletedQuests
-                            bool canRepeat = q.Repeatable == null
-                                || ValueAndConditionEvaluator.EvaluatePrerequisites(q.Repeatable.Prerequisites, localCtx);
-                            if (canRepeat)
+                            if (willResetRepeatable)
                             {
                                 if (isCombatScoped)
                                 {
@@ -3341,6 +3359,104 @@ public static class AbilityExecutor
         }
     }
 
+    /// <summary>
+    /// 黄金海克斯「速成宗师（hex_g_quest_master）」即时存量任务对账：
+    /// 当玩家刚选到速成宗师时，扫描手上/背包中进度已达减半目标（<c>&gt;= effectiveTarget</c>）的未完成物品任务，
+    /// 立刻将进度同步拉齐至模板原始 Target（确保原版客户端 UI 当场打勾）、锁定完成、派发奖励并触发完成事件。
+    /// </summary>
+    internal static int ReconcileExistingQuestsForQuestMaster(
+        PlayerState ownerPlayer,
+        RuleExecutionContext ctx,
+        bool forceQuestMaster = false)
+    {
+        if (!forceQuestMaster && !HextechQuestHelper.HasQuestMaster(ownerPlayer))
+            return 0;
+
+        int completedCount = 0;
+        var ownedSnapshot = ownerPlayer.EnumerateAllOwnedCards();
+        for (int i = 0; i < ownedSnapshot.Count; i++)
+        {
+            var card = ownedSnapshot[i];
+            if (card.IsDestroyed || card.Template.Quests == null || card.Template.Quests.Count == 0)
+                continue;
+            if (!HextechQuestHelper.AppliesToCard(card))
+                continue;
+
+            List<(QuestEntry Entry, double Progress)>? newlyCompleted = null;
+            foreach (var q in card.Template.Quests)
+            {
+                if (IsQuestGroupCompleted(card, q))
+                    continue;
+                var qCtx = ctx.WithCards(card, card, card);
+                if (!ValueAndConditionEvaluator.EvaluatePrerequisites(q.Prerequisites, qCtx))
+                    continue;
+
+                foreach (var entry in q.Entries)
+                {
+                    if (card.IsQuestCompleted(entry.AttributeType)) continue;
+                    var localCtx = ctx.WithCards(card, card, card);
+                    if (!ValueAndConditionEvaluator.EvaluatePrerequisites(entry.Prerequisites, localCtx))
+                        continue;
+
+                    double curProg = card.GetQuestProgress(entry.AttributeType);
+                    double baseTarget = Math.Max(1.0, entry.Target);
+                    double effectiveTarget = HextechQuestHelper.GetEffectiveQuestTarget(entry.Target, hasQuestMaster: true);
+                    if (curProg < effectiveTarget)
+                        continue;
+
+                    bool willResetRepeatable = q.EffectiveRepeatable
+                        && (q.Repeatable == null
+                            || ValueAndConditionEvaluator.EvaluatePrerequisites(q.Repeatable.Prerequisites, localCtx));
+
+                    if (willResetRepeatable)
+                    {
+                        int repeatTimes = Math.Clamp((int)Math.Floor(curProg / effectiveTarget), 1, 64);
+                        card.CompletedQuests.Remove(entry.AttributeType);
+                        card.QuestProgress[entry.AttributeType] = 0;
+                        card.MarkAttributeDirty();
+                        ctx.OnQuestUpdated?.Invoke(card, entry.AttributeType, curProg, curProg, effectiveTarget);
+                        newlyCompleted ??= new List<(QuestEntry, double)>();
+                        for (int r = 0; r < repeatTimes; r++)
+                        {
+                            newlyCompleted.Add((entry, curProg));
+                            completedCount++;
+                        }
+                    }
+                    else
+                    {
+                        double completedProgress = Math.Max(curProg, baseTarget);
+                        card.QuestProgress[entry.AttributeType] = completedProgress;
+                        SyncExplicitQuestAttributeFloor(card, entry.AttributeType, completedProgress);
+                        card.MarkAttributeDirty();
+                        ctx.OnQuestUpdated?.Invoke(card, entry.AttributeType, curProg, completedProgress, effectiveTarget);
+                        card.CompletedQuests.Add(entry.AttributeType);
+                        newlyCompleted ??= new List<(QuestEntry, double)>();
+                        newlyCompleted.Add((entry, completedProgress));
+                        completedCount++;
+                        if (!q.EffectiveRepeatable)
+                            break;
+                    }
+                }
+            }
+
+            if (newlyCompleted != null && newlyCompleted.Count > 0)
+            {
+                FinalizeCompletedQuests(card, newlyCompleted, ownerPlayer, card, card, ctx);
+            }
+        }
+        return completedCount;
+    }
+
+    private static void SyncExplicitQuestAttributeFloor(CardInstance card, string questAttr, double minValue)
+    {
+        if (card.PermanentAdd.ContainsKey(questAttr) || card.BaseAttributes.ContainsKey(questAttr))
+        {
+            double curAttr = card.GetAttribute(questAttr);
+            if (curAttr < minValue - 1e-9)
+                card.ModifyAttribute(questAttr, "Add", minValue - curAttr, DurationTarget.Permanent);
+        }
+    }
+
     private static bool IsQuestGroupCompleted(CardInstance card, QuestDefinition group)
     {
         if (group.EffectiveRepeatable || group.Entries.Count == 0)
@@ -3363,6 +3479,7 @@ public static class AbilityExecutor
         RuleExecutionContext ctx)
     {
         if (card.Template.Quests == null || card.Template.Quests.Count == 0) return;
+        bool cardHasQuestMaster = HextechQuestHelper.HasQuestMaster(ownerPlayer) && HextechQuestHelper.AppliesToCard(card);
         double prevProg = card.QuestProgress.GetValueOrDefault(questAttr, 0);
         double nextProg = Math.Max(prevProg, curAttrVal);
         card.QuestProgress[questAttr] = nextProg;
@@ -3378,26 +3495,38 @@ public static class AbilityExecutor
             {
                 if (!string.Equals(entry.AttributeType, questAttr, StringComparison.OrdinalIgnoreCase)) continue;
                 if (card.CompletedQuests.Contains(entry.AttributeType)) continue;
-                if (nextProg >= entry.Target)
+                double baseTarget = Math.Max(1.0, entry.Target);
+                double effectiveTarget = HextechQuestHelper.GetEffectiveQuestTarget(entry.Target, cardHasQuestMaster);
+                if (nextProg >= effectiveTarget)
                 {
+                    bool willResetRepeatable = q.EffectiveRepeatable
+                        && (q.Repeatable == null
+                            || ValueAndConditionEvaluator.EvaluatePrerequisites(q.Repeatable.Prerequisites, localCtx));
+                    double storedProgress = willResetRepeatable ? nextProg : Math.Max(nextProg, baseTarget);
                     newlyCompleted ??= new List<(QuestEntry, double)>();
-                    newlyCompleted.Add((entry, nextProg));
+                    newlyCompleted.Add((entry, storedProgress));
                     if (q.EffectiveRepeatable)
                     {
-                        bool canRepeat = q.Repeatable == null
-                            || ValueAndConditionEvaluator.EvaluatePrerequisites(q.Repeatable.Prerequisites, localCtx);
-                        if (canRepeat)
+                        if (willResetRepeatable)
                         {
                             card.CompletedQuests.Remove(entry.AttributeType);
                             card.QuestProgress[entry.AttributeType] = 0;
                         }
                         else
                         {
+                            card.QuestProgress[entry.AttributeType] = storedProgress;
+                            SyncExplicitQuestAttributeFloor(card, entry.AttributeType, storedProgress);
+                            card.MarkAttributeDirty();
+                            ctx.OnQuestUpdated?.Invoke(card, entry.AttributeType, prevProg, storedProgress, effectiveTarget);
                             card.CompletedQuests.Add(entry.AttributeType);
                         }
                     }
                     else
                     {
+                        card.QuestProgress[entry.AttributeType] = storedProgress;
+                        SyncExplicitQuestAttributeFloor(card, entry.AttributeType, storedProgress);
+                        card.MarkAttributeDirty();
+                        ctx.OnQuestUpdated?.Invoke(card, entry.AttributeType, prevProg, storedProgress, effectiveTarget);
                         card.CompletedQuests.Add(entry.AttributeType);
                         break;
                     }
@@ -3411,7 +3540,8 @@ public static class AbilityExecutor
                 var entry = q.Entries.FirstOrDefault(e => string.Equals(e.AttributeType, questAttr, StringComparison.OrdinalIgnoreCase));
                 if (entry != null)
                 {
-                    ctx.OnQuestUpdated?.Invoke(card, entry.AttributeType, prevProg, nextProg, entry.Target);
+                    double effectiveTarget = HextechQuestHelper.GetEffectiveQuestTarget(entry.Target, cardHasQuestMaster);
+                    ctx.OnQuestUpdated?.Invoke(card, entry.AttributeType, prevProg, nextProg, effectiveTarget);
                     break;
                 }
             }

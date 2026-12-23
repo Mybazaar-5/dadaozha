@@ -36,8 +36,19 @@ public sealed partial class GameLocatorService
     /// 自动探测首个有效的游戏安装目录。
     /// </summary>
     public GameInstallInfo? AutoLocate(string? preferredDirectory = null)
+        => AutoLocate(preferredDirectory, hubBaseDirectoryOverride: null, extraOfficialCandidates: null, skipSystemProbe: false);
+
+    internal GameInstallInfo? AutoLocate(
+        string? preferredDirectory,
+        string? hubBaseDirectoryOverride,
+        IEnumerable<string>? extraOfficialCandidates = null,
+        bool skipSystemProbe = false)
     {
-        foreach ((string candidate, string sourceHint) in EnumerateCandidates(preferredDirectory))
+        foreach ((string candidate, string sourceHint) in EnumerateCandidates(
+            preferredDirectory,
+            hubBaseDirectoryOverride,
+            extraOfficialCandidates,
+            skipSystemProbe))
         {
             GameInstallInfo info = InspectGameDirectory(candidate, sourceHint);
             if (info.IsValidGameInstall)
@@ -53,9 +64,20 @@ public sealed partial class GameLocatorService
     /// 枚举所有探测到的有效游戏安装目录（去重）。
     /// </summary>
     public List<GameInstallInfo> DiscoverAll(string? preferredDirectory = null)
+        => DiscoverAll(preferredDirectory, hubBaseDirectoryOverride: null, extraOfficialCandidates: null, skipSystemProbe: false);
+
+    internal List<GameInstallInfo> DiscoverAll(
+        string? preferredDirectory,
+        string? hubBaseDirectoryOverride,
+        IEnumerable<string>? extraOfficialCandidates = null,
+        bool skipSystemProbe = false)
     {
         var found = new List<GameInstallInfo>();
-        foreach ((string candidate, string sourceHint) in EnumerateCandidates(preferredDirectory))
+        foreach ((string candidate, string sourceHint) in EnumerateCandidates(
+            preferredDirectory,
+            hubBaseDirectoryOverride,
+            extraOfficialCandidates,
+            skipSystemProbe))
         {
             GameInstallInfo info = InspectGameDirectory(candidate, sourceHint);
             if (info.IsValidGameInstall)
@@ -65,6 +87,40 @@ public sealed partial class GameLocatorService
         }
 
         return found;
+    }
+
+    /// <summary>
+    /// 定位本机已安装的官方 / Steam 游戏目录（排除独立分轨客户端，优先纯英文与 Steam 受管路径）。
+    /// </summary>
+    public GameInstallInfo? LocateOfficialInstall(string? preferredOfficialHint = null)
+        => LocateOfficialInstall(preferredOfficialHint, hubBaseDirectoryOverride: null, extraOfficialCandidates: null, skipSystemProbe: false);
+
+    internal GameInstallInfo? LocateOfficialInstall(
+        string? preferredOfficialHint,
+        string? hubBaseDirectoryOverride,
+        IEnumerable<string>? extraOfficialCandidates = null,
+        bool skipSystemProbe = false)
+    {
+        if (!string.IsNullOrWhiteSpace(preferredOfficialHint))
+        {
+            GameInstallInfo hinted = InspectGameDirectory(preferredOfficialHint, "官方客户端来源目录");
+            if (hinted.IsValidGameInstall && !hinted.IsIsolatedStandalone && !hinted.HasNonAsciiPath)
+            {
+                return hinted;
+            }
+        }
+
+        List<GameInstallInfo> all = DiscoverAll(
+            preferredDirectory: null,
+            hubBaseDirectoryOverride: hubBaseDirectoryOverride,
+            extraOfficialCandidates: extraOfficialCandidates,
+            skipSystemProbe: skipSystemProbe);
+
+        return all
+            .Where(x => x.IsValidGameInstall && !x.IsIsolatedStandalone)
+            .OrderByDescending(x => !x.HasNonAsciiPath)
+            .ThenByDescending(x => x.IsSteamManagedDirectory)
+            .FirstOrDefault();
     }
 
     /// <summary>
@@ -146,15 +202,56 @@ public sealed partial class GameLocatorService
         };
     }
 
-    private IEnumerable<(string Path, string SourceHint)> EnumerateCandidates(string? preferredDirectory)
+    private IEnumerable<(string Path, string SourceHint)> EnumerateCandidates(
+        string? preferredDirectory,
+        string? hubBaseDirectoryOverride = null,
+        IEnumerable<string>? extraOfficialCandidates = null,
+        bool skipSystemProbe = false)
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var deferredNonAscii = new List<(string Path, string SourceHint)>();
 
         static string Clean(string path) => NormalizeDirPath(path);
 
-        // 0. 始终最优先探测与 BazaarHub 同级或上级目录的独立分轨客户端（彻底脱离 Steam 自动更新影响）
-        string baseDir = Clean(AppContext.BaseDirectory);
+        // 0. 用户已选/上次记住的路径始终享有最高优先级（防止切回 Steam 目录后被独立端强行拉回）
+        if (!string.IsNullOrWhiteSpace(preferredDirectory))
+        {
+            string p = Clean(preferredDirectory);
+            if (p.Length > 0 && seen.Add(p))
+            {
+                yield return (p, "上次记住的路径");
+            }
+        }
+
+        // 1. 探测纯英文安全独立客户端候选（含推荐回落目录 <Drive>:\DadaozhaClient 与同级纯英文 GameClient）
+        //    严禁把含中文/非英文字符的旧 GameClient 排在纯英文 Steam 目录前面！
+        string rawBaseDir = string.IsNullOrWhiteSpace(hubBaseDirectoryOverride)
+            ? AppContext.BaseDirectory
+            : hubBaseDirectoryOverride;
+        string baseDir = Clean(rawBaseDir);
         string parentDir = string.IsNullOrEmpty(baseDir) ? string.Empty : Clean(Path.GetDirectoryName(baseDir) ?? string.Empty);
+
+        var standaloneProbeList = new List<string>();
+        var standaloneProbeSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddStandaloneProbe(string? dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            string cleaned = Clean(dir);
+            if (cleaned.Length > 0 && standaloneProbeSeen.Add(cleaned))
+            {
+                standaloneProbeList.Add(cleaned);
+            }
+        }
+
+        if (!skipSystemProbe)
+        {
+            foreach (string safeDir in StandaloneClientService.EnumerateSafeStandaloneDirectories(baseDir))
+            {
+                AddStandaloneProbe(safeDir);
+            }
+        }
+
         string[] localStandaloneCandidates =
         {
             string.IsNullOrEmpty(baseDir) ? string.Empty : Clean(Path.Combine(baseDir, StandaloneClientService.DefaultFolderName)),
@@ -165,92 +262,141 @@ public sealed partial class GameLocatorService
         };
         foreach (string localCand in localStandaloneCandidates)
         {
-            if (localCand.Length > 0 && StandaloneClientService.TryReadManifest(localCand, out _) && seen.Add(localCand))
-            {
-                yield return (localCand, "独立分轨客户端");
-            }
+            AddStandaloneProbe(localCand);
         }
 
-        if (!string.IsNullOrWhiteSpace(preferredDirectory))
+        foreach (string cand in standaloneProbeList)
         {
-            string p = Clean(preferredDirectory);
-            if (p.Length > 0 && seen.Add(p))
+            if (!StandaloneClientService.TryReadManifest(cand, out _)) continue;
+            if (!seen.Add(cand)) continue;
+
+            if (!StandaloneClientService.HasNonAsciiPath(cand))
             {
-                yield return (p, "上次记住的路径");
+                yield return (cand, "独立分轨客户端");
+            }
+            else
+            {
+                deferredNonAscii.Add((cand, "独立分轨客户端"));
             }
         }
 
+        // 2. 纯英文同级绿色版目录（无清单）
         foreach (string localCand in localStandaloneCandidates)
         {
-            if (localCand.Length > 0 && seen.Add(localCand))
+            if (localCand.Length == 0 || !seen.Add(localCand)) continue;
+
+            if (!StandaloneClientService.HasNonAsciiPath(localCand))
             {
                 yield return (localCand, "本地独立绿色版目录");
             }
+            else
+            {
+                deferredNonAscii.Add((localCand, "本地独立绿色版目录"));
+            }
         }
 
-        // 1. 通过注册表读取 Steam 根目录并解析 libraryfolders.vdf
-        foreach (string steamRoot in GetSteamRootsFromRegistry())
+        // 3. 官方 / Steam 候选（纯英文优先产出，含中文目录统一降级到最后兜底）
+        if (extraOfficialCandidates != null)
         {
-            string direct = Clean(Path.Combine(steamRoot, "steamapps", "common", GameFolderName));
-            if (direct.Length > 0 && seen.Add(direct))
+            foreach (string extra in extraOfficialCandidates)
             {
-                yield return (direct, "Steam 注册表默认库");
-            }
-
-            foreach (string libPath in ParseSteamLibraryFolders(steamRoot))
-            {
-                string fromVdf = Clean(Path.Combine(libPath, "steamapps", "common", GameFolderName));
-                if (fromVdf.Length > 0 && seen.Add(fromVdf))
+                string cleaned = Clean(extra);
+                if (cleaned.Length == 0 || !seen.Add(cleaned)) continue;
+                if (!StandaloneClientService.HasNonAsciiPath(cleaned))
                 {
-                    yield return (fromVdf, "Steam libraryfolders.vdf");
+                    yield return (cleaned, "Steam 官方目录");
+                }
+                else
+                {
+                    deferredNonAscii.Add((cleaned, "Steam 官方目录"));
                 }
             }
         }
 
-        // 2. 尝试读取 Steam 游戏卸载项注册表（AppId 或 DisplayName）
-        foreach (string uninstallPath in GetInstallLocationsFromUninstallRegistry())
+        if (!skipSystemProbe)
         {
-            string clean = Clean(uninstallPath);
-            if (clean.Length > 0 && seen.Add(clean))
+            // 3A. 通过注册表读取 Steam 根目录并解析 libraryfolders.vdf
+            foreach (string steamRoot in GetSteamRootsFromRegistry())
             {
-                yield return (clean, "Windows 安装注册表");
+                string direct = Clean(Path.Combine(steamRoot, "steamapps", "common", GameFolderName));
+                if (direct.Length > 0 && seen.Add(direct))
+                {
+                    if (!StandaloneClientService.HasNonAsciiPath(direct))
+                        yield return (direct, "Steam 注册表默认库");
+                    else
+                        deferredNonAscii.Add((direct, "Steam 注册表默认库"));
+                }
+
+                foreach (string libPath in ParseSteamLibraryFolders(steamRoot))
+                {
+                    string fromVdf = Clean(Path.Combine(libPath, "steamapps", "common", GameFolderName));
+                    if (fromVdf.Length > 0 && seen.Add(fromVdf))
+                    {
+                        if (!StandaloneClientService.HasNonAsciiPath(fromVdf))
+                            yield return (fromVdf, "Steam libraryfolders.vdf");
+                        else
+                            deferredNonAscii.Add((fromVdf, "Steam libraryfolders.vdf"));
+                    }
+                }
             }
-        }
 
-        // 3. 遍历本机所有就绪固定磁盘的常见路径
-        DriveInfo[] drives;
-        try
-        {
-            drives = DriveInfo.GetDrives();
-        }
-        catch
-        {
-            yield break;
-        }
+            // 3B. 尝试读取 Steam 游戏卸载项注册表（AppId 或 DisplayName）
+            foreach (string uninstallPath in GetInstallLocationsFromUninstallRegistry())
+            {
+                string clean = Clean(uninstallPath);
+                if (clean.Length > 0 && seen.Add(clean))
+                {
+                    if (!StandaloneClientService.HasNonAsciiPath(clean))
+                        yield return (clean, "Windows 安装注册表");
+                    else
+                        deferredNonAscii.Add((clean, "Windows 安装注册表"));
+                }
+            }
 
-        foreach (DriveInfo drive in drives)
-        {
-            if (drive.DriveType != DriveType.Fixed) continue;
-            bool isReady;
+            // 3C. 遍历本机所有就绪固定磁盘的常见路径
+            DriveInfo[] drives;
             try
             {
-                isReady = drive.IsReady;
+                drives = DriveInfo.GetDrives();
             }
             catch
             {
-                continue;
+                drives = Array.Empty<DriveInfo>();
             }
-            if (!isReady) continue;
 
-            string root = drive.RootDirectory.FullName;
-            foreach (string rel in RelativeSteamSubPaths)
+            foreach (DriveInfo drive in drives)
             {
-                string cand = Clean(Path.Combine(root, rel));
-                if (cand.Length > 0 && seen.Add(cand))
+                if (drive.DriveType != DriveType.Fixed) continue;
+                bool isReady;
+                try
                 {
-                    yield return (cand, $"全盘扫描 ({drive.Name.TrimEnd('\\')})");
+                    isReady = drive.IsReady;
+                }
+                catch
+                {
+                    continue;
+                }
+                if (!isReady) continue;
+
+                string root = drive.RootDirectory.FullName;
+                foreach (string rel in RelativeSteamSubPaths)
+                {
+                    string cand = Clean(Path.Combine(root, rel));
+                    if (cand.Length > 0 && seen.Add(cand))
+                    {
+                        if (!StandaloneClientService.HasNonAsciiPath(cand))
+                            yield return (cand, $"全盘扫描 ({drive.Name.TrimEnd('\\')})");
+                        else
+                            deferredNonAscii.Add((cand, $"全盘扫描 ({drive.Name.TrimEnd('\\')})"));
+                    }
                 }
             }
+        }
+
+        // 4. 最后兜底：仅当本机完全找不到纯英文路径时，才返回含中文/非英文字符的旧目录（供界面告警与一键迁移）
+        foreach (var item in deferredNonAscii)
+        {
+            yield return item;
         }
     }
 

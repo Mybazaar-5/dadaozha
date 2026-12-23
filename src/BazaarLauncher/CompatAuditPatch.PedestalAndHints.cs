@@ -3213,7 +3213,10 @@ internal static partial class CompatAuditPatch
                 }
             }
 
-            if (curStateName != "LevelUpState")
+            // BUG-4TA5 根治：Events.StateChanged 同帧广播中 BoardManager.OnStateChanged 先于 LevelUpVisualController.OnStateChanged 触发；
+            // 非战斗跨态交由单一权威根入口 UpperAreaLevelUpVisualOnStateChangedPostfix 静默收口，杜绝同帧抢跑误打红牌，仅进战立刻强清。
+            bool isCombatState = curStateName is "CombatState" or "PVPCombatState" or "ReplayState";
+            if (curStateName != "LevelUpState" && (isCombatState || !_uafLevelUpVisualHookInstalled))
             {
                 HideStaleLevelUpVisualsIfOutsideLevelUp("OnStateChanged:" + curStateName);
             }
@@ -3386,7 +3389,9 @@ internal static partial class CompatAuditPatch
             if (!mainActive && !hpActive) return;
 
             bool shouldLoop = _lvlVisShouldLoopField?.GetValue(lvlCtrl) is not bool sl || sl;
-            bool tlPlaying = IsPlayableDirectorObjectPlayingSafe(_lvlVisTimelineField?.GetValue(lvlCtrl));
+            var tlObj = _lvlVisTimelineField?.GetValue(lvlCtrl);
+            bool tlPlaying = IsPlayableDirectorObjectPlayingSafe(tlObj);
+            bool tlAtEnd = IsPlayableDirectorAtOrPastEndSafe(tlObj);
             bool isCombatOrReplay = IsCombatOrReplayState();
             float nowUnscaled = Time.unscaledTime;
             bool isWithinGrace = _levelUpExitGraceUntilUnscaled > 0f && nowUnscaled < _levelUpExitGraceUntilUnscaled;
@@ -3403,7 +3408,7 @@ internal static partial class CompatAuditPatch
                 bool justStarted = _lsuLastLevelUpStartRealtime > 0f && (nowUnscaled - _lsuLastLevelUpStartRealtime) < 2.2f;
                 if (tlPlaying && justStarted)
                 {
-                    _levelUpExitGraceUntilUnscaled = Math.Max(_levelUpExitGraceUntilUnscaled, nowUnscaled + 1.8f);
+                    _levelUpExitGraceUntilUnscaled = Math.Max(_levelUpExitGraceUntilUnscaled, nowUnscaled + 2.2f);
                     string curAppName = appState?.GetType().Name ?? string.Empty;
                     if (!string.IsNullOrEmpty(curAppName))
                     {
@@ -3419,17 +3424,13 @@ internal static partial class CompatAuditPatch
                 isCombatOrReplayState: isCombatOrReplay,
                 isWithinExitGraceWindow: isWithinGrace,
                 shouldLoop: shouldLoop,
-                isTimelinePlaying: tlPlaying);
+                isTimelinePlaying: tlPlaying,
+                isTimelineAtOrPastEnd: tlAtEnd);
 
             if (action == ClientLifecycleDecisionMath.LevelUpBannerExitAction.AllowGracefulOutro)
                 return;
 
-            if (_lvlVisResetMethod != null && _lvlVisResetMethod.DeclaringType.IsInstanceOfType(lvlCtrl))
-            {
-                _lvlVisResetMethod.Invoke(lvlCtrl, null);
-            }
-            if (mainGo != null && mainGo.activeSelf) mainGo.SetActive(false);
-            if (hpGo != null && hpGo.activeSelf) hpGo.SetActive(false);
+            ResetLevelUpVisualControllerClean(lvlCtrl);
 
             if (action == ClientLifecycleDecisionMath.LevelUpBannerExitAction.SilentResetStoppedTimeline)
                 return;

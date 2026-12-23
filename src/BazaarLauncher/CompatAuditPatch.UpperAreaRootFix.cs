@@ -253,6 +253,7 @@ internal static partial class CompatAuditPatch
     private static Type _uafSpineSkeletonAnimType;
     private static Type _uafSpineSkeletonPartsType;
     private static bool _uafInR12Evict;
+    private static bool _uafLevelUpVisualHookInstalled;
 
     // 诊断计数
     private static int _uafSerializedQueuedCount;
@@ -537,12 +538,15 @@ internal static partial class CompatAuditPatch
             var lvlVisOnStateChanged = AccessTools.Method(typeof(LevelUpVisualController), "OnStateChanged", new[] { typeof(StateChangedEvent) });
             if (lvlVisOnStateChanged != null)
             {
-                patcher.TryPatchMethod(
+                if (patcher.TryPatchMethod(
                     lvlVisOnStateChanged,
                     prefix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaLevelUpVisualOnStateChangedPrefix)),
                     postfix: AccessTools.Method(typeof(CompatAuditPatch), nameof(UpperAreaLevelUpVisualOnStateChangedPostfix)),
                     optional: true,
-                    label: "Compat.UpperAreaRootFix.LevelUpVisualController.OnStateChanged");
+                    label: "Compat.UpperAreaRootFix.LevelUpVisualController.OnStateChanged"))
+                {
+                    _uafLevelUpVisualHookInstalled = true;
+                }
             }
 
             var awaitPickerExit = AccessTools.Method(tiType, "AwaitEncounterPickerExit", Type.EmptyTypes);
@@ -1479,6 +1483,7 @@ internal static partial class CompatAuditPatch
         {
             if (IsUnityObjectAlive(__instance))
             {
+                _uafLevelUpVisualHookInstalled = true;
                 lock (_upperAreaTrackLock)
                 {
                     _cachedLevelUpVisualCtrlRef = new WeakReference<object>(__instance);
@@ -1491,7 +1496,7 @@ internal static partial class CompatAuditPatch
                 {
                     return false;
                 }
-                _levelUpExitGraceUntilUnscaled = Time.unscaledTime + 1.8f;
+                _levelUpExitGraceUntilUnscaled = Time.unscaledTime + 2.2f;
             }
         }
         catch { }

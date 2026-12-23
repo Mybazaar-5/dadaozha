@@ -479,6 +479,14 @@ public sealed class RunEngine
 
     public Outcome StartRun()
     {
+        lock (_run.SyncRoot)
+        {
+            return StartRunCore();
+        }
+    }
+
+    private Outcome StartRunCore()
+    {
         var o = new Outcome();
         _run.CustomRules = ResolveEffectiveRulesForStart();
         // 每日同种子挑战（特殊模式 #3 修复）：强制按今日 UTC+8 刷新 DailyChallengeDate、当日主种子与词条集合（修复跨日复用昨日配方 Bug），
@@ -579,6 +587,7 @@ public sealed class RunEngine
         _run.IsInHextechSelection = false;
         _run.HextechLavishSpenderGoldSpent = 0;
         _run.HextechObsidianForgingDayCounter = 0;
+        _run.HextechWholesaleDailyProcs = 0;
         _run.LastSelectedMonsterWasHighDifficulty = false;
         _run.PendingEncounterExitXp = 0;
         _run.GainedHourXpThisHour = false;
@@ -1342,7 +1351,7 @@ public sealed class RunEngine
     /// <summary>
     /// 跨入第 N 天（day &gt; 1）时将玩家勾选且锁定于该天的官方奇遇排入 0 耗时待执行队列（按 TriggeredScheduledOfficialEventIds 去重防读档重刷）。
     /// </summary>
-    private const string ThievesGuildEncounterId = "e792b6a6-2f85-4190-8e3c-002d2736d03d";
+    private const string ThievesGuildEncounterId = ShopEngine.ThievesGuildEncounterId;
 
     private void EnqueueScheduledOfficialEventsForDay(int day)
     {
@@ -1756,6 +1765,20 @@ public sealed class RunEngine
                 }
             }
         }
+        else if (string.Equals(aug.Id, HextechAugmentCatalog.QuestMasterId, StringComparison.OrdinalIgnoreCase))
+        {
+            // 速成宗师（hex_g_quest_master）：选到瞬间立即将手上/背包内已达到减半进度需求的存量物品任务（如 5/8 腐朽圣像）
+            // 当场结算完成，并同步拉齐进度至原始 Target 与下发完成奖励事件。
+            var p1Quest = BuildCorePlayerFromRun();
+            var questBatch = OutOfCombatController.ReconcileQuestsForQuestMaster(
+                p1Quest,
+                _repo,
+                _rng,
+                activeEncounterCard: _run.CurrentEncounterCoreCard,
+                selectionCards: CollectSelectionCoreCards(),
+                forceQuestMaster: true);
+            ApplyOutOfCombatBatchWithDirty(p1Quest, questBatch, events, syncBoardDiffs: true, dirtyCardIds: dirtyCardIds);
+        }
 
         RecalculateAurasAndSyncBoard(events, dirtyCardIds);
         if (string.Equals(aug.Id, "hex_p_pocket_fold", StringComparison.OrdinalIgnoreCase))
@@ -1804,6 +1827,62 @@ public sealed class RunEngine
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// 棱彩海克斯「大宗批发（hex_p_bulk_wholesale）」：
+    /// 仅在商店购买物品（Item、非免费/战利品/升级）成功后触发；
+    /// 若当日触发次数 &lt; 2 且储藏箱（Stash）有足够空间，按 35% 概率在储藏箱额外免费生成 1 张同品阶、无附魔的副本；
+    /// 储藏箱已满时不触发且不扣除当日次数。
+    /// </summary>
+    private void TryApplyBulkWholesaleOnShopPurchase(
+        RunState.CardEntry boughtEntry,
+        CardInstance boughtCore,
+        bool wasFreeCandidate,
+        List<IGameSimEvent> events,
+        HashSet<string> dirtyCardIds)
+    {
+        if (!StartSelectionDone) return;
+        if (_run.State != ERunState.Encounter) return;
+        if (boughtEntry.Type != ECardType.Item) return;
+        if (_run.SelectionRules.SelectionIsFree || wasFreeCandidate) return;
+        if (!HextechAugmentCatalog.CanTriggerBulkWholesale(_run.ActiveHextechIds, _run.HextechWholesaleDailyProcs, hasStashSpace: true))
+            return;
+
+        var cloneCore = new CardInstance(boughtCore.Template, boughtCore.Tier, enchantment: null, _shop.NewId("itm"));
+        EnsureMetadataOverridesInitialized();
+        _run.MetadataOverrides?.ApplyToCard(cloneCore);
+
+        _run.StashGrid.UnlockedMask = 1023;
+        bool hasStashSpace = _run.StashGrid.CountFreeUnlockedSlots() >= cloneCore.SlotWidth;
+        if (!HextechAugmentCatalog.TryRollBulkWholesaleTrigger(
+                _run.ActiveHextechIds,
+                _run.HextechWholesaleDailyProcs,
+                hasStashSpace,
+                _rng))
+        {
+            return;
+        }
+
+        var spawned = RegisterSpawnedCoreCardCore(
+            cloneCore,
+            EInventorySection.Stash,
+            preferredSlot: -1,
+            emitSpawnEvent: true,
+            events,
+            allowSectionFallback: false);
+        if (spawned == null)
+            return;
+
+        _run.HextechWholesaleDailyProcs++;
+        dirtyCardIds.Add(spawned.InstanceId);
+        RecalculateAurasAndSyncBoard(events, dirtyCardIds);
+        LogBoardAudit(
+            "HextechBulkWholesale",
+            spawned.InstanceId,
+            spawned.TemplateId.ToString(),
+            "ShopCopy",
+            $"{spawned.Section}:{spawned.Socket} (daily={_run.HextechWholesaleDailyProcs}/{HextechAugmentCatalog.BulkWholesaleDailyLimit})");
     }
 
     private void ApplyLavishSpenderOnShopSpend(int goldSpent, List<IGameSimEvent> events, HashSet<string> dirtyCardIds)
@@ -1995,6 +2074,14 @@ public sealed class RunEngine
     }
 
     public Outcome Handle(INetCommand command)
+    {
+        lock (_run.SyncRoot)
+        {
+            return HandleCore(command);
+        }
+    }
+
+    private Outcome HandleCore(INetCommand command)
     {
         _shop.ActiveRules = _run.CustomRules;
         if (_runEnded || _run.State is ERunState.EndRunVictory or ERunState.EndRunDefeat or ERunState.Shutdown)
@@ -2248,22 +2335,49 @@ public sealed class RunEngine
         bool directToStashByShopRule = !string.IsNullOrWhiteSpace(_run.CurrentEncounterId)
             && _repo.GetCard(_run.CurrentEncounterId)?.ShopRules?.PurchaseDirectToStash == true;
         EInventorySection requestedSection = cmd.Section ?? EInventorySection.Hand;
-        EInventorySection targetSection = (directToStashByShopRule || _run.IsHandLockedNow)
+        bool forceStashFirst = directToStashByShopRule || _run.IsHandLockedNow;
+        EInventorySection targetSection = forceStashFirst
             ? EInventorySection.Stash
             : requestedSection;
-        int desiredSlot = (directToStashByShopRule || _run.IsHandLockedNow)
-            ? -1
+        int desiredSlot = forceStashFirst
+            ? (requestedSection == EInventorySection.Stash && cmd.TargetSockets is { Count: > 0 }
+                ? cmd.TargetSockets.Min(s => (int)s)
+                : -1)
             : (cmd.TargetSockets is { Count: > 0 } ? cmd.TargetSockets.Min(s => (int)s) : -1);
+        List<EContainerSocketId>? initialTargetSockets = forceStashFirst
+            ? (requestedSection == EInventorySection.Stash ? cmd.TargetSockets : null)
+            : cmd.TargetSockets;
 
         var preMoveSnapshot = SnapshotPlayerItemPlacements();
         var movedEntries = new List<(RunState.CardEntry Entry, EContainerSocketId NewSocket, EInventorySection Section)>();
-        bool placed = TryPlaceIntoSection(card, coreCard, targetSection, desiredSlot, movedEntries, out bool usedDegradedFallback, cmd.TargetSockets);
+        bool placed = TryPlaceIntoSection(card, coreCard, targetSection, desiredSlot, movedEntries, out bool usedDegradedFallback, initialTargetSockets);
+
+        // BUG-32AF：四维背包 H2 等 PurchaseDirectToStash 商店在手牌未焊死且储藏箱放不下时，
+        // 自动优雅回退尝试放入手牌区（若玩家本来拖向手牌区则优先尊重 cmd.TargetSockets，否则自动寻位），
+        // 仅当储藏箱与手牌区均放不下（或手牌焊死态且储藏箱已满）时才拒买。
+        if (!placed && directToStashByShopRule && !_run.IsHandLockedNow)
+        {
+            int fallbackDesiredSlot = requestedSection == EInventorySection.Hand && cmd.TargetSockets is { Count: > 0 }
+                ? cmd.TargetSockets.Min(s => (int)s)
+                : -1;
+            List<EContainerSocketId>? fallbackTargetSockets = requestedSection == EInventorySection.Hand
+                ? cmd.TargetSockets
+                : null;
+            movedEntries.Clear();
+            placed = TryPlaceIntoSection(card, coreCard, EInventorySection.Hand, fallbackDesiredSlot, movedEntries, out usedDegradedFallback, fallbackTargetSockets);
+            if (placed)
+            {
+                targetSection = EInventorySection.Hand;
+            }
+        }
 
         if (!placed)
         {
-            string rejectReason = targetSection == EInventorySection.Stash
-                ? "储藏箱空间不足，无法放入该物品"
-                : "手牌区空间不足，无法放入该物品";
+            string rejectReason = directToStashByShopRule && !_run.IsHandLockedNow
+                ? "储藏箱与手牌区空间均不足，无法放入该物品"
+                : (targetSection == EInventorySection.Stash
+                    ? "储藏箱空间不足，无法放入该物品"
+                    : "手牌区空间不足，无法放入该物品");
             LogBoardAudit("BuyCard", id, card.TemplateId.ToString(), "Shelf", $"{requestedSection}:{desiredSlot}", rejectReason);
             return NotAllowed(rejectReason);
         }
@@ -2272,6 +2386,7 @@ public sealed class RunEngine
             o.AppendStateSyncAtTail = true;
 
         int goldBeforeBuy = gold;
+        bool wasFreeCandidate = card.IsFreeCandidate;
         if (buyPrice > 0)
             _run.AdjustBasePlayerAttribute(EPlayerAttributeType.Gold, -buyPrice, minBase: 0);
         int goldAfterSpend = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Gold, 0);
@@ -2334,6 +2449,8 @@ public sealed class RunEngine
             DispatchPlayerAttributeChanged("Gold", goldBeforeBuy, goldAfterSpend, o.Events);
             ApplyLavishSpenderOnShopSpend(buyPrice, o.Events, o.DirtyCardIds);
         }
+
+        TryApplyBulkWholesaleOnShopPurchase(card, coreCard, wasFreeCandidate, o.Events, o.DirtyCardIds);
 
         RecordChallengeForCard("TTriggerOnCardPurchased", card, buyPriceOverride: buyPrice, isFusion: false);
 
@@ -6584,6 +6701,7 @@ public sealed class RunEngine
         RemoveCombatTemporaryCardsFromPlayerCore(p1Core);
 
         // 7a. 战后永久状态回写（P0-40：严格传入持 _run.Cards[*].CoreCard 活引用的 p1Core；canonicalP2 走独立槽位并剥离 "opp_" 前缀）
+        int custom9BeforeCombatSync = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0);
         bool syncAsCanonicalP2 = isSymmetricHumanPvp && !selfIsCanonicalP1;
         string selfSimPlayerId = syncAsCanonicalP2 ? "opponent" : "player";
         string? stripPrefix = syncAsCanonicalP2 ? "opp_" : null;
@@ -6648,6 +6766,14 @@ public sealed class RunEngine
         p1Core.Attributes["Custom_9"] = _run.BasePlayerAttributes.GetValueOrDefault(
             "Custom_9", _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0));
         _run.RefreshCoreBuildBaseSnapshot(p1Core);
+        int custom9AfterCombatSync = _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0);
+        if (custom9AfterCombatSync != custom9BeforeCombatSync)
+        {
+            DispatchPlayerAttributeChanged("Custom_9", custom9BeforeCombatSync, custom9AfterCombatSync, despawnEvents);
+            p1Core.Attributes["Custom_9"] = _run.BasePlayerAttributes.GetValueOrDefault(
+                "Custom_9", _run.PlayerAttributes.GetValueOrDefault(EPlayerAttributeType.Custom_9, 0));
+            _run.RefreshCoreBuildBaseSnapshot(p1Core);
+        }
 
         // 7b. 派发 TTriggerOnFightEnded（必须传入 opponent: p2Core，使 Langxian 等含 TargetMode="Opponent" 条件的卡生效；
         // #6391 根治：PvE 战斗同时传入本场击败的野怪遭遇卡实例 encounterCard，使 Monster Tracker 等按 TriggerSource 品阶判定的技能正常生效）
@@ -6686,7 +6812,11 @@ public sealed class RunEngine
             _rng,
             opponent: p2Core,
             encounterCard: foughtEncounterCard);
-        ApplyOutOfCombatBatch(p1Core, fightEndedBatch, despawnEvents, syncBoardDiffs: true, xpType: EExperienceType.Combat);
+        ApplyOutOfCombatBatchWithDirty(p1Core, fightEndedBatch, despawnEvents, syncBoardDiffs: true, dirtyCardIds: o.DirtyCardIds, xpType: EExperienceType.Combat);
+        if (custom9AfterCombatSync != custom9BeforeCombatSync)
+        {
+            RecalculateAurasAndSyncBoard(despawnEvents, o.DirtyCardIds);
+        }
         RecordChallengeFightEnded(isPvp, fightOutcomeStr);
 
         // 7b-2. 清除战斗临时状态（Freeze/Slow/Haste/Flying/Heated/Chilled/CombatAdd），并登记战后首帧显式归零下发
@@ -10734,7 +10864,10 @@ public sealed class RunEngine
             var oldEntry = _run.Cards.GetValueOrDefault(delta.InstanceId) ?? FindEntryByCoreCard(delta.SourceCard);
             if (oldEntry == null) continue;
 
-            _run.TrackReagentTransformIfApplicable(delta.SourceCard, oldEntry);
+            // 防双计：若战中官方系统卡 [PlayerAttributes] Reagents Transformed 已通过 permSync.PlayerAttributeDeltas["Custom_9"]
+            // 统一上报永久增量，则不再在永久变形分支重复累加 Custom_9。
+            if (permSync.PlayerReagentsTransformedDelta <= 0 && !permSync.PlayerAttributeDeltas.ContainsKey("Custom_9"))
+                _run.TrackReagentTransformIfApplicable(delta.SourceCard, oldEntry);
             var oldSec = oldEntry.Section;
             int oldSlot = oldEntry.Socket.HasValue ? (int)oldEntry.Socket.Value : delta.TransformedReplacementCard.StartSlot;
             string oldLoc = $"{oldSec}:{oldEntry.Socket}";
@@ -10845,7 +10978,7 @@ public sealed class RunEngine
 
             int? minBase = pa switch
             {
-                EPlayerAttributeType.Gold or EPlayerAttributeType.Prestige or EPlayerAttributeType.Experience or EPlayerAttributeType.HealthRegen => 0,
+                EPlayerAttributeType.Gold or EPlayerAttributeType.Prestige or EPlayerAttributeType.Experience or EPlayerAttributeType.HealthRegen or EPlayerAttributeType.Custom_3 or EPlayerAttributeType.Custom_9 => 0,
                 EPlayerAttributeType.HealthMax => 1,
                 _ => null,
             };
@@ -10856,7 +10989,7 @@ public sealed class RunEngine
             if (_run.BasePlayerAttributes.TryGetValue(paKey, out double syncedBaseVal))
                 p1Core.Attributes[paKey] = syncedBaseVal;
 
-            if (pa == EPlayerAttributeType.Gold && nextVal > oldVal)
+            if (pa == EPlayerAttributeType.Gold && nextVal > oldVal && !permSync.PlayerAttributeDeltas.ContainsKey("Custom_3"))
                 _run.IncrementPlayerAttribute(EPlayerAttributeType.Custom_3, nextVal - oldVal);
             else if (pa == EPlayerAttributeType.Income && intDiff > 0)
                 events.Add(new GameSimEventPlayerIncomeGained((uint)intDiff));
@@ -10903,6 +11036,15 @@ public sealed class RunEngine
         int preferredSlot,
         bool emitSpawnEvent,
         List<IGameSimEvent> events)
+        => RegisterSpawnedCoreCardCore(core, preferredSection, preferredSlot, emitSpawnEvent, events, allowSectionFallback: true);
+
+    private RunState.CardEntry? RegisterSpawnedCoreCardCore(
+        CardInstance core,
+        EInventorySection? preferredSection,
+        int preferredSlot,
+        bool emitSpawnEvent,
+        List<IGameSimEvent> events,
+        bool allowSectionFallback)
     {
         ECardType cardType = ShopEngine.ParseCardType(core.Template.Type);
         if (cardType == ECardType.Item)
@@ -10986,7 +11128,7 @@ public sealed class RunEngine
             }
 
             BoardGrid placedGrid = primary;
-            if (!placed && fallback.CountFreeUnlockedSlots() >= core.SlotWidth)
+            if (!placed && allowSectionFallback && fallback.CountFreeUnlockedSlots() >= core.SlotWidth)
             {
                 placed = fallback.TryAddAuto(core);
                 if (placed)

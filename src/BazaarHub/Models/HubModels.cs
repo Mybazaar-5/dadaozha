@@ -49,6 +49,9 @@ public sealed class GameInstallInfo
     /// <summary>核心本体文件是否完整。</summary>
     public bool IsValidGameInstall => Exists && HasGameExecutable && HasManagedDirectory;
 
+    /// <summary>游戏目录路径是否包含中文或其他非英文字符（可能导致游戏内补丁加载异常）。</summary>
+    public bool HasNonAsciiPath => StandaloneClientService.HasNonAsciiPath(GameDirectory);
+
     /// <summary>规范化展示的已安装客户端插件版本号（去除四段末尾 .0 与 +metadata）。</summary>
     public string? DisplayPluginVersion
     {
@@ -88,6 +91,11 @@ public sealed class GameInstallInfo
         string trackTag = IsIsolatedStandalone
             ? "独立客户端 · 已隔离 Steam 更新"
             : (IsSteamManagedDirectory ? "Steam 目录 · 建议一键分轨" : "本地目录");
+
+        if (HasNonAsciiPath)
+        {
+            return $"当前目录路径包含中文或特殊字符（{trackTag}），可能导致无法进游戏，请迁到英文目录或切回 Steam";
+        }
 
         if (IsBepInExReady)
         {
@@ -204,7 +212,7 @@ public sealed class ServerProbeResult
 /// </summary>
 public static class LauncherConstants
 {
-    private const string FallbackHubVersion = "18.2";
+    private const string FallbackHubVersion = "18.3";
     public const string TargetOfficialClientVersion = "1.0.13638";
     public const string TargetOfficialSteamBuildId = "27551845";
 

@@ -81,6 +81,7 @@ public static class RunSnapshotSerializer
         public List<string>? TriggeredScheduledOfficialEventIds { get; set; }
         public string? ActiveOpeningEventId { get; set; }
         public List<string>? ActiveHextechIds { get; set; }
+        public int HextechWholesaleDailyProcs { get; set; }
         public int HextechStageIndex { get; set; }
         public int PendingHextechStage { get; set; }
         public List<string>? HextechOfferIds { get; set; }
@@ -530,6 +531,7 @@ public static class RunSnapshotSerializer
             TriggeredScheduledOfficialEventIds = run.TriggeredScheduledOfficialEventIds.Count > 0 ? new List<string>(run.TriggeredScheduledOfficialEventIds) : null,
             ActiveOpeningEventId = run.ActiveOpeningEventId,
             ActiveHextechIds = run.ActiveHextechIds.Count > 0 ? new List<string>(run.ActiveHextechIds) : null,
+            HextechWholesaleDailyProcs = Math.Max(0, run.HextechWholesaleDailyProcs),
             HextechStageIndex = run.HextechStageIndex,
             PendingHextechStage = run.PendingHextechStage,
             HextechOfferIds = run.HextechOfferIds.Count > 0 ? new List<string>(run.HextechOfferIds) : null,
@@ -1026,6 +1028,7 @@ public static class RunSnapshotSerializer
                     run.ActiveHextechIds.Add(hxId.Trim());
             }
         }
+        run.HextechWholesaleDailyProcs = Math.Max(0, dto.HextechWholesaleDailyProcs);
         if (dto.HextechOfferIds != null)
         {
             foreach (string offerId in dto.HextechOfferIds)

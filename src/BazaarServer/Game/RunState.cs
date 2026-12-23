@@ -117,6 +117,10 @@ public sealed class RunState
     /// <summary>每日同种子挑战当前小时内商店刷新计数（用于派生互不干扰的子种子流）。</summary>
     public int DailyRerollSequence { get; set; }
 
+    /// <summary>单局运行态细粒度互斥锁：串行化 RunEngine 命令写入与 /api/mods/active-bindings 等跨线程只读快照，杜绝并发枚举触发 Collection was modified。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public object SyncRoot { get; } = new();
+
     /// <summary>本局自定义卡视觉绑定变更版本号（随 Mod 卡生成/销毁递增，供响应头 X-Visual-Bindings-Rev 通知客户端增量拉取）。</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public int VisualBindingsRevision { get; set; }

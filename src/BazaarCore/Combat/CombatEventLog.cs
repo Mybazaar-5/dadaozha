@@ -346,6 +346,16 @@ public sealed class PostCombatPermanentSyncResult
     public List<CardPermanentSyncDelta> UpdatedCards { get; init; } = new();
     public List<CardInstance> SpawnedCards { get; init; } = new();
     public Dictionary<string, double> PlayerAttributeDeltas { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>本场战斗中该侧玩家因原料（Reagent）变形永久累计的官方 Custom_9 增量（来源于 PlayerAttributeDeltas["Custom_9"]）。</summary>
+    public int PlayerReagentsTransformedDelta
+        => PlayerAttributeDeltas.TryGetValue("Custom_9", out double delta) && double.IsFinite(delta)
+            ? (int)Math.Round(delta)
+            : 0;
+    /// <summary>本场战斗中该侧玩家因获取金币永久累计的官方 Custom_3 增量（来源于 PlayerAttributeDeltas["Custom_3"]）。</summary>
+    public int PlayerGoldGainedDelta
+        => PlayerAttributeDeltas.TryGetValue("Custom_3", out double delta) && double.IsFinite(delta)
+            ? (int)Math.Round(delta)
+            : 0;
     /// <summary>P0-04：战中玩家层 UntilEndOfDay / UntilEndOfHour 非瞬态属性同步差量。</summary>
     public Dictionary<string, double> PlayerDayAddDeltas { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, double> PlayerDayAdditiveMultDeltas { get; init; } = new(StringComparer.OrdinalIgnoreCase);

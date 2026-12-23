@@ -142,6 +142,30 @@ public sealed class PlayerState
     /// <summary>该玩家允许的单件物品最大非 Tiny 附魔槽数（默认 1，万物附魔/棱彩军械库最高 3）。</summary>
     public int MaxEnchantmentSlots { get; set; } = 1;
 
+    /// <summary>当前玩家侧显式激活的海克斯 ID 集合（独立于敌方，随 CloneForCombat 自动深拷贝，并与 Skills 虚拟海克斯技能互补）。</summary>
+    public HashSet<string> ActiveHextechIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>判定当前玩家侧是否激活指定海克斯（同时检查 ActiveHextechIds 与 Skills 中的虚拟海克斯技能卡）。</summary>
+    public bool HasActiveHextech(string? hexId)
+    {
+        if (string.IsNullOrWhiteSpace(hexId)) return false;
+        string canonical = hexId.Trim();
+        if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(canonical, out string parsedCanonical))
+            canonical = parsedCanonical;
+        if (ActiveHextechIds.Contains(canonical))
+            return true;
+        for (int i = 0; i < Skills.Count; i++)
+        {
+            string? tplId = Skills[i]?.Template?.Id;
+            if (HextechAugmentCatalog.TryParseAugmentIdFromCustomCardId(tplId, out string skillHexId)
+                && string.Equals(skillHexId, canonical, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>Phase 1A/1B 局级确定性元数据覆写表（RandomTags / RandomSize / AllMini）。</summary>
     public RunMetadataOverrides? MetadataOverrides { get; set; }
     public int Wins { get; set; }
@@ -1174,6 +1198,7 @@ public sealed class PlayerState
         clone.Hand.UnlockedMask = Hand.UnlockedMask;
         clone.Hand.IsCircular = Hand.IsCircular;
         clone.Stash.UnlockedMask = Stash.UnlockedMask;
+        foreach (var hxId in ActiveHextechIds) clone.ActiveHextechIds.Add(hxId);
         foreach (var exId in ExclusionSet) clone.ExclusionSet.Add(exId);
         clone.ExclusionSetInitialized = ExclusionSetInitialized;
         foreach (var (k, v) in Attributes) clone.Attributes[k] = v;

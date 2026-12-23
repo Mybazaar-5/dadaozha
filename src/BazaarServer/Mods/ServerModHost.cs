@@ -761,16 +761,54 @@ public sealed class ServerModHost
         return ordered;
     }
 
+    /// <summary>在 run.SyncRoot 锁保护下拷贝不可变内容选择快照（防御性拷贝 SelectedModIds 与历史覆写字典），供跨线程只读查询使用。</summary>
+    internal static RunContentSelection CaptureContentSelectionSnapshot(RunState? run)
+    {
+        if (run == null) return RunContentSelection.Empty;
+        lock (run.SyncRoot)
+        {
+            return CaptureContentSelectionSnapshotLocked(run);
+        }
+    }
+
+    internal static RunContentSelection CaptureContentSelectionSnapshotLocked(RunState? run)
+    {
+        var rules = run?.CustomRules;
+        if (rules == null) return RunContentSelection.Empty;
+        string[]? mods = rules.SelectedModIds is { Count: > 0 }
+            ? rules.SelectedModIds.ToArray()
+            : null;
+        var overrides = RunContentSelection.NormalizeOverrides(rules.HistoricalCardOverrides);
+        string? presetId = overrides != null && !string.IsNullOrWhiteSpace(rules.HistoricalPresetId)
+            ? rules.HistoricalPresetId.Trim()
+            : null;
+        if (mods == null && overrides == null && presetId == null)
+            return RunContentSelection.Empty;
+        return new RunContentSelection(mods, overrides, presetId);
+    }
+
     /// <summary>
     /// P0-18：统一从目标对局的有效隔离 ModRegistry（含递归依赖、历史版本卡覆写与两阶段 Patch 合并）收集实例级视觉绑定，
     /// 并对每一条绑定（含社区 Mod、历史覆写与全局 Mod）一律调用 BindToInstance(instanceId)！
+    /// 锁序纪律：先于 run.SyncRoot 外解析 effRegistry（仅占用 ServerModHost._gate），再单独持 run.SyncRoot 遍历 run 集合，杜绝嵌套锁死锁与并发 Collection was modified。
     /// </summary>
     public Dictionary<string, CustomCardVisualBinding> CollectActiveVisualBindings(RunState? run)
     {
-        var result = new Dictionary<string, CustomCardVisualBinding>(StringComparer.Ordinal);
-        if (run == null) return result;
+        if (run == null) return new Dictionary<string, CustomCardVisualBinding>(StringComparer.Ordinal);
+        var selection = CaptureContentSelectionSnapshot(run);
+        var effRegistry = ResolveEffectiveRegistryForMods(selection);
+        lock (run.SyncRoot)
+        {
+            return CollectActiveVisualBindingsLocked(run, effRegistry);
+        }
+    }
 
-        var effRegistry = ResolveEffectiveRegistryForMods(RunContentSelection.FromRules(run.CustomRules));
+    /// <summary>在调用方已持有 <see cref="RunState.SyncRoot"/> 时收集当前对局实例级视觉绑定（内部绝不获取 <see cref="_gate"/>）。</summary>
+    internal Dictionary<string, CustomCardVisualBinding> CollectActiveVisualBindingsLocked(
+        RunState run,
+        ModRegistry effRegistry)
+    {
+        var result = new Dictionary<string, CustomCardVisualBinding>(StringComparer.Ordinal);
         void TryAddInstanceBinding(string? instanceId, string? customId)
         {
             if (string.IsNullOrWhiteSpace(instanceId) || string.IsNullOrWhiteSpace(customId))
@@ -1380,10 +1418,10 @@ public sealed class ServerModHost
         return fallback;
     }
 
-    /// <summary>P0-18：返回指定对局有效的全量模板级视觉目录（统一从递归依赖与历史版本覆写后的隔离 ModRegistry 导出，并自动合入内置系统海克斯绑定）。</summary>
-    public IReadOnlyDictionary<string, CustomCardVisualBinding> GetVisualCatalogForRun(RunState? run)
+    /// <summary>P0-18：按不可变内容选择快照导出全量模板级视觉目录（不接触可变 RunState）。</summary>
+    public IReadOnlyDictionary<string, CustomCardVisualBinding> GetVisualCatalogForSelection(RunContentSelection? selection)
     {
-        var modBindings = ResolveEffectiveRegistryForMods(RunContentSelection.FromRules(run?.CustomRules)).VisualBindingsByCustomId;
+        var modBindings = ResolveEffectiveRegistryForMods(selection ?? RunContentSelection.Empty).VisualBindingsByCustomId;
         var merged = new Dictionary<string, CustomCardVisualBinding>(
             modBindings.Count + HextechAugmentCatalog.AllVisualBindingsByCustomId.Count,
             StringComparer.OrdinalIgnoreCase);
@@ -1393,6 +1431,10 @@ public sealed class ServerModHost
             merged[kv.Key] = kv.Value;
         return merged;
     }
+
+    /// <summary>P0-18：返回指定对局有效的全量模板级视觉目录（统一从递归依赖与历史版本覆写后的隔离 ModRegistry 导出，并自动合入内置系统海克斯绑定）。</summary>
+    public IReadOnlyDictionary<string, CustomCardVisualBinding> GetVisualCatalogForRun(RunState? run)
+        => GetVisualCatalogForSelection(CaptureContentSelectionSnapshot(run));
 
     /// <summary>按指定内容选择（Mod + 历史覆写）导出同构合并后的四层本地化词典。</summary>
     public MergedLocalizationExport ExportMergedLocalizationForMods(RunContentSelection? selection)

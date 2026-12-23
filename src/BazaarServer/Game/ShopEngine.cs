@@ -1206,7 +1206,7 @@ public sealed class ShopEngine
 
             bool IsEligibleEncounter(CardPool.CardTemplate enc)
             {
-                if (IsExcludedInRun(enc.Id) || IsBanned(enc.Id)) return false;
+                if (IsExcludedInRun(enc.Id) || IsBanned(enc.Id) || IsNextDayOpeningManagedEncounter(enc.Id)) return false;
                 if (!IsWithinOfficialDayWindow(enc, actualDay, (int)hour, hero, allowAmplifiedTravelAgent))
                     return false;
                 if (IsBlockedBySingleSpawn(enc))
@@ -1234,8 +1234,8 @@ public sealed class ShopEngine
             if (rawHourlyEvents.Count == 0)
                 rawHourlyEvents = _pool.Encounters(hero, "EventEncounter");
 
-            // 支持事件链（如 Burn it Down -> Burning Library、Thieves Guild Medallion -> Thieves Guild）
-            // 在运行期动态移除 GameMode.ExclusionSet 后豁免 maxDayTier 解锁入池
+            // 支持常规事件链（如 Burn it Down -> Burning Library）在运行期动态移除 GameMode.ExclusionSet 后豁免 maxDayTier 解锁入池；
+            // 由次日开日独立托管的事件（如 Thieves Guild）严禁提前混入当日普通小时池（BUG-D8ME）。
             var unlockedExclusionIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var tierExemptIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var allHourlyEvents = rawHourlyEvents.Where(IsEligibleEncounter).ToList();
@@ -1253,6 +1253,7 @@ public sealed class ShopEngine
                 allHourlyEvents = rawHourlyEvents
                     .Where(e => !IsExcludedInRun(e.Id) &&
                                 !IsBanned(e.Id) &&
+                                !IsNextDayOpeningManagedEncounter(e.Id) &&
                                 IsWithinOfficialDayWindow(e, actualDay, (int)hour, hero, allowAmplifiedTravelAgent) &&
                                 !CardPool.IsExcludedDevOrStoryTemplate(e) &&
                                 !string.Equals(e.Type, "CombatEncounter", StringComparison.OrdinalIgnoreCase))
@@ -1441,10 +1442,11 @@ public sealed class ShopEngine
                 ? middleEvents
                 : (nonMerchants.Count > 0 ? nonMerchants : GetNonMerchantFallbackPool());
 
-            // 动态排除解锁类遭遇（如卖盗贼徽章解锁 Thieves Guild）仅受当日实际访问 visitedTodayIds 约束，
-            // 不被自然发牌去重集 OfferedDayEncounterIds 阻塞，确保玩家再次消耗徽章/道具时可正常重召
+            // 动态排除解锁类遭遇（如 Burn it Down 解锁 Burning Library）仅受当日实际访问 visitedTodayIds 约束，
+            // 不被自然发牌去重集 OfferedDayEncounterIds 阻塞；但严格排除次日开日托管事件（如 Thieves Guild，BUG-D8ME）
             var prioritizedUnlocked = nonMerchants
                 .Where(e => unlockedExclusionIds.Contains(e.Id) &&
+                            !IsNextDayOpeningManagedEncounter(e.Id) &&
                             !IsBlockedBySingleSpawn(e) &&
                             (visitedTodayIds == null || !visitedTodayIds.Contains(e.Id)))
                 .ToList();
@@ -2262,6 +2264,21 @@ public sealed class ShopEngine
         _run.ExclusionSetInitialized = true;
     }
 
+    /// <summary>盗贼行会遭遇模板 ID（官服规则：卖出盗贼行会徽章后严格于次日开局 0 耗时触发，不进入当日普通小时池）。</summary>
+    public const string ThievesGuildEncounterId = "e792b6a6-2f85-4190-8e3c-002d2736d03d";
+
+    /// <summary>
+    /// 经全库 GameData.db 扫描确认：由次日开局队列（EnqueueScheduledOfficialEventsForDay）独立托管的 ExclusionSet 解锁事件。
+    /// 这些事件从 ExclusionSet 解锁后严禁在解锁当天被常规小时池或 prioritizedUnlocked 提前抽走（BUG-D8ME）。
+    /// </summary>
+    internal static readonly HashSet<string> NextDayOpeningManagedExclusionEventIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ThievesGuildEncounterId,
+    };
+
+    public static bool IsNextDayOpeningManagedEncounter(string? encounterId)
+        => !string.IsNullOrWhiteSpace(encounterId) && NextDayOpeningManagedExclusionEventIds.Contains(encounterId);
+
     private void TryIncludeDynamicallyUnlockedExclusionEvents(
         List<CardPool.CardTemplate> targetPool,
         string expectedType,
@@ -2276,8 +2293,9 @@ public sealed class ShopEngine
         foreach (string id in baseExclusions)
         {
             if (string.IsNullOrWhiteSpace(id)) continue;
-            // 仅当某模板原本位于 GameMode.ExclusionSet、却在运行期被事件（如 Burn it Down -> Burning Library、
-            // Thieves Guild Medallion -> Thieves Guild）移出时才解锁加入，并豁免 maxDayTier 拦截
+            // BUG-D8ME：次日开日独立托管的事件（如 Thieves Guild）严禁在卖出当天提前塞入普通小时池与 prioritizedUnlocked
+            if (IsNextDayOpeningManagedEncounter(id)) continue;
+            // 仅当某模板原本位于 GameMode.ExclusionSet、却在运行期被常规事件（如 Burn it Down -> Burning Library）移出时才解锁加入，并豁免 maxDayTier 拦截
             if (isExcludedInRun(id)) continue;
 
             var tpl = _pool.GetIfAssetValid(id);
@@ -7008,6 +7026,9 @@ public sealed class ShopEngine
         bool isExplicitId = HasExplicitIdListFor(spawnContext, coreTpl.Id);
         if (!isExplicitId)
         {
+            if (IsNextDayOpeningManagedEncounter(coreTpl.Id))
+                return false;
+
             if (CardPool.IsExcludedFromDynamicEncounterPool(coreTpl.Id, coreTpl.InternalName, poolTpl))
                 return false;
 

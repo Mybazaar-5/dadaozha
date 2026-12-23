@@ -8,6 +8,7 @@ public static class SessionRegistry
 {
     public sealed class Handle
     {
+        public string? Sid { get; init; }
         public RunState Run { get; init; }
         public RunEngine Engine { get; init; }
     }
@@ -28,7 +29,7 @@ public static class SessionRegistry
     }
 
     public static void Attach(string sid, RunState run, RunEngine engine)
-        => _map[sid] = new Handle { Run = run, Engine = engine };
+        => _map[sid] = new Handle { Sid = sid, Run = run, Engine = engine };
 
     public static Handle? Get(string sid) => _map.TryGetValue(sid, out var h) ? h : null;
 
