@@ -212,7 +212,7 @@ public sealed class ServerProbeResult
 /// </summary>
 public static class LauncherConstants
 {
-    private const string FallbackHubVersion = "18.3";
+    private const string FallbackHubVersion = "18.4";
     public const string TargetOfficialClientVersion = "1.0.13638";
     public const string TargetOfficialSteamBuildId = "27551845";
 

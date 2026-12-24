@@ -995,15 +995,19 @@ public static class ModEndpoints
             }
         }
 
-        // BUG-4TA5 并发 500 根治：严格遵循全服 Session.Gate + RunState.SyncRoot 双层并发纪律（严禁嵌套 ServerModHost._gate），
-        // 彻底根除并发 /commands 修改 run.Cards / DynamicStepTextOverrides / ActiveStageEffects / BlindBoxInstanceIds 时触发 Collection was modified。
+        // BUG-4TA5 & B294 并发根治：严格遵循全服 Session.Gate + RunState.SyncRoot 双层并发纪律；
+        // 当重战斗/重命令占用 Session.Gate 时，先短等 250ms，若仍繁忙且本会话已有最新只读快照则直接无阻塞返回缓存（支持 304 ETag），
+        // 彻底消除战斗期间轮询 /api/mods/active-bindings 连续 3001ms 超时与 503 风暴。
         var session = ResolveSessionForHandle(handle, sessions);
+        string? snapshotCacheKey = session?.Sid ?? handle?.Run?.RunId;
         bool enteredGate = false;
         if (session != null)
         {
+            bool hasCachedSnapshot = !string.IsNullOrEmpty(snapshotCacheKey) && ActiveBindingsSnapshotCache.ContainsKey(snapshotCacheKey);
+            TimeSpan gateTimeout = hasCachedSnapshot ? TimeSpan.FromMilliseconds(250) : TimeSpan.FromSeconds(5);
             try
             {
-                enteredGate = await session.Gate.WaitAsync(TimeSpan.FromSeconds(5), ctx.RequestAborted).ConfigureAwait(false);
+                enteredGate = await session.Gate.WaitAsync(gateTimeout, ctx.RequestAborted).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1015,6 +1019,8 @@ public static class ModEndpoints
             }
             if (!enteredGate && !ctx.RequestAborted.IsCancellationRequested)
             {
+                if (TryServeCachedActiveBindings(ctx, snapshotCacheKey, out var cachedRes))
+                    return cachedRes!;
                 ctx.Response.Headers["Retry-After"] = "1";
                 return Results.Json(new
                 {
@@ -1041,6 +1047,7 @@ public static class ModEndpoints
         string? handLockedBannerZh = null;
         int openingLagBurstMs = 0;
 
+        string etagSnapshot = string.Empty;
         try
         {
             var run = handle?.Run;
@@ -1071,6 +1078,7 @@ public static class ModEndpoints
             // 命中 If-None-Match 时直接 304 Not Modified 早退，避免高频轮询重复构建绑定表与目录。
             gameDataEtag = AttachGameDataEtagHeader(ctx);
             string etag = ComputeActiveBindingsEtag(runIdSnapshot, revision, resolvedModHash);
+            etagSnapshot = etag;
             ctx.Response.Headers["X-Visual-Bindings-Rev"] = revision.ToString();
             ctx.Response.Headers["X-Mod-Set-Hash"] = resolvedModHash;
             ctx.Response.Headers[HeaderNames.ETag] = etag;
@@ -1148,7 +1156,7 @@ public static class ModEndpoints
             }
         }
 
-        return Results.Json(new
+        string payloadJson = JsonSerializer.Serialize(new
         {
             ok = true,
             runId = runIdSnapshot,
@@ -1169,6 +1177,44 @@ public static class ModEndpoints
             handLockedBannerZh,
             openingLagBurstMs,
         }, JsonOpts);
+
+        if (!string.IsNullOrEmpty(snapshotCacheKey) && !string.IsNullOrEmpty(etagSnapshot))
+        {
+            CacheActiveBindingsSnapshot(snapshotCacheKey, new CachedActiveBindingsEntry(etagSnapshot, payloadJson, revision, resolvedModHash));
+        }
+
+        return Results.Content(payloadJson, "application/json; charset=utf-8");
+    }
+
+    private sealed record CachedActiveBindingsEntry(string Etag, string Json, int Revision, string ModSetHash);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CachedActiveBindingsEntry> ActiveBindingsSnapshotCache = new(StringComparer.Ordinal);
+
+    private static void CacheActiveBindingsSnapshot(string cacheKey, CachedActiveBindingsEntry entry)
+    {
+        if (string.IsNullOrEmpty(cacheKey)) return;
+        if (ActiveBindingsSnapshotCache.Count > 128 && !ActiveBindingsSnapshotCache.ContainsKey(cacheKey))
+            ActiveBindingsSnapshotCache.Clear();
+        ActiveBindingsSnapshotCache[cacheKey] = entry;
+    }
+
+    private static bool TryServeCachedActiveBindings(HttpContext ctx, string? cacheKey, out IResult? result)
+    {
+        result = null;
+        if (string.IsNullOrEmpty(cacheKey) || !ActiveBindingsSnapshotCache.TryGetValue(cacheKey, out var cached))
+            return false;
+        AttachGameDataEtagHeader(ctx);
+        ctx.Response.Headers["X-Visual-Bindings-Rev"] = cached.Revision.ToString();
+        ctx.Response.Headers["X-Mod-Set-Hash"] = cached.ModSetHash;
+        ctx.Response.Headers[HeaderNames.ETag] = cached.Etag;
+        ctx.Response.Headers[HeaderNames.CacheControl] = "no-cache";
+        ctx.Response.Headers["X-Bazaar-Snapshot"] = "cached";
+        if (IsNotModified(ctx.Request, cached.Etag))
+        {
+            result = Results.StatusCode(StatusCodes.Status304NotModified);
+            return true;
+        }
+        result = Results.Content(cached.Json, "application/json; charset=utf-8");
+        return true;
     }
 
     public static string ComputeActiveBindingsEtag(string? runId, int revision, string? modSetHash)

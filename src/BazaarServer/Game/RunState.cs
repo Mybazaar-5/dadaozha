@@ -1358,15 +1358,16 @@ public sealed class RunState
         if (donorTpl != null)
         {
             var donorProbe = new CardInstance(donorTpl, SpawnQueryEngine.ClampToSupportedTier(donorTpl, core.Tier));
-            // #6288 兼容老存档：读档重建缝合卡时，将供体基础模板自带的 0 值输出属性键补齐到 GraftedAttrBonuses，
-            // 确保 RebuildEffectiveAbilities 后 HasNonAuraAttribute 对 BurnApplyAmount 等输出键返回 true。
+            // #6288 & #6843 兼容老存档：读档重建缝合卡时，补齐供体 0 值输出键以及缺失的 Graft_Custom_* 隔离键
             if (core.GraftedData != null)
             {
                 core.GraftedData.GraftedAttrBonuses ??= new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-                foreach (var (attrKey, _) in donorProbe.BaseAttributes)
+                foreach (var (attrKey, attrVal) in donorProbe.BaseAttributes)
                 {
                     if (CardInstance.IsOutputMagnitudeAttribute(attrKey))
                         core.GraftedData.GraftedAttrBonuses.TryAdd(attrKey, 0.0);
+                    else if (attrKey.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase) && double.IsFinite(attrVal))
+                        core.GraftedData.GraftedAttrBonuses.TryAdd(CardInstance.RemapDonorSelfCustomAttrName(attrKey), attrVal);
                 }
             }
             var wantedAbilities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1382,24 +1383,13 @@ public sealed class RunState
             }
             bool filterAbilities = wantedAbilities.Count > 0;
 
-            var jsonOpts = GameDatabaseLoader.JsonOptions;
             var addedAbilityIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             void AddClonedGraftedAbility(AbilityDefinition srcAb, string graftedId)
             {
                 if (!addedAbilityIds.Add(graftedId)) return;
-                string rawJson = JsonSerializer.Serialize(srcAb, jsonOpts);
-                var clonedAb = JsonSerializer.Deserialize<AbilityDefinition>(rawJson, jsonOpts);
-                if (clonedAb == null) return;
-                clonedAb.Id = graftedId;
-                if (string.Equals(clonedAb.Trigger?.Type, "TTriggerOnCardFired", StringComparison.OrdinalIgnoreCase))
-                    clonedAb.Trigger = new RuleNode { Type = "TTriggerOnCardFired" };
-                bool hasLoopRiskAction = rawJson.Contains("TActionCardCharge", StringComparison.OrdinalIgnoreCase)
-                    || rawJson.Contains("TActionCardForceUse", StringComparison.OrdinalIgnoreCase)
-                    || rawJson.Contains("TActionCardReload", StringComparison.OrdinalIgnoreCase);
-                int safeLimit = hasLoopRiskAction ? 6 : 25;
-                if (!clonedAb.Limit.HasValue || clonedAb.Limit.Value <= 0 || clonedAb.Limit.Value > safeLimit)
-                    clonedAb.Limit = safeLimit;
-                core.GraftedAbilities.Add(clonedAb);
+                var clonedAb = CardInstance.CloneDonorAbilityIsolated(srcAb, graftedId);
+                if (clonedAb != null)
+                    core.GraftedAbilities.Add(clonedAb);
             }
 
             var sourceAbilities = donorProbe.ActiveAbilities.Count > 0
@@ -1439,11 +1429,9 @@ public sealed class RunState
             void AddClonedGraftedAura(AuraDefinition srcAu, string graftedAuraId)
             {
                 if (!addedAuraIds.Add(graftedAuraId)) return;
-                string rawJson = JsonSerializer.Serialize(srcAu, jsonOpts);
-                var clonedAu = JsonSerializer.Deserialize<AuraDefinition>(rawJson, jsonOpts);
-                if (clonedAu == null) return;
-                clonedAu.Id = graftedAuraId;
-                core.GraftedAuras.Add(clonedAu);
+                var clonedAu = CardInstance.CloneDonorAuraIsolated(srcAu, graftedAuraId);
+                if (clonedAu != null)
+                    core.GraftedAuras.Add(clonedAu);
             }
 
             var sourceAuras = donorProbe.ActiveAuras.Count > 0

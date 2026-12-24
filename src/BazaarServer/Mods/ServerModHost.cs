@@ -1123,7 +1123,9 @@ public sealed class ServerModHost
         {
             foreach (var (key, bonus) in grafted.GraftedAttrBonuses)
             {
-                if (string.IsNullOrWhiteSpace(key)) continue;
+                if (string.IsNullOrWhiteSpace(key)
+                    || key.StartsWith(CardInstance.GraftCustomAttrPrefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
                 double val = core != null ? core.GetAttribute(key) : bonus;
                 if (double.IsFinite(val)) tierAttrMap[key] = val;
             }

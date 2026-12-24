@@ -1961,33 +1961,37 @@ internal static partial class CompatAuditPatch
         }
     }
 
-    private static void SkillPresentationGetNewPosPrefix(object __instance, object card)
+    private static bool SkillPresentationGetNewPosPrefix(object __instance, object __0, ref (Vector3 Position, Vector3 Scale) __result)
     {
         try
         {
-            // B004 防中途改锚点抖动：若当前已有技能入栏/翻板 Timeline 正在播，延后至 AddPrefix 落地再扩容，避免 MarkerMovementBehaviour 中途偏移
-            if (IsAnySkillTimelinePlaying(__instance))
-            {
-                return;
-            }
-
             int curCount = GetSkillListCount(__instance);
             bool alreadyInLookup = false;
-            if (card != null
+            if (__0 != null
                 && _spmSkillProxyLookupField?.GetValue(__instance) is IDictionary lookup
-                && GameInspector.GetMember(card, "TemplateId") is Guid tplId
+                && GameInspector.GetMember(__0, "TemplateId") is Guid tplId
                 && tplId != Guid.Empty)
             {
                 alreadyInLookup = lookup.Contains(tplId);
             }
-            // 融合/升级现有技能不增加技能总数，保持 <=40 原版 4×5 布局；仅新增第 41+ 个技能才提前扩容
-            int required = alreadyInLookup ? curCount : (curCount + 1);
-            if (required > 40)
+
+            // B294 / Wave18.4：3D 技能展示栏严格封顶前 40 枚原生槽位；第 41+ 枚溢出技能不触发原版越界索引，
+            // 直接返回第 40 槽世界坐标供购买飞入动画平滑收口，随后由 AddPrefix 跳过 3D 代理实例化并收纳进「+N 全部技能」总览。
+            if (!alreadyInLookup && curCount >= SkillBoardVisibleCap)
             {
-                EnsureSkillPresentationCapacity(__instance, required, allowShrinkToBaseline: false);
+                Vector3 fallbackPos = Vector3.zero;
+                if (_spmSkillListField?.GetValue(__instance) is IList sl && sl.Count > 0)
+                {
+                    int tailIdx = Math.Min(SkillBoardVisibleCap - 1, sl.Count - 1);
+                    if (sl[tailIdx] is Component tailComp && tailComp != null)
+                        fallbackPos = tailComp.transform.position;
+                }
+                __result = (fallbackPos, new Vector3(0.5f, 1f, 0.5f));
+                return false;
             }
         }
         catch { }
+        return true;
     }
 
     private static void SkillPresentationEnsureCapacityCurrentPrefix(object __instance)
@@ -1997,7 +2001,7 @@ internal static partial class CompatAuditPatch
             int curCount = GetSkillListCount(__instance);
             if (curCount > 40)
             {
-                EnsureSkillPresentationCapacity(__instance, curCount, allowShrinkToBaseline: false);
+                EnsureSkillPresentationCapacity(__instance, Math.Min(curCount, SkillBoardVisibleCap), allowShrinkToBaseline: true);
             }
         }
         catch { }
@@ -2005,17 +2009,8 @@ internal static partial class CompatAuditPatch
 
     private static void SkillPresentationSlotNotAvailablePostfix(object __instance, ref bool __result)
     {
-        if (!__result) return;
-        try
-        {
-            int curCount = GetSkillListCount(__instance);
-            if (curCount < SkillBoardMaxDynamicCapacity)
-            {
-                EnsureSkillPresentationCapacity(__instance, curCount + 1, allowShrinkToBaseline: false);
-                __result = false;
-            }
-        }
-        catch { }
+        // 逻辑技能无上限（3D 展示封顶前 40 枚，41+ 统一收纳进「+N 全部技能」总览），永远允许玩家继续获取新技能。
+        __result = false;
     }
 
     private static bool SkillPresentationAddTimelineStoppedPrefix(object __instance, object __0)
@@ -2209,11 +2204,15 @@ internal static partial class CompatAuditPatch
                 return false;
             }
 
-            // 无尽模式 40+ 技能动态扩容：进入 Add() 前确保最高档容量与活 SkillMarkers >= _skillList.Count + 1
+            // B294 / Wave18.4：3D 技能展示栏严格封顶前 40 枚原版清晰槽位（逻辑技能完整保存在 Data.Run.Player.Skills 供 +N 总览读取）；
+            // 已满 40 枚时跳过实例化第 41+ 个不可见 3D SkillProxyRenderer，消除高技能局异步加载卡顿与越界报错。
             int curCount = GetSkillListCount(__instance);
-            if (curCount >= 24)
+            if (curCount >= SkillBoardVisibleCap)
             {
-                EnsureSkillPresentationCapacity(__instance, curCount + 1, allowShrinkToBaseline: false);
+                skipOrAlreadyUpdating = true;
+                __result = Task.CompletedTask;
+                (_spmAddCallCtxStack ??= new Stack<SkillAddCallCtx>(2)).Push(new SkillAddCallCtx(true, tplId));
+                return false;
             }
 
             skipOrAlreadyUpdating = IsSkillBoardUpdating(__instance);
@@ -2476,45 +2475,81 @@ internal static partial class CompatAuditPatch
         return true;
     }
 
-    private static void SkillPresentationInitializePrefix(object __instance, IList skills)
+    private static int ReadSkillTierOrderForVisibleCap(object skillCard)
+    {
+        if (skillCard == null) return 0;
+        try
+        {
+            object tierObj = GameInspector.GetMember(skillCard, "Tier");
+            if (tierObj != null) return Convert.ToInt32(tierObj);
+        }
+        catch { }
+        return 0;
+    }
+
+    private static void SkillPresentationInitializePrefix(object __instance, ref object __0)
     {
         try
         {
-            if (skills == null) return;
-            if (skills.Count > 0)
+            if (__0 is not IList rawSkills) return;
+            var rawType = rawSkills.GetType();
+            Type elemType = rawType.IsGenericType ? rawType.GetGenericArguments()[0] : null;
+
+            var cleaned = new List<(object Card, int Tier, int OrigIdx)>(rawSkills.Count);
+            var seen = new HashSet<Guid>();
+            bool changed = false;
+            for (int i = 0; i < rawSkills.Count; i++)
             {
-                var seen = new HashSet<Guid>();
-                for (int i = 0; i < skills.Count;)
+                var sk = rawSkills[i];
+                if (sk == null)
                 {
-                    var sk = skills[i];
-                    if (sk == null)
-                    {
-                        skills.RemoveAt(i);
-                        continue;
-                    }
-                    if (GameInspector.GetMember(sk, "Template") == null)
-                    {
-                        BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch[Wave4]: SkillPresentationManager.Initialize 剔除 Template 为空的脏技能条目，防止初始化 NRE");
-                        skills.RemoveAt(i);
-                        continue;
-                    }
-                    if (GameInspector.GetMember(sk, "TemplateId") is Guid tplId && tplId != Guid.Empty)
-                    {
-                        if (!seen.Add(tplId))
-                        {
-                            BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch[P1-44]: SkillPresentationManager.Initialize 剔除重复 TemplateId ({tplId})");
-                            skills.RemoveAt(i);
-                            continue;
-                        }
-                    }
-                    i++;
+                    changed = true;
+                    continue;
                 }
+                if (GameInspector.GetMember(sk, "Template") == null)
+                {
+                    BazaarLauncherPlugin.Log?.LogWarning("CompatAuditPatch[Wave4]: SkillPresentationManager.Initialize 剔除 Template 为空的脏技能条目，防止初始化 NRE");
+                    changed = true;
+                    continue;
+                }
+                if (GameInspector.GetMember(sk, "TemplateId") is Guid tplId && tplId != Guid.Empty)
+                {
+                    if (!seen.Add(tplId))
+                    {
+                        BazaarLauncherPlugin.Log?.LogWarning($"CompatAuditPatch[P1-44]: SkillPresentationManager.Initialize 剔除重复 TemplateId ({tplId})");
+                        changed = true;
+                        continue;
+                    }
+                }
+                cleaned.Add((sk, ReadSkillTierOrderForVisibleCap(sk), i));
             }
 
-            // 无尽模式 40+ 技能重连保活：在原版 Math.Min(skills.Count, MaxSkills) 截断前自动扩容最高档，
-            // 确保第 41+ 个技能（如奥秘之书跨天钻石技能、后期传奇技能）在小退重进后 100% 完整展示不消失；
-            // 若回落至 <= 40 技能则自动恢复原版 4×5 布局。
-            EnsureSkillPresentationCapacity(__instance, skills.Count, allowShrinkToBaseline: true);
+            // B294 / Wave18.4 根治：原版 SkillPresentationManager 仅原生承载 40 枚 3D 技能槽，超出 40 时仅保留品阶最高的 40 枚上 3D 盘面
+            // （绝不变异调用方原始集合，完整逻辑技能列表仍保留在 Data.Run.Player.Skills 供「+N 全部技能」总览面板展示），
+            // 彻底根除 290×2 镜像对局实例化 512 个隐身 3D 节点、4s 异步卡顿及 Skills from server greater than max skills 刷屏。
+            if (cleaned.Count > SkillBoardVisibleCap)
+            {
+                cleaned.Sort(static (a, b) =>
+                {
+                    int tc = b.Tier.CompareTo(a.Tier);
+                    return tc != 0 ? tc : a.OrigIdx.CompareTo(b.OrigIdx);
+                });
+                cleaned.RemoveRange(SkillBoardVisibleCap, cleaned.Count - SkillBoardVisibleCap);
+                changed = true;
+            }
+
+            if (changed && elemType != null)
+            {
+                var replacement = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(elemType));
+                for (int i = 0; i < cleaned.Count; i++)
+                {
+                    if (elemType.IsInstanceOfType(cleaned[i].Card))
+                        replacement.Add(cleaned[i].Card);
+                }
+                __0 = replacement;
+            }
+
+            EnsureSkillPresentationCapacity(__instance, Math.Min(cleaned.Count, SkillBoardVisibleCap), allowShrinkToBaseline: true);
         }
         catch (Exception ex)
         {

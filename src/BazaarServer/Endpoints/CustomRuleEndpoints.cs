@@ -30,6 +30,16 @@ public static class CustomRuleEndpoints
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> ActiveRunTendencySnapshotCache = new(StringComparer.Ordinal);
+
+    private static void CacheActiveRunTendencySnapshot(string sid, string jsonWithoutToast)
+    {
+        if (string.IsNullOrEmpty(sid)) return;
+        if (ActiveRunTendencySnapshotCache.Count > 128 && !ActiveRunTendencySnapshotCache.ContainsKey(sid))
+            ActiveRunTendencySnapshotCache.Clear();
+        ActiveRunTendencySnapshotCache[sid] = jsonWithoutToast;
+    }
+
     private sealed class TendencyUpdateDto
     {
         public ulong SelectedArchetypeMask { get; set; }
@@ -583,12 +593,21 @@ public static class CustomRuleEndpoints
                 }, JsonOpts);
             }
 
+            bool hasCachedTendency = ActiveRunTendencySnapshotCache.ContainsKey(session.Sid);
+            bool acquiredGate = false;
             try
             {
-                await session.Gate.WaitAsync(ctx.RequestAborted);
+                acquiredGate = await session.Gate.WaitAsync(
+                    hasCachedTendency ? TimeSpan.FromMilliseconds(250) : TimeSpan.FromSeconds(2),
+                    ctx.RequestAborted).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return Results.Empty;
             }
             catch (ObjectDisposedException)
             {
+                ActiveRunTendencySnapshotCache.TryRemove(session.Sid, out _);
                 return Results.Json(new
                 {
                     hasActiveRun = false,
@@ -605,11 +624,28 @@ public static class CustomRuleEndpoints
                 }, JsonOpts);
             }
 
+            if (!acquiredGate)
+            {
+                if (ActiveRunTendencySnapshotCache.TryGetValue(session.Sid, out var cachedJson))
+                {
+                    ctx.Response.Headers["X-Bazaar-Snapshot"] = "cached";
+                    return Results.Content(cachedJson, "application/json; charset=utf-8");
+                }
+                ctx.Response.Headers["Retry-After"] = "1";
+                return Results.Json(new
+                {
+                    ok = false,
+                    code = "SESSION_BUSY",
+                    error = "当前对局正在处理中，请稍后重试",
+                }, JsonOpts, statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
             try
             {
                 var handle = SessionRegistry.Get(session.Sid);
                 if (handle == null || Persistence.IsTerminalState(handle.Run.State))
                 {
+                    ActiveRunTendencySnapshotCache.TryRemove(session.Sid, out _);
                     return Results.Json(new
                     {
                         hasActiveRun = false,
@@ -651,6 +687,41 @@ public static class CustomRuleEndpoints
                         .Where(c => c.Owner == BazaarGameShared.Domain.Core.Types.ECombatantId.Player && c.Type == BazaarGameShared.Domain.Core.Types.ECardType.Skill)
                         .Select(RunState.ResolveCoreTemplateId),
                     handle.Run.Hero.ToString());
+                var activeOpeningEventIds = activeRules.StartingOfficialEventIds.ToArray();
+                var activePartnerHeroesArr = activePartnerHeroes.ToArray();
+                string cachedPayloadJson = JsonSerializer.Serialize(new
+                {
+                    hasActiveRun = true,
+                    runId = handle.Run.RunId,
+                    playMode = handle.Run.PlayMode.ToString(),
+                    presetId = activeRules.PresetId.ToString(),
+                    presetNameZh = ResolvePresetNameZh(activeRules.PresetId),
+                    specialModeId = activeRules.SpecialModeId.ToString(),
+                    specialModeNameZh = ResolveModeNameZh(activeRules.SpecialModeId),
+                    hero = handle.Run.Hero.ToString(),
+                    day = handle.Run.Day,
+                    hour = handle.Run.Hour,
+                    state = handle.Run.State.ToString(),
+                    allowTendencySelection = activeRules.AllowTendencySelection,
+                    tendencyLocked = !canLock,
+                    canLockNow = canLock,
+                    selectedArchetypeMask = activeRules.SelectedArchetypeMask,
+                    isCustomRuleRun = handle.Run.IsCustomRuleRun,
+                    customRules = activeRules,
+                    seedText = handle.Run.SeedText,
+                    isCustomSeededRun = handle.Run.IsCustomSeededRun,
+                    pinnedLineupName = handle.Run.PinnedLineupName,
+                    startToastZh = (string?)null,
+                    activeHextechIds,
+                    activeHextechDetails,
+                    activeOpeningEventIds,
+                    activePartnerHeroes = activePartnerHeroesArr,
+                    hextechStageIndex = handle.Run.HextechStageIndex,
+                }, JsonOpts);
+                CacheActiveRunTendencySnapshot(session.Sid, cachedPayloadJson);
+                if (toast == null)
+                    return Results.Content(cachedPayloadJson, "application/json; charset=utf-8");
+
                 return Results.Json(new
                 {
                     hasActiveRun = true,
@@ -676,8 +747,8 @@ public static class CustomRuleEndpoints
                     startToastZh = toast,
                     activeHextechIds,
                     activeHextechDetails,
-                    activeOpeningEventIds = activeRules.StartingOfficialEventIds.ToArray(),
-                    activePartnerHeroes = activePartnerHeroes.ToArray(),
+                    activeOpeningEventIds,
+                    activePartnerHeroes = activePartnerHeroesArr,
                     hextechStageIndex = handle.Run.HextechStageIndex,
                 }, JsonOpts);
             }

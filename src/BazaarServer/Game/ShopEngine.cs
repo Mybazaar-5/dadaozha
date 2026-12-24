@@ -414,8 +414,9 @@ public sealed class ShopEngine
         if (rules == null && _run.ActiveHextechIds.Count == 0) return;
 
         // 2. 商店买价修正：沙盒 0 元商店 / shop_half_off 五折 / 预设物价倍率 / 海克斯折扣倍率
-        //    直接写入 CoreCard.PermanentMult["BuyPrice"]，防止 SyncShelfEntriesDiff 重算时把五折/倍率/0 元覆盖蒸发
-        if (!isFree && isMerchant && entry.Type is ECardType.Item or ECardType.Skill)
+        //    直接写入 CoreCard.PermanentMult["BuyPrice"]，防止 SyncShelfEntriesDiff 重算时把五折/倍率/0 元覆盖蒸发。
+        //    覆盖所有非免费物品/技能购买遭遇（含常规商人及 S21 改版后无 Merchant 标签但直售付费门票的旅行代理人 002d8f6d）。
+        if (!isFree && entry.Type is ECardType.Item or ECardType.Skill)
         {
             if (rules != null && rules.IsSandboxRun && rules.SandboxZeroShopPrice)
             {

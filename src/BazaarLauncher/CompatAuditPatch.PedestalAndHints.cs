@@ -3166,7 +3166,13 @@ internal static partial class CompatAuditPatch
                 SweepOrphanPedestalPresentationsInScene(null, forceBypassThrottle: true);
             }
 
-            HideStaleLevelUpVisualsIfOutsideLevelUp(reason);
+            // AppState.ChangeState 先调 OnEnter(L423) 后广播 Events.StateChanged(L425)；
+            // 当单一权威根入口 UpperAreaLevelUpVisualOnStateChangedPostfix 已挂载时，交由同帧 L425 根入口静默收口，
+            // 严禁在 L423 抢跑将刚离开 LevelUpState 正常播退场尾段的横幅误判为异常残留打自愈红牌；异常滞留仍由 UpperAreaWatchdog 诚实强清记账。
+            if (!_uafLevelUpVisualHookInstalled)
+            {
+                HideStaleLevelUpVisualsIfOutsideLevelUp(reason);
+            }
             if (!isPvp)
             {
                 HideStaleSearchOpponentTransitionIfNonPvp(reason);
@@ -3213,10 +3219,9 @@ internal static partial class CompatAuditPatch
                 }
             }
 
-            // BUG-4TA5 根治：Events.StateChanged 同帧广播中 BoardManager.OnStateChanged 先于 LevelUpVisualController.OnStateChanged 触发；
-            // 非战斗跨态交由单一权威根入口 UpperAreaLevelUpVisualOnStateChangedPostfix 静默收口，杜绝同帧抢跑误打红牌，仅进战立刻强清。
-            bool isCombatState = curStateName is "CombatState" or "PVPCombatState" or "ReplayState";
-            if (curStateName != "LevelUpState" && (isCombatState || !_uafLevelUpVisualHookInstalled))
+            // BUG-4TA5 / Wave18.4 根治：Events.StateChanged 同帧广播中 BoardManager.OnStateChanged 先于 LevelUpVisualController.OnStateChanged 触发；
+            // 当单一权威根入口 UpperAreaLevelUpVisualOnStateChangedPostfix 已挂载时，统一交由根入口同帧静默收口（含进战），杜绝同帧抢跑误打红牌。
+            if (curStateName != "LevelUpState" && !_uafLevelUpVisualHookInstalled)
             {
                 HideStaleLevelUpVisualsIfOutsideLevelUp("OnStateChanged:" + curStateName);
             }

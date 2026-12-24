@@ -78,9 +78,9 @@ public static class SelfTestRunner
             await RunCase("28. [#5264-#5283] Mod 与换肤页 4 处排版根治契约（GoldToggleChip 防吃字 / SectionHeaderBar & 底部按钮横排 / DarkScrollPanel & 高 DPI 度量）", () => TestUpdateSyncPageLayoutAndHighDpiContractAsync());
             await RunCase("29. [21.x 独立分轨] StandaloneClientService 一键隔离克隆 + 增量同步跳过未变 + 淘汰旧文件保留配置 + 独立基础包(.zip)导入", () => TestStandaloneClientDecouplingAndZipImportAsync(sandboxRoot));
             await RunCase("30. [#6561-#6568] 独立分轨客户端自动部署本地 payload/ 就绪 + 全路径强制 BypassSteam=true 与 QuickLaunchPage 锁定契约", () => TestStandaloneAutoPayloadAndForceBypassSteamAsync(sandboxRoot));
-            await RunCase("31. [v18.3] 中文/非英文路径根治：纯英文安全目录回落 + 克隆/导入硬拦截 + 迁移保留配置与摘除旧清单", () => TestNonAsciiPathGuardAndStandaloneMigrationAsync(sandboxRoot));
-            await RunCase("32. [v18.3] 解除独立端目录锁死：AutoLocate 优先尊重用户切回 Steam 目录 + 绝不优先选中中文 GameClient + 官方目录查找", () => TestGameLocatorPriorityAndSteamSwitchBackAsync(sandboxRoot));
-            await RunCase("33. [v18.3] GoldToggleChip 禁用勾选态像素级暗金对勾绘制 + 切回官方目录按钮联动与 4K DPI 零裁切度量", () => TestDisabledCheckedToggleChipPaintAndSwitchOfficialDpiAsync());
+            await RunCase("31. [v18.4] 中文/非英文路径根治：纯英文安全目录回落 + 克隆/导入硬拦截 + 迁移保留配置与摘除旧清单", () => TestNonAsciiPathGuardAndStandaloneMigrationAsync(sandboxRoot));
+            await RunCase("32. [v18.4] 解除独立端目录锁死：AutoLocate 优先尊重用户切回 Steam 目录 + 绝不优先选中中文 GameClient + 官方目录查找", () => TestGameLocatorPriorityAndSteamSwitchBackAsync(sandboxRoot));
+            await RunCase("33. [v18.4] GoldToggleChip 禁用勾选态像素级暗金对勾绘制 + 切回官方目录按钮联动与 4K DPI 零裁切度量", () => TestDisabledCheckedToggleChipPaintAndSwitchOfficialDpiAsync());
         }
         finally
         {
@@ -1121,11 +1121,11 @@ CustomRuleJsonHash = abcdef123456
             "仅含 ok:true 的通用第三方 /healthz 必须被指纹校验拒绝");
         Assert(!StandaloneServerHost.IsBazaarHealthzPayload("<html><body>200 OK</body></html>"),
             "非 JSON 响应必须被拒绝");
-        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"18.3","activeRuns":0,"uptimeSec":42}"""),
+        Assert(StandaloneServerHost.IsBazaarPingPayload("""{"ok":true,"serverVersion":"18.4","activeRuns":0,"uptimeSec":42}"""),
             "真实 BazaarServer /api/ping 指纹应通过校验");
         Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":true}"""),
             "仅含 ok:true 的通用第三方 /api/ping 必须被指纹校验拒绝");
-        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"18.3"}"""),
+        Assert(!StandaloneServerHost.IsBazaarPingPayload("""{"ok":false,"serverVersion":"18.4"}"""),
             "ok=false 的 /api/ping 必须被拒绝");
 
         // 2. 模拟端口被第三方非 BazaarServer 程序占用：严格模式（allowPortFallback=false）必须明确阻断而非误复用
@@ -1166,10 +1166,10 @@ CustomRuleJsonHash = abcdef123456
 
     private static Task TestUnifiedVersionAndCasPoolAsync(string sandboxRoot)
     {
-        Assert(LauncherConstants.HubVersion == "18.3", $"HubVersion 应动态读取根级 Directory.Build.props 为 18.3，实际：{LauncherConstants.HubVersion}");
+        Assert(LauncherConstants.HubVersion == "18.4", $"HubVersion 应动态读取根级 Directory.Build.props 为 18.4，实际：{LauncherConstants.HubVersion}");
         Assert(SemVerComparer.FormatDisplayVersion("v15.9.1.0") == "15.9.1", "四段末尾 .0 版本号应规范化为三段 15.9.1");
-        Assert(SemVerComparer.FormatDisplayVersion("18.3+a972971") == "18.3", "带构建元数据版本号应剥离 +metadata");
-        Assert(SemVerComparer.FormatDisplayVersion("18.3.2") == "18.3.2", "非零第四段修订号应保留");
+        Assert(SemVerComparer.FormatDisplayVersion("18.4+a972971") == "18.4", "带构建元数据版本号应剥离 +metadata");
+        Assert(SemVerComparer.FormatDisplayVersion("18.4.2") == "18.4.2", "非零第四段修订号应保留");
 
         var outdatedInstall = new GameInstallInfo
         {
@@ -1555,7 +1555,7 @@ CustomRuleJsonHash = abcdef123456
                 try
                 {
                     var ctx = await mockBazaarListener.GetContextAsync();
-                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"18.3","activeRuns":1,"uptimeSec":10}""");
+                    byte[] payload = Utf8NoBom.GetBytes("""{"ok":true,"serverVersion":"18.4","activeRuns":1,"uptimeSec":10}""");
                     await WriteResponseAsync(ctx, 200, "application/json", payload);
                 }
                 catch { break; }
@@ -2004,7 +2004,7 @@ redirect_output_log = false
 
         string largeZip = Path.Combine(caseRoot, "large_10mb.bazaarsave.zip");
         SaveBackupOperationResult largeExp = SaveBackupService.ExportOfflineStandaloneBackup(
-            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "18.3");
+            largeStateDir, largeZip, prefs, playerName: "大存档玩家", hubVersion: "18.4");
         Assert(largeExp.Success && File.Exists(largeZip), $">10 MB 离线导出必须成功（不受 8 MB 限制），实际：{largeExp.Message}");
         Assert(new FileInfo(largeZip).Length > 9L * 1024 * 1024, "验证测试大包压缩后真实超过 9 MB");
 
@@ -2142,7 +2142,7 @@ redirect_output_log = false
             schemaVersion = 1,
             version = "99.0",
             releaseNotesZh = "测试在线热更新：新增功能与修复问题。",
-            minHubVersion = "18.3",
+            minHubVersion = "18.4",
             pc = new
             {
                 fullPackage = new { url = "/public/releases/stable/full.zip", sha256 = deltaDllSha, sizeBytes = 1024L },
@@ -2372,7 +2372,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "18.3");
+                currentVersionOverride: "18.4");
             Assert(checkOk.Success && checkOk.IsConfigured && checkOk.SignatureVerified && checkOk.HasUpdate,
                 $"在线更新检查应通过验签并发现新版：{checkOk.Message}");
             Assert(checkOk.ChangedFiles.Count == 1 && checkOk.ChangedFiles[0].RelativePath == "BepInEx/plugins/BazaarLauncher.dll",
@@ -2396,7 +2396,7 @@ redirect_output_log = false
                 gameDir,
                 hubDir,
                 HubPresetConfig.Empty,
-                currentVersionOverride: "18.3");
+                currentVersionOverride: "18.4");
             Assert(!checkTampered.Success && !checkTampered.SignatureVerified,
                 "服务端下发被篡改的 latest.json 时必须验签拒收");
 
@@ -2442,8 +2442,8 @@ redirect_output_log = false
         Directory.CreateDirectory(caseRoot);
 
         // 1. 验证 BuildAtomicHubSwapCmdScript 对含中文与空格路径的跨版换壳与 .bak 回滚保护
-        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v18.3\BazaarHub.exe";
-        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v18.3\_update_staging\BazaarHub.new.exe";
+        const string chineseLiveExe = @"C:\测试 目录\大盗扎 v18.4\BazaarHub.exe";
+        const string chineseStagedExe = @"C:\测试 目录\大盗扎 v18.4\_update_staging\BazaarHub.new.exe";
         string swapScript = OssOnlineUpdateService.BuildAtomicHubSwapCmdScript(42424, chineseStagedExe, chineseLiveExe);
 
         Assert(swapScript.StartsWith("@echo off", StringComparison.Ordinal), "换壳脚本首行必须为 @echo off");
@@ -3095,7 +3095,7 @@ redirect_output_log = false
     private static async Task TestOssSubdirHubLayoutAndPayloadRoutingAsync(string sandboxRoot)
     {
         string caseRoot = Path.Combine(sandboxRoot, "case26_oss_subdir_hub_layout");
-        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.3");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.4");
         string hubSubDir = Path.Combine(pkgRoot, "BazaarHub");
         string gameDir = Path.Combine(caseRoot, "TheBazaarGame");
 
@@ -3161,7 +3161,7 @@ redirect_output_log = false
         var manifestObj = new
         {
             schemaVersion = 1,
-            version = "18.3",
+            version = "18.4",
             publishedAtUtc = "2026-12-16T08:00:00Z",
             releaseNotesZh = "测试整包目录路由与离线载荷更新",
             minHubVersion = "17.0",
@@ -3218,7 +3218,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "18.3");
+                currentVersionOverride: "18.4");
 
             Assert(check.Success && check.SignatureVerified && check.ChangedFiles.Count == 8,
                 $"整包布局更新检查应命中全部 8 项，实际 success={check.Success}, count={check.ChangedFiles.Count}, msg={check.Message}");
@@ -3275,7 +3275,7 @@ redirect_output_log = false
                 preset: HubPresetConfig.Empty,
                 explicitPublicBaseUrl: baseUrl,
                 explicitPublicKeyB64: pubKeyB64,
-                currentVersionOverride: "18.3");
+                currentVersionOverride: "18.4");
             Assert(recheck.Success && recheck.SkippedUpToDateCount == 7 && recheck.ChangedFiles.Count == 1 && recheck.ChangedFiles[0].RelativePath == "BazaarHub.exe",
                 $"二次复检应命中 7 项最新跳过并仅余 BazaarHub.exe，实际 skip={recheck.SkippedUpToDateCount}, changed={recheck.ChangedFiles.Count}");
         });
@@ -3578,7 +3578,7 @@ redirect_output_log = false
     private static async Task TestStandaloneAutoPayloadAndForceBypassSteamAsync(string sandboxRoot)
     {
         string caseRoot = Path.Combine(sandboxRoot, "case30_standalone_payload_bypass");
-        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.3");
+        string pkgRoot = Path.Combine(caseRoot, "大盗扎-win版-v18.4");
         string fakeHubDir = Path.Combine(pkgRoot, "BazaarHub");
         string fakePayloadDir = Path.Combine(pkgRoot, "payload");
         string fakeSteamDir = Path.Combine(caseRoot, "SteamLibrary", "steamapps", "common", "The Bazaar");
@@ -3779,7 +3779,7 @@ redirect_output_log = false
     private static async Task TestNonAsciiPathGuardAndStandaloneMigrationAsync(string sandboxRoot)
     {
         // 1. HasNonAsciiPath 判定边界
-        Assert(StandaloneClientService.HasNonAsciiPath(@"E:\大盗扎-win版-v18.3\BazaarHub\GameClient"), "应识别中文目录名");
+        Assert(StandaloneClientService.HasNonAsciiPath(@"E:\大盗扎-win版-v18.4\BazaarHub\GameClient"), "应识别中文目录名");
         Assert(StandaloneClientService.HasNonAsciiPath(@"C:\Users\张三\Bazaar"), "应识别中文用户名路径");
         Assert(StandaloneClientService.HasNonAsciiPath(@"D:\Bazaar（测试）\Client"), "应识别全角标点符号");
         Assert(!StandaloneClientService.HasNonAsciiPath(@"D:\DadaozhaClient"), "纯英文路径应返回 false");
@@ -3789,7 +3789,7 @@ redirect_output_log = false
         // 2. ResolveSafeStandaloneDirectory / ResolveDefaultStandaloneDirectory：
         //    纯英文 Hub 目录保留 <HubDir>\GameClient；含中文 Hub 目录自动回落纯英文安全目录
         string pureAsciiHub = Path.Combine(sandboxRoot, "PureAsciiPkg", "BazaarHub");
-        string chineseHub = Path.Combine(sandboxRoot, "大盗扎-win版-v18.3", "BazaarHub");
+        string chineseHub = Path.Combine(sandboxRoot, "大盗扎-win版-v18.4", "BazaarHub");
 
         string resolvedAscii = StandaloneClientService.ResolveSafeStandaloneDirectory(pureAsciiHub);
         Assert(string.Equals(resolvedAscii, Path.Combine(pureAsciiHub, StandaloneClientService.DefaultFolderName), StringComparison.OrdinalIgnoreCase),
@@ -3821,7 +3821,7 @@ redirect_output_log = false
         File.WriteAllText(Path.Combine(fakeSteam, "TheBazaar.exe"), "EXE_V1", Utf8NoBom);
         File.WriteAllText(Path.Combine(fakeSteam, "TheBazaar_Data", "Managed", "Assembly-CSharp.dll"), "ASM_V1", Utf8NoBom);
 
-        string chineseTargetClone = Path.Combine(caseRoot, "大盗扎-win版-v18.3", "GameClient");
+        string chineseTargetClone = Path.Combine(caseRoot, "大盗扎-win版-v18.4", "GameClient");
         var svc = new StandaloneClientService();
         var rejectedClone = await svc.CloneOrSyncFromOfficialAsync(fakeSteam, chineseTargetClone);
         Assert(!rejectedClone.Success && !Directory.Exists(chineseTargetClone),
@@ -3853,7 +3853,7 @@ redirect_output_log = false
             $"压缩包中文路径拦截提示应为通俗人话，实际：{rejectedZip.Message}");
 
         // 4. 构造踩坑在中文路径的老独立客户端，验证 GameInstallInfo.HasNonAsciiPath 与 MigrateStandaloneToSafePathAsync
-        string oldChineseDir = Path.Combine(caseRoot, "大盗扎-win版-v18.3", "BazaarHub", "GameClient");
+        string oldChineseDir = Path.Combine(caseRoot, "大盗扎-win版-v18.4", "BazaarHub", "GameClient");
         Directory.CreateDirectory(Path.Combine(oldChineseDir, "TheBazaar_Data", "Managed"));
         Directory.CreateDirectory(Path.Combine(oldChineseDir, "MonoBleedingEdge"));
         Directory.CreateDirectory(Path.Combine(oldChineseDir, "BepInEx", "config"));
@@ -3920,7 +3920,7 @@ redirect_output_log = false
     private static Task TestGameLocatorPriorityAndSteamSwitchBackAsync(string sandboxRoot)
     {
         string caseRoot = Path.Combine(sandboxRoot, "case32_locator_priority");
-        string chineseHub = Path.Combine(caseRoot, "大盗扎-win版-v18.3", "BazaarHub");
+        string chineseHub = Path.Combine(caseRoot, "大盗扎-win版-v18.4", "BazaarHub");
         string chineseStandalone = Path.Combine(chineseHub, StandaloneClientService.DefaultFolderName);
         string asciiHub = Path.Combine(caseRoot, "PureAsciiHub", "BazaarHub");
         string asciiStandalone = Path.Combine(asciiHub, StandaloneClientService.DefaultFolderName);
@@ -4133,7 +4133,7 @@ redirect_output_log = false
 
                 var chineseStandaloneInfo = new GameInstallInfo
                 {
-                    GameDirectory = @"E:\大盗扎-win版-v18.3\BazaarHub\GameClient",
+                    GameDirectory = @"E:\大盗扎-win版-v18.4\BazaarHub\GameClient",
                     Exists = true,
                     HasGameExecutable = true,
                     HasManagedDirectory = true,

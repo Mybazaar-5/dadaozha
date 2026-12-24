@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using BazaarCore.Data;
 using BazaarCore.Engine;
 using BazaarCore.Models;
@@ -2081,7 +2082,7 @@ public sealed class CardInstance
                 // 否则 HasNonAuraAttribute 返回 false，导致火附魔健身房等全盘增益光环静默跳过该缝合卡。
                 if (isZero)
                 {
-                    if (IsOutputMagnitudeAttribute(gk) && !hasExisting)
+                    if ((IsOutputMagnitudeAttribute(gk) || gk.StartsWith(GraftCustomAttrPrefix, StringComparison.OrdinalIgnoreCase)) && !hasExisting)
                         BaseAttributes[gk] = 0.0;
                     continue;
                 }
@@ -2115,6 +2116,182 @@ public sealed class CardInstance
             for (int gi = 0; gi < GraftedAuras.Count; gi++)
                 ActiveAuras.Add(GraftedAuras[gi]);
         }
+    }
+
+    public const string GraftCustomAttrPrefix = "Graft_";
+
+    /// <summary>判断是否为卡牌私有自定义参数/计数器槽位（含原生 Custom_* 与灵魂缝合供体隔离槽位 Graft_Custom_*）。</summary>
+    public static bool IsCustomParamAttribute(string? attr)
+        => !string.IsNullOrEmpty(attr)
+        && (attr.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase)
+            || attr.StartsWith("Graft_Custom_", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>将供体自身的 Custom_* 槽位重命名为独立命名空间 Graft_Custom_*，彻底杜绝缝合后串读/串写宿主 Custom_*。</summary>
+    public static string RemapDonorSelfCustomAttrName(string attrName)
+    {
+        if (string.IsNullOrWhiteSpace(attrName)) return attrName;
+        if (attrName.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase))
+            return GraftCustomAttrPrefix + attrName;
+        return attrName;
+    }
+
+    private static bool IsSelfTargetJsonNode(JsonNode? targetNode)
+    {
+        if (targetNode == null) return true;
+        if (targetNode is JsonObject obj && obj["$type"] is JsonValue tv && tv.TryGetValue<string>(out var tStr))
+            return string.Equals(tStr, "TTargetCardSelf", StringComparison.Ordinal);
+        return false;
+    }
+
+    private static void RemapCustomAttrField(JsonObject obj, string propName)
+    {
+        if (obj[propName] is JsonValue jv && jv.TryGetValue<string>(out var val)
+            && !string.IsNullOrEmpty(val)
+            && val.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase))
+        {
+            obj[propName] = GraftCustomAttrPrefix + val;
+        }
+    }
+
+    /// <summary>
+    /// AST 级重写供体能力/光环 JSON 中作用于自身（TTargetCardSelf 或缺省 Self）的 Custom_* 属性引用与写入，
+    /// 映射到独立命名空间 Graft_Custom_*（不误伤指向对手/他卡的节点），一次根治全库 295+ 光环与 489+ 能力缝合串槽。
+    /// </summary>
+    private static void RemapDonorSelfCustomAttrsInJsonNode(JsonNode? node, bool inSelfTarget)
+    {
+        if (node == null) return;
+        if (node is JsonArray arr)
+        {
+            for (int i = 0; i < arr.Count; i++)
+                RemapDonorSelfCustomAttrsInJsonNode(arr[i], inSelfTarget);
+            return;
+        }
+        if (node is not JsonObject obj) return;
+
+        string? type = (obj["$type"] is JsonValue tv && tv.TryGetValue<string>(out var ts)) ? ts : null;
+        bool nextInSelf = inSelfTarget;
+
+        switch (type)
+        {
+            case "TTargetCardSelf":
+                nextInSelf = true;
+                break;
+
+            case "TTargetCardSection":
+            case "TTargetCardPositional":
+            case "TTargetCardXMost":
+            case "TTargetCardRandom":
+            case "TTargetCardTriggerSource":
+            case "TTargetCardTriggerTarget":
+            case "TTargetCardOccupying":
+                nextInSelf = false;
+                break;
+
+            case "TReferenceValueCardAttribute":
+            case "TReferenceValueCardAttributeUnscaled":
+            case "TReferenceValueCardAttributeAggregate":
+            case "TActionCardModifyAttribute":
+            case "TAuraActionCardModifyAttribute":
+                if (IsSelfTargetJsonNode(obj["Target"]))
+                {
+                    RemapCustomAttrField(obj, "AttributeType");
+                    RemapCustomAttrField(obj, "Attribute");
+                    RemapCustomAttrField(obj, "CardAttributeType");
+                }
+                break;
+
+            case "TPrerequisiteCardAttributeComparator":
+                if (IsSelfTargetJsonNode(obj["Subject"]))
+                {
+                    RemapCustomAttrField(obj, "Attribute");
+                    RemapCustomAttrField(obj, "AttributeType");
+                    RemapCustomAttrField(obj, "CardAttributeType");
+                }
+                if (IsSelfTargetJsonNode(obj["SubjectOther"]))
+                {
+                    RemapCustomAttrField(obj, "AttributeOther");
+                }
+                break;
+
+            case "TTriggerOnCardAttributeChanged":
+                if (IsSelfTargetJsonNode(obj["Subject"]))
+                {
+                    RemapCustomAttrField(obj, "AttributeChanged");
+                    RemapCustomAttrField(obj, "AttributeType");
+                    RemapCustomAttrField(obj, "CardAttributeType");
+                    RemapCustomAttrField(obj, "Attribute");
+                }
+                break;
+
+            case "TCardConditionalAttribute":
+            case "TCardConditionalHasAttribute":
+                if (inSelfTarget)
+                {
+                    RemapCustomAttrField(obj, "Attribute");
+                    RemapCustomAttrField(obj, "AttributeType");
+                    RemapCustomAttrField(obj, "CardAttributeType");
+                }
+                break;
+        }
+
+        foreach (var kv in obj)
+        {
+            if (kv.Value == null) continue;
+            bool childSelf = kv.Key switch
+            {
+                "Target" or "Source" or "Subject" or "SubjectOther" or "TargetPlayer" => false,
+                _ => nextInSelf,
+            };
+            RemapDonorSelfCustomAttrsInJsonNode(kv.Value, childSelf);
+        }
+    }
+
+    /// <summary>灵魂缝合单一权威供体能力克隆入口（含 Custom_* 命名空间隔离与防自充能死循环熔断）。</summary>
+    public static AbilityDefinition? CloneDonorAbilityIsolated(AbilityDefinition srcAb, string graftedId)
+    {
+        var jsonOpts = GameDatabaseLoader.JsonOptions;
+        string rawJson = JsonSerializer.Serialize(srcAb, jsonOpts);
+        if (rawJson.Contains("\"Custom_", StringComparison.OrdinalIgnoreCase))
+        {
+            var root = JsonNode.Parse(rawJson);
+            RemapDonorSelfCustomAttrsInJsonNode(root, inSelfTarget: false);
+            if (root != null)
+                rawJson = root.ToJsonString();
+        }
+        var clonedAb = JsonSerializer.Deserialize<AbilityDefinition>(rawJson, jsonOpts);
+        if (clonedAb == null) return null;
+
+        clonedAb.Id = graftedId;
+        if (string.Equals(clonedAb.Trigger?.Type, "TTriggerOnCardFired", StringComparison.OrdinalIgnoreCase))
+            clonedAb.Trigger = new RuleNode { Type = "TTriggerOnCardFired" };
+
+        // 防 A↔B 自充能/强触发无限死循环熔断：充能/强用类上限 6 次，普通缝合能力上限 25 次
+        bool hasLoopRiskAction = rawJson.Contains("TActionCardCharge", StringComparison.OrdinalIgnoreCase)
+            || rawJson.Contains("TActionCardForceUse", StringComparison.OrdinalIgnoreCase)
+            || rawJson.Contains("TActionCardReload", StringComparison.OrdinalIgnoreCase);
+        int safeLimit = hasLoopRiskAction ? 6 : 25;
+        if (!clonedAb.Limit.HasValue || clonedAb.Limit.Value <= 0 || clonedAb.Limit.Value > safeLimit)
+            clonedAb.Limit = safeLimit;
+
+        return clonedAb;
+    }
+
+    /// <summary>灵魂缝合单一权威供体光环克隆入口（含 Custom_* 命名空间隔离）。</summary>
+    public static AuraDefinition? CloneDonorAuraIsolated(AuraDefinition srcAu, string graftedAuraId)
+    {
+        var jsonOpts = GameDatabaseLoader.JsonOptions;
+        string rawJson = JsonSerializer.Serialize(srcAu, jsonOpts);
+        if (rawJson.Contains("\"Custom_", StringComparison.OrdinalIgnoreCase))
+        {
+            var root = JsonNode.Parse(rawJson);
+            RemapDonorSelfCustomAttrsInJsonNode(root, inSelfTarget: false);
+            if (root != null)
+                rawJson = root.ToJsonString();
+        }
+        var clonedAu = JsonSerializer.Deserialize<AuraDefinition>(rawJson, jsonOpts);
+        if (clonedAu == null) return null;
+        clonedAu.Id = graftedAuraId;
+        return clonedAu;
     }
 
     private static readonly HashSet<string> GraftExcludedAttributes = new(StringComparer.OrdinalIgnoreCase)
@@ -2153,7 +2330,8 @@ public sealed class CardInstance
         GraftedAuras.Clear();
         RebuildTierAndEnchantmentData();
 
-        var donorProbe = new CardInstance(donorTemplate, donorTier);
+        var clampedDonorTier = SpawnQueryEngine.ClampToSupportedTier(donorTemplate, donorTier);
+        var donorProbe = new CardInstance(donorTemplate, clampedDonorTier);
         var donorAttrs = new Dictionary<string, double>(donorProbe.BaseAttributes, StringComparer.OrdinalIgnoreCase);
         if (donorAttrSnapshot != null)
         {
@@ -2249,9 +2427,16 @@ public sealed class CardInstance
         {
             if (string.IsNullOrWhiteSpace(attrKey)
                 || GraftExcludedAttributes.Contains(attrKey)
-                || attrKey.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase)
                 || !double.IsFinite(attrVal))
                 continue;
+
+            // #6843 根治：供体 Custom_* 属性（如机器人工厂 Custom_0=1）完整写入独立隔离命名空间 Graft_Custom_*
+            // （保持供体真实数值不做 0.75 缩放，与 ServerModHost 缝合文案 100% 一致，彻底隔离宿主 Custom_* 防串读/串写）。
+            if (attrKey.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase))
+            {
+                data.GraftedAttrBonuses[RemapDonorSelfCustomAttrName(attrKey)] = attrVal;
+                continue;
+            }
 
             bool isOutputAttr = IsOutputMagnitudeAttribute(attrKey);
             if (Math.Abs(attrVal) < 1e-9)
@@ -2279,37 +2464,18 @@ public sealed class CardInstance
                 data.GraftedAttrBonuses.TryAdd(attrKey, 0.0);
         }
 
-        // 4. 克隆并重映射供体主/被动能力与光环（强加单场熔断上限防 A↔B 自充能死循环）
-        var jsonOpts = GameDatabaseLoader.JsonOptions;
+        // 4. 克隆并重映射供体主/被动能力与光环（统一走隔离命名空间克隆入口 + 单场熔断上限防 A↔B 自充能死循环）
         for (int ai = 0; ai < donorProbe.ActiveAbilities.Count; ai++)
         {
             var srcAb = donorProbe.ActiveAbilities[ai];
-            string rawJson = JsonSerializer.Serialize(srcAb, jsonOpts);
-            var clonedAb = JsonSerializer.Deserialize<AbilityDefinition>(rawJson, jsonOpts);
+            string graftedId = $"graft_{donorTemplate.Id}_{srcAb.Id}_{ai}";
+            var clonedAb = CloneDonorAbilityIsolated(srcAb, graftedId);
             if (clonedAb == null) continue;
 
-            string graftedId = $"graft_{donorTemplate.Id}_{srcAb.Id}_{ai}";
-            clonedAb.Id = graftedId;
-
-            bool isFiredTrigger = string.Equals(clonedAb.Trigger?.Type, "TTriggerOnCardFired", StringComparison.OrdinalIgnoreCase);
-            if (isFiredTrigger)
-            {
-                // 主动能力统一重映射到宿主自身 TTriggerOnCardFired
-                clonedAb.Trigger = new RuleNode { Type = "TTriggerOnCardFired" };
+            if (string.Equals(clonedAb.Trigger?.Type, "TTriggerOnCardFired", StringComparison.OrdinalIgnoreCase))
                 data.GraftedActiveAbilityIds.Add(graftedId);
-            }
             else
-            {
                 data.GraftedPassiveAbilityIds.Add(graftedId);
-            }
-
-            // 防 A↔B 自充能/强触发无限死循环熔断：充能/强用类上限 6 次，普通缝合能力上限 25 次
-            bool hasLoopRiskAction = rawJson.Contains("TActionCardCharge", StringComparison.OrdinalIgnoreCase)
-                || rawJson.Contains("TActionCardForceUse", StringComparison.OrdinalIgnoreCase)
-                || rawJson.Contains("TActionCardReload", StringComparison.OrdinalIgnoreCase);
-            int safeLimit = hasLoopRiskAction ? 6 : 25;
-            if (!clonedAb.Limit.HasValue || clonedAb.Limit.Value <= 0 || clonedAb.Limit.Value > safeLimit)
-                clonedAb.Limit = safeLimit;
 
             GraftedAbilities.Add(clonedAb);
         }
@@ -2317,11 +2483,9 @@ public sealed class CardInstance
         for (int aui = 0; aui < donorProbe.ActiveAuras.Count; aui++)
         {
             var srcAu = donorProbe.ActiveAuras[aui];
-            string rawJson = JsonSerializer.Serialize(srcAu, jsonOpts);
-            var clonedAu = JsonSerializer.Deserialize<AuraDefinition>(rawJson, jsonOpts);
-            if (clonedAu == null) continue;
             string graftedAuraId = $"graft_aura_{donorTemplate.Id}_{srcAu.Id}_{aui}";
-            clonedAu.Id = graftedAuraId;
+            var clonedAu = CloneDonorAuraIsolated(srcAu, graftedAuraId);
+            if (clonedAu == null) continue;
             GraftedAuras.Add(clonedAu);
             data.GraftedAuraIds.Add(graftedAuraId);
         }
@@ -2550,11 +2714,11 @@ public sealed class CardInstance
         return HasDeclaredAttributeKey(attr);
     }
 
-    /// <summary>D1-P1-17：判断指定卡牌属性是否合法允许负值（Custom_*、*Reduction、*Modifier、*Offset、*Crit）。</summary>
+    /// <summary>D1-P1-17：判断指定卡牌属性是否合法允许负值（Custom_* / Graft_Custom_*、*Reduction、*Modifier、*Offset、*Crit）。</summary>
     public static bool AllowsNegativeCardAttribute(string attr)
     {
         if (string.IsNullOrEmpty(attr)) return false;
-        if (attr.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase)) return true;
+        if (IsCustomParamAttribute(attr)) return true;
         if (attr.EndsWith("Reduction", StringComparison.OrdinalIgnoreCase)) return true;
         if (attr.EndsWith("Modifier", StringComparison.OrdinalIgnoreCase)) return true;
         if (attr.EndsWith("Offset", StringComparison.OrdinalIgnoreCase)) return true;

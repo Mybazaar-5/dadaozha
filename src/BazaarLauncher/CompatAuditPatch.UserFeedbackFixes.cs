@@ -2082,19 +2082,8 @@ internal static partial class CompatAuditPatch
                 }
             }
 
-            // 核查玩家技能表现代理（PlayerSkillPresentationManager）是否齐全
-            int missingSkillsCount = 0;
-            if (allPlayerSkills.Count > 0)
-            {
-                var existingSkillIds = CollectAliveSkillProxyInstanceIds(lookup);
-                for (int i = 0; i < allPlayerSkills.Count; i++)
-                {
-                    if (allPlayerSkills[i] is ICard sic && !existingSkillIds.Contains(sic.GetInstanceId()))
-                    {
-                        missingSkillsCount++;
-                    }
-                }
-            }
+            // 核查玩家技能表现代理（PlayerSkillPresentationManager）是否齐全（3D 展示严格封顶前 40 枚，避免 41+ 技能局循环触发重建）
+            int missingSkillsCount = CountMissingVisiblePlayerSkills(allPlayerSkills, lookup);
 
             // PC-P0-2：即便全部物品已有 3D 控制器，也先对全部在场玩家 Hand/Stash 物品执行一次容器对齐（防“已有 3D 卡但不在容器”）
             var iPlayer = playerObj as IPlayer;
@@ -2679,6 +2668,35 @@ internal static partial class CompatAuditPatch
     }
 
     /// <summary>
+    /// 计算玩家 3D 技能展示栏缺失代理数：按 TemplateId 去重并与 <see cref="SkillBoardVisibleCap"/>（40）取小，
+    /// 彻底避免 41+ 技能局因为溢出技能不生成 3D 代理而反复触发 Initialize 重建闪烁。
+    /// </summary>
+    private static int CountMissingVisiblePlayerSkills(List<object> allPlayerSkills, object lookup)
+    {
+        if (allPlayerSkills == null || allPlayerSkills.Count == 0 || lookup == null) return 0;
+        var existingSkillIds = CollectAliveSkillProxyInstanceIds(lookup);
+        var seenTpls = new HashSet<Guid>();
+        int uniqueCount = 0;
+        int presentUniqueCount = 0;
+        for (int i = 0; i < allPlayerSkills.Count; i++)
+        {
+            var sk = allPlayerSkills[i];
+            if (sk == null) continue;
+            if (GameInspector.GetMember(sk, "TemplateId") is Guid tplId && tplId != Guid.Empty)
+            {
+                if (!seenTpls.Add(tplId)) continue;
+            }
+            uniqueCount++;
+            if (sk is ICard sic && existingSkillIds.Contains(sic.GetInstanceId()))
+                presentUniqueCount++;
+        }
+        int expectedVisible = Math.Min(uniqueCount, SkillBoardVisibleCap);
+        if (existingSkillIds.Count >= expectedVisible || presentUniqueCount >= expectedVisible)
+            return 0;
+        return Math.Max(0, expectedVisible - Math.Max(presentUniqueCount, existingSkillIds.Count));
+    }
+
+    /// <summary>
     /// 通过 PlayerSkillPresentationManager.Initialize 批量重建玩家技能代理（已挂载 P1-44 去重与索引复位补丁），
     /// 彻底规避逐个 Add() 导致的 P1-11 技能栏克隆爆炸与 OpponentSkillPresenationManager 误触风险。
     /// </summary>
@@ -2908,14 +2926,7 @@ internal static partial class CompatAuditPatch
                     }
                 }
 
-                var existingSkillIds = CollectAliveSkillProxyInstanceIds(lookup);
-                int missingSkills = 0;
-                foreach (var sk in allPlayerSkills)
-                {
-                    if (sk is ICard sic && !existingSkillIds.Contains(sic.GetInstanceId()))
-                        missingSkills++;
-                }
-
+                int missingSkills = CountMissingVisiblePlayerSkills(allPlayerSkills, lookup);
                 if (missingSkills > 0)
                 {
                     TryRebuildPlayerSkillPresentation(allPlayerSkills, missingSkills, isJs01Starting: false);

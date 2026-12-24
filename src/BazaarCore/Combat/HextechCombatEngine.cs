@@ -974,6 +974,18 @@ public sealed class HextechCombatRuntime
         _p2Hex = p2Hex;
     }
 
+    /// <summary>战中海克斯修改卡牌属性时的精准脏追踪回调，消除对 AuraEngine HasExternalCardWriters 全量缓存击穿的依赖。</summary>
+    public Action<CardInstance, string>? OnCardAttributeModified { get; set; }
+
+    /// <summary>战中海克斯修改卡牌状态（加速/减速/冰冻/飞行/摧毁复活）时的精准脏追踪回调。</summary>
+    public Action? OnCardStatusModified { get; set; }
+
+    private void ModifyCardAttr(CardInstance card, string attr, string op, double val)
+    {
+        card.ModifyAttribute(attr, op, val, DurationTarget.Combat);
+        OnCardAttributeModified?.Invoke(card, attr);
+    }
+
     public static HextechCombatRuntime? Create(PlayerState p1, PlayerState p2, CombatModifiers mod)
     {
         var h1 = mod.P1HextechIds;
@@ -998,14 +1010,19 @@ public sealed class HextechCombatRuntime
         ApplyOpenerForSide(_p2, _p1, _p2Hex);
     }
 
-    private static void ApplyOpenerForSide(PlayerState self, PlayerState opp, IReadOnlySet<string> hex)
+    private void ApplyOpenerForSide(PlayerState self, PlayerState opp, IReadOnlySet<string> hex)
     {
         // #13 hex_s_sprint_start: 开战前 3 秒全物品加速
         if (hex.Contains("hex_s_sprint_start"))
         {
+            bool any = false;
             foreach (var c in self.Hand.Cards)
                 if (c.GetAttribute("CooldownMax") > 0)
+                {
                     c.HasteMs = Math.Max(c.HasteMs, 3000);
+                    any = true;
+                }
+            if (any) OnCardStatusModified?.Invoke();
         }
 
         // hex_s_horizon_watch: 远洋观测（开战使敌方当前冷却最短的 1 件物品减速 3 秒）
@@ -1016,7 +1033,10 @@ public sealed class HextechCombatRuntime
                 .OrderBy(c => c.GetAttribute("CooldownMax"))
                 .FirstOrDefault();
             if (fastest != null)
+            {
                 fastest.SlowMs += 3000;
+                OnCardStatusModified?.Invoke();
+            }
         }
 
         // hex_p_district_resonance: 城心共鸣（开战获得等同于自身最大生命 20% 的护盾）
@@ -1174,15 +1194,16 @@ public sealed class HextechCombatRuntime
             target.CurrentHealth = Math.Max(0, target.CurrentHealth - remaining);
     }
 
-    private static void ApplyZeroGFlight(CardInstance card)
+    private void ApplyZeroGFlight(CardInstance card)
     {
         card.IsFlying = true;
+        OnCardStatusModified?.Invoke();
         if (card.GetAttribute("CooldownMax") > 0)
-            card.ModifyAttribute("CooldownMax", "Multiply", 0.75, DurationTarget.Combat);
+            ModifyCardAttr(card, "CooldownMax", "Multiply", 0.75);
         if (card.GetAttribute("DamageAmount") > 0)
-            card.ModifyAttribute("DamageAmount", "Multiply", 1.30, DurationTarget.Combat);
+            ModifyCardAttr(card, "DamageAmount", "Multiply", 1.30);
         if (card.GetAttribute("ShieldApplyAmount") > 0)
-            card.ModifyAttribute("ShieldApplyAmount", "Multiply", 1.30, DurationTarget.Combat);
+            ModifyCardAttr(card, "ShieldApplyAmount", "Multiply", 1.30);
     }
 
     /// <summary>冰冻前拦截（#14 防冻涂层前 5 秒免疫冰冻；#26 右侧压阵最右物品前 4 秒免疫冰冻）。</summary>
@@ -1244,6 +1265,7 @@ public sealed class HextechCombatRuntime
                 pick.FreezeMs = SafeMath.SaturatingAddInt(pick.FreezeMs, durationMs);
             else
                 pick.SlowMs = SafeMath.SaturatingAddInt(pick.SlowMs, durationMs);
+            OnCardStatusModified?.Invoke();
         }
         finally
         {
@@ -1293,6 +1315,7 @@ public sealed class HextechCombatRuntime
         if (!OppHexOf(targetOwner).Contains("hex_p_time_dilation")) return false;
         if (durationMs <= 0 || !_timeDilationInverted.Add(targetCard.InstanceId)) return false;
         targetCard.SlowMs += durationMs;
+        OnCardStatusModified?.Invoke();
         return true;
     }
 
@@ -1525,9 +1548,9 @@ public sealed class HextechCombatRuntime
                 _eternalFlaskNextMs[side] = timeMs + 500;
                 rec.Stacks++;
                 _eternalFlaskStacks[card.InstanceId] = rec;
-                if (rec.BaseDmg > 0) card.ModifyAttribute("DamageAmount", "Add", rec.BaseDmg * 0.50, DurationTarget.Combat);
-                if (rec.BaseBurn > 0) card.ModifyAttribute("BurnApplyAmount", "Add", rec.BaseBurn * 0.50, DurationTarget.Combat);
-                if (rec.BasePoison > 0) card.ModifyAttribute("PoisonApplyAmount", "Add", rec.BasePoison * 0.50, DurationTarget.Combat);
+                if (rec.BaseDmg > 0) ModifyCardAttr(card, "DamageAmount", "Add", rec.BaseDmg * 0.50);
+                if (rec.BaseBurn > 0) ModifyCardAttr(card, "BurnApplyAmount", "Add", rec.BaseBurn * 0.50);
+                if (rec.BasePoison > 0) ModifyCardAttr(card, "PoisonApplyAmount", "Add", rec.BasePoison * 0.50);
             }
         }
 
@@ -1544,6 +1567,7 @@ public sealed class HextechCombatRuntime
                     {
                         _tidalTempoLeftNextMs[side] = timeMs + 500;
                         rightAdj.HasteMs = SafeMath.SaturatingAddInt(rightAdj.HasteMs, 1500);
+                        OnCardStatusModified?.Invoke();
                     }
                 }
                 else if (ReferenceEquals(ordered[^1], card) && timeMs >= _tidalTempoRightNextMs[side])
@@ -1553,6 +1577,7 @@ public sealed class HextechCombatRuntime
                     {
                         _tidalTempoRightNextMs[side] = timeMs + 500;
                         leftAdj.HasteMs = SafeMath.SaturatingAddInt(leftAdj.HasteMs, 1500);
+                        OnCardStatusModified?.Invoke();
                     }
                 }
             }
@@ -1573,6 +1598,7 @@ public sealed class HextechCombatRuntime
                     _horizonWatchNextMs[oppSide] = timeMs + 500;
                     var pick = unslowed[rng.Next(unslowed.Count)];
                     pick.SlowMs = SafeMath.SaturatingAddInt(pick.SlowMs, 1500);
+                    OnCardStatusModified?.Invoke();
                 }
             }
         }
@@ -1588,6 +1614,7 @@ public sealed class HextechCombatRuntime
                 _astralCompassNextMs[side] = timeMs + 500;
                 var pick = candidates[rng.Next(candidates.Count)];
                 pick.HasteMs = SafeMath.SaturatingAddInt(pick.HasteMs, 1000);
+                OnCardStatusModified?.Invoke();
             }
         }
 
@@ -1601,10 +1628,10 @@ public sealed class HextechCombatRuntime
                 _gildedTerraceNextMs[side] = timeMs + 500;
                 foreach (var c in ordered)
                 {
-                    if (c.GetAttribute("DamageAmount") > 0) c.ModifyAttribute("DamageAmount", "Multiply", 1.10, DurationTarget.Combat);
-                    if (c.GetAttribute("ShieldApplyAmount") > 0) c.ModifyAttribute("ShieldApplyAmount", "Multiply", 1.10, DurationTarget.Combat);
-                    if (c.GetAttribute("BurnApplyAmount") > 0) c.ModifyAttribute("BurnApplyAmount", "Multiply", 1.10, DurationTarget.Combat);
-                    if (c.GetAttribute("PoisonApplyAmount") > 0) c.ModifyAttribute("PoisonApplyAmount", "Multiply", 1.10, DurationTarget.Combat);
+                    if (c.GetAttribute("DamageAmount") > 0) ModifyCardAttr(c, "DamageAmount", "Multiply", 1.10);
+                    if (c.GetAttribute("ShieldApplyAmount") > 0) ModifyCardAttr(c, "ShieldApplyAmount", "Multiply", 1.10);
+                    if (c.GetAttribute("BurnApplyAmount") > 0) ModifyCardAttr(c, "BurnApplyAmount", "Multiply", 1.10);
+                    if (c.GetAttribute("PoisonApplyAmount") > 0) ModifyCardAttr(c, "PoisonApplyAmount", "Multiply", 1.10);
                 }
             }
         }
@@ -1632,6 +1659,7 @@ public sealed class HextechCombatRuntime
                 {
                     var pick = unfrozen[rng.Next(unfrozen.Count)];
                     pick.FreezeMs = SafeMath.SaturatingAddInt(pick.FreezeMs, 1000);
+                    OnCardStatusModified?.Invoke();
                 }
                 int dmg = Math.Max(1, (int)Math.Floor(owner.HealthMax * 0.05));
                 ApplyUnblockableOrShieldedDamage(owner, dmg, bypassShield: false);

@@ -468,6 +468,11 @@ public static class CombatSimulator
                 set.Add("CooldownMax");
                 set.Add("CooldownDisabled");
             }
+            else if (attr.Equals("__HasAmmo", StringComparison.OrdinalIgnoreCase))
+            {
+                set.Add("__HasAmmo");
+                set.Add("AmmoMax");
+            }
             else if (attr.Equals("CooldownMax", StringComparison.OrdinalIgnoreCase)
                 || attr.Equals("Cooldown", StringComparison.OrdinalIgnoreCase)
                 || attr.Equals("FlatCooldownReduction", StringComparison.OrdinalIgnoreCase)
@@ -826,6 +831,11 @@ public static class CombatSimulator
 
         var p1TriggerIndex = new Dictionary<string, List<IndexedAbility>>(StringComparer.Ordinal);
         var p2TriggerIndex = new Dictionary<string, List<IndexedAbility>>(StringComparer.Ordinal);
+        Dictionary<string, List<IndexedAbility>>? p1CardAttrIndex = null;
+        Dictionary<string, List<IndexedAbility>>? p2CardAttrIndex = null;
+        Dictionary<string, List<IndexedAbility>>? p1PlayerAttrIndex = null;
+        Dictionary<string, List<IndexedAbility>>? p2PlayerAttrIndex = null;
+        bool hasAnyCooldownMaxWatcher = false;
         bool triggerIndexDirty = true;
         int indexedCardTotal = -1;
         bool p1HasQuests = false;
@@ -1433,19 +1443,22 @@ public static class CombatSimulator
 
         void CollectWatchedCooldownMaxCards(
             PlayerState side,
-            Dictionary<string, List<IndexedAbility>> trigIdx,
+            Dictionary<string, List<IndexedAbility>>? cardAttrIdx,
             ref List<(PlayerState Owner, CardInstance Card, double PrevCd)>? watched,
             ref bool watchAllBoardCards)
         {
-            if (watchAllBoardCards) return;
-            if (!trigIdx.TryGetValue("TTriggerOnCardAttributeChanged", out var abList) || abList.Count == 0)
+            if (watchAllBoardCards || cardAttrIdx == null) return;
+            var abList = LookupAttrSubIndex(cardAttrIdx, "CooldownMax");
+            if (abList == null || abList.Count == 0)
                 return;
             for (int i = 0; i < abList.Count; i++)
             {
                 var entry = abList[i];
                 if (entry.Card.IsDestroyed || entry.Card.IsDisabled) continue;
                 var attrFilter = entry.Ability.Trigger?.ResolveAttributeChangedFilter(isPlayer: false);
-                if (!string.Equals(attrFilter, "CooldownMax", StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(attrFilter)
+                    && !string.Equals(attrFilter, "CooldownMax", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(entry.Ability.Trigger?.Type, "TTriggerOr", StringComparison.Ordinal))
                     continue;
                 var subj = entry.Ability.Trigger?.Subject;
                 if (subj == null || string.Equals(subj.Type, "TTargetCardSelf", StringComparison.Ordinal))
@@ -1472,7 +1485,7 @@ public static class CombatSimulator
             auraDirty = false;
             if (!fromDirtyFlush)
                 combatAuraInputVersions.BumpForceFullReeval();
-            combatAuraInputVersions.HasExternalCardWriters = hexRuntime != null || (mechanicRuntime != null && mechanicRuntime.HasCustomInterceptors);
+            combatAuraInputVersions.HasExternalCardWriters = mechanicRuntime != null && mechanicRuntime.HasCustomInterceptors;
             if (auraRecalcDepth >= 4) return;
             bool hasPrevTrackedAuras = prevAuraTargets != null && prevAuraTargets.Count > 0;
             if (!auraTracker.HasAnyCombatAura && !AuraEngine.HasAnyAuraSource(p1, p2) && !AuraEngine.HasAnyAppliedAuraModifiers(p1, p2) && !hasPrevTrackedAuras)
@@ -1481,23 +1494,26 @@ public static class CombatSimulator
             if (emitFlyingTriggers && fightStarted && p1BaseCtx != null && p2BaseCtx != null)
             {
                 if (triggerIndexDirty) EnsureTriggerIndex();
-                bool watchAllBoard = false;
-                CollectWatchedCooldownMaxCards(p1, p1TriggerIndex, ref watchedCooldownMaxCards, ref watchAllBoard);
-                CollectWatchedCooldownMaxCards(p2, p2TriggerIndex, ref watchedCooldownMaxCards, ref watchAllBoard);
-                if (watchAllBoard)
+                if (hasAnyCooldownMaxWatcher)
                 {
-                    watchedCooldownMaxCards = new List<(PlayerState, CardInstance, double)>(p1.Hand.Cards.Count + p2.Hand.Cards.Count);
-                    for (int i = 0; i < p1.Hand.Cards.Count; i++)
+                    bool watchAllBoard = false;
+                    CollectWatchedCooldownMaxCards(p1, p1CardAttrIndex, ref watchedCooldownMaxCards, ref watchAllBoard);
+                    CollectWatchedCooldownMaxCards(p2, p2CardAttrIndex, ref watchedCooldownMaxCards, ref watchAllBoard);
+                    if (watchAllBoard)
                     {
-                        var c = p1.Hand.Cards[i];
-                        if (!c.IsDestroyed && !c.IsDisabled)
-                            watchedCooldownMaxCards.Add((p1, c, c.GetAttribute("CooldownMax")));
-                    }
-                    for (int i = 0; i < p2.Hand.Cards.Count; i++)
-                    {
-                        var c = p2.Hand.Cards[i];
-                        if (!c.IsDestroyed && !c.IsDisabled)
-                            watchedCooldownMaxCards.Add((p2, c, c.GetAttribute("CooldownMax")));
+                        watchedCooldownMaxCards = new List<(PlayerState, CardInstance, double)>(p1.Hand.Cards.Count + p2.Hand.Cards.Count);
+                        for (int i = 0; i < p1.Hand.Cards.Count; i++)
+                        {
+                            var c = p1.Hand.Cards[i];
+                            if (!c.IsDestroyed && !c.IsDisabled)
+                                watchedCooldownMaxCards.Add((p1, c, c.GetAttribute("CooldownMax")));
+                        }
+                        for (int i = 0; i < p2.Hand.Cards.Count; i++)
+                        {
+                            var c = p2.Hand.Cards[i];
+                            if (!c.IsDestroyed && !c.IsDisabled)
+                                watchedCooldownMaxCards.Add((p2, c, c.GetAttribute("CooldownMax")));
+                        }
                     }
                 }
             }
@@ -3401,6 +3417,12 @@ public static class CombatSimulator
             EnsureCardOwnerMap();
             p1TriggerIndex = BuildSideTriggerIndex(p1);
             p2TriggerIndex = BuildSideTriggerIndex(p2);
+            p1CardAttrIndex = BuildAttrSubIndex(p1TriggerIndex, "TTriggerOnCardAttributeChanged", isPlayer: false);
+            p2CardAttrIndex = BuildAttrSubIndex(p2TriggerIndex, "TTriggerOnCardAttributeChanged", isPlayer: false);
+            p1PlayerAttrIndex = BuildAttrSubIndex(p1TriggerIndex, "TTriggerOnPlayerAttributeChanged", isPlayer: true);
+            p2PlayerAttrIndex = BuildAttrSubIndex(p2TriggerIndex, "TTriggerOnPlayerAttributeChanged", isPlayer: true);
+            hasAnyCooldownMaxWatcher = (LookupAttrSubIndex(p1CardAttrIndex, "CooldownMax")?.Count ?? 0) > 0
+                || (LookupAttrSubIndex(p2CardAttrIndex, "CooldownMax")?.Count ?? 0) > 0;
             p1HasQuests = HasAnyQuests(p1);
             p2HasQuests = HasAnyQuests(p2);
             RefreshCombatAuraDependencyMask();
@@ -4069,8 +4091,23 @@ public static class CombatSimulator
             try
             {
             EnsureTriggerIndex();
-            p1TriggerIndex.TryGetValue(eventType, out var p1List);
-            p2TriggerIndex.TryGetValue(eventType, out var p2List);
+            List<IndexedAbility>? p1List;
+            List<IndexedAbility>? p2List;
+            if (eventType == "TTriggerOnCardAttributeChanged" && !string.IsNullOrEmpty(attrChanged))
+            {
+                p1List = LookupAttrSubIndex(p1CardAttrIndex, attrChanged);
+                p2List = LookupAttrSubIndex(p2CardAttrIndex, attrChanged);
+            }
+            else if (eventType == "TTriggerOnPlayerAttributeChanged" && !string.IsNullOrEmpty(attrChanged))
+            {
+                p1List = LookupAttrSubIndex(p1PlayerAttrIndex, attrChanged);
+                p2List = LookupAttrSubIndex(p2PlayerAttrIndex, attrChanged);
+            }
+            else
+            {
+                p1TriggerIndex.TryGetValue(eventType, out p1List);
+                p2TriggerIndex.TryGetValue(eventType, out p2List);
+            }
             if ((p1List != null && p1List.Count > 0) || (p2List != null && p2List.Count > 0) || p1HasQuests || p2HasQuests)
             {
                 if (eventType == "TTriggerOnCardFired")
@@ -4147,10 +4184,21 @@ public static class CombatSimulator
             }
         }
 
-        // BUG-4WL6（天穹锻炉）：将战中海克斯临时升阶回调接通至 CombatEventType.CardUpgraded + 拓扑/光环重算 + TTriggerOnCardUpgraded，
-        // 确保客户端战斗回放实时呈现升阶动画/边框变化，且新阶基础属性、解锁光环与能力立即生效。
+        // BUG-4WL6（天穹锻炉）& B294（海克斯精准脏追踪）：
+        // 1) 战中海克斯改写卡牌属性/状态通过回调精准标脏，彻底消除 HasExternalCardWriters=true 导致的 290+ 技能光环全量缓存击穿；
+        // 2) 天穹锻炉临时升阶回调接通至 CombatEventType.CardUpgraded + 拓扑/光环重算 + TTriggerOnCardUpgraded。
         if (hexRuntime != null)
         {
+            hexRuntime.OnCardAttributeModified = (mutCard, mutAttr) =>
+            {
+                MarkCardAttrDirty(mutCard, mutAttr);
+                if (mutAttr.Equals("Ammo", StringComparison.OrdinalIgnoreCase)
+                    || mutAttr.Equals("AmmoMax", StringComparison.OrdinalIgnoreCase))
+                {
+                    MarkCardAmmoDirty();
+                }
+            };
+            hexRuntime.OnCardStatusModified = () => MarkCardStatusDirty();
             hexRuntime.OnCardTemporarilyUpgraded = (upgOwner, upgCard, newTier, upgTimeMs) =>
             {
                 CardInstance? hexSkillCard = null;
@@ -6781,6 +6829,100 @@ public static class CombatSimulator
         return index;
     }
 
+    private static List<IndexedAbility>? LookupAttrSubIndex(Dictionary<string, List<IndexedAbility>>? subIndex, string attrChanged)
+    {
+        if (subIndex == null) return null;
+        if (subIndex.TryGetValue(attrChanged, out var exact)) return exact;
+        return subIndex.TryGetValue(string.Empty, out var wildcard) ? wildcard : null;
+    }
+
+    private static Dictionary<string, List<IndexedAbility>>? BuildAttrSubIndex(
+        Dictionary<string, List<IndexedAbility>> trigIndex,
+        string triggerType,
+        bool isPlayer)
+    {
+        if (!trigIndex.TryGetValue(triggerType, out var allList) || allList.Count == 0)
+            return null;
+
+        var subIndex = new Dictionary<string, List<IndexedAbility>>(StringComparer.OrdinalIgnoreCase);
+        List<IndexedAbility>? wildcards = null;
+        HashSet<string>? attrNames = null;
+
+        void CollectAttrFilters(RuleNode? node, ref bool isWildcard, ref HashSet<string>? names)
+        {
+            if (node == null || isWildcard) return;
+            if (node.Type == "TTriggerOr")
+            {
+                if (node.Triggers != null)
+                {
+                    for (int k = 0; k < node.Triggers.Count; k++)
+                        CollectAttrFilters(node.Triggers[k], ref isWildcard, ref names);
+                }
+                return;
+            }
+            if (!string.Equals(node.Type, triggerType, StringComparison.Ordinal))
+                return;
+            var filter = node.ResolveAttributeChangedFilter(isPlayer);
+            if (string.IsNullOrEmpty(filter))
+            {
+                isWildcard = true;
+                return;
+            }
+            names ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            names.Add(filter);
+        }
+
+        // 先按源列表顺序（已稳定排序）分桶
+        for (int i = 0; i < allList.Count; i++)
+        {
+            var entry = allList[i];
+            bool isWild = false;
+            attrNames?.Clear();
+            CollectAttrFilters(entry.Ability.Trigger, ref isWild, ref attrNames);
+            if (isWild || attrNames == null || attrNames.Count == 0)
+            {
+                wildcards ??= new List<IndexedAbility>(2);
+                wildcards.Add(entry);
+            }
+            else
+            {
+                foreach (var attr in attrNames)
+                {
+                    if (!subIndex.TryGetValue(attr, out var bucket))
+                    {
+                        bucket = new List<IndexedAbility>(4);
+                        subIndex[attr] = bucket;
+                    }
+                    bucket.Add(entry);
+                }
+            }
+        }
+
+        if (wildcards is { Count: > 0 })
+        {
+            // 将通配符监听并入每个具名桶并保持与原列表完全一致的侧内稳定排序
+            foreach (var bucket in subIndex.Values)
+            {
+                bucket.AddRange(wildcards);
+                bucket.Sort(static (a, b) =>
+                {
+                    int prioCmp = GetAbilityPriorityRank(a.Ability.Priority).CompareTo(GetAbilityPriorityRank(b.Ability.Priority));
+                    if (prioCmp != 0) return prioCmp;
+                    int zoneCmp = a.ZoneRank.CompareTo(b.ZoneRank);
+                    if (zoneCmp != 0) return zoneCmp;
+                    int orderCmp = a.ZoneOrder.CompareTo(b.ZoneOrder);
+                    if (orderCmp != 0) return orderCmp;
+                    int instCmp = string.CompareOrdinal(a.Card.InstanceId, b.Card.InstanceId);
+                    if (instCmp != 0) return instCmp;
+                    return a.ActiveOrder.CompareTo(b.ActiveOrder);
+                });
+            }
+            subIndex[string.Empty] = wildcards;
+        }
+
+        return subIndex;
+    }
+
     private static int GetAbilityPriorityRank(string? priority) => priority switch
     {
         "Immediate" => 0,
@@ -6994,7 +7136,7 @@ public static class CombatSimulator
         var cond = node.Subject.GetSingleCondition(GameDatabaseLoader.JsonOptions);
         if (cond == null || !string.Equals(cond.Type, "TCardConditionalAttribute", StringComparison.Ordinal))
             return false;
-        if (string.IsNullOrEmpty(cond.Attribute) || !cond.Attribute.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(cond.Attribute) || !CardInstance.IsCustomParamAttribute(cond.Attribute))
             return false;
         customAttr = cond.Attribute;
         return true;

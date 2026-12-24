@@ -193,7 +193,7 @@ internal static class SelfCounterAbilityClassifier
         }
 
         string? attr = !string.IsNullOrEmpty(action.AttributeType) ? action.AttributeType : action.Attribute;
-        if (string.IsNullOrEmpty(attr) || !attr.StartsWith("Custom_", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrEmpty(attr) || !CardInstance.IsCustomParamAttribute(attr))
         {
             act = null!;
             return false;
